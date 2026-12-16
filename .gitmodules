@@ -1,0 +1,9 @@
+[submodule "third_party/boltzgen"]
+	path = third_party/boltzgen
+	url = https://github.com/HannesStark/boltzgen.git
+[submodule "third_party/RFantibody"]
+	path = third_party/RFantibody
+	url = https://github.com/RosettaCommons/RFantibody.git
+[submodule "third_party/colabfold-cuda"]
+	path = third_party/colabfold-cuda
+	url = https://github.com/sanjyotshenoy/colabfold-cuda.git

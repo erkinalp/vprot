@@ -1,0 +1,45 @@
+# Virtual environments & Python caches
+.venv/
+.venv*/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build outputs & native binaries
+build/
+dist/
+*.so
+*.o
+*.a
+*.cubin
+*.ptx
+
+# Model weights, fixtures, outputs & profiling traces
+weights/
+fixtures/
+tmp/
+logs/
+*.npz
+*.npy
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.raw
+*.idx
+*.qv
+*.pdb
+*.cif
+*.nsys-rep
+*.sqlite
+*.qdrep
+*.pdf
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

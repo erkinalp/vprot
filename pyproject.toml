@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cudesign"
+version = "0.1.0.dev0"
+description = "Native C++/CUDA engines for biomolecular and antibody binder design (BoltzGen, RFantibody, ProteinMPNN)"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Sanjyot Shenoy" }]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "nanobind>=2.5",
+]
+
+[project.scripts]
+cudesign = "cudesign.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cudesign*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,24 @@
+cuDesign — Native C++/CUDA Engines for Biomolecular & Antibody Binder Design
+============================================================================
+
+This project provides standalone native C++/CUDA inference, diffusion, inverse
+folding, and structure-validation engines for protein and antibody binder design.
+All upstream models, weights, and reference implementations belong to their
+respective authors and remain under their original licenses:
+
+1. RFantibody (RosettaCommons)
+   - Repository: https://github.com/RosettaCommons/RFantibody
+   - Components: Antibody-finetuned RFdiffusion, ProteinMPNN, RoseTTAFold2 (RF2)
+
+2. BoltzGen (MIT / Hannes Stark, Gabriele Corso, Jeremy Wohlwend, et al.)
+   - Repository: https://github.com/HannesStark/boltzgen
+   - Components: All-atom generative binder design (Pairformer + EDM + BoltzIF + Boltz-2)
+
+3. colabfold-cuda (Sergey Ovchinnikov / sokrypton et al.)
+   - Repository: https://github.com/sokrypton/colabfold-cuda
+   - Fork: https://github.com/sanjyotshenoy/colabfold-cuda
+   - Components: Native CUDA AF3/Boltz-2 (`af3/`), AF2 (`af2/`, `grad/`), RFD4P (`rfd4p/`)
+
+4. ColabDesign (Sergey Ovchinnikov / sokrypton)
+   - Repository: https://github.com/sokrypton/ColabDesign
+   - Architectural inspiration for a unified, hackable biomolecular design suite.
