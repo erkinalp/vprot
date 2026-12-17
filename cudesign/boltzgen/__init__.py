@@ -1,1 +1,1 @@
-"""Native C++/CUDA BoltzGen engine package (Phase 1)."""
+"""Native C++/CUDA BoltzGen engine package (Phase 2)."""

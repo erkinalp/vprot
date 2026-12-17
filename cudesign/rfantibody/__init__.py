@@ -1,1 +1,1 @@
-"""Native C++/CUDA RFantibody engine package (Phase 2)."""
+"""Native C++/CUDA RFantibody engine package (Phase 1)."""

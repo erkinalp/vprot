@@ -8,7 +8,7 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES "80;89;90;120")
+  set(CMAKE_CUDA_ARCHITECTURES "80;89;90;120;121")
 endif()
 
 option(CUDESIGN_BUILD_BOLTZGEN "Build native CUDA BoltzGen engine" ON)
@@ -17,17 +17,79 @@ option(CUDESIGN_BUILD_MPNN "Build native CUDA ProteinMPNN / BoltzIF engine" ON)
 option(CUDESIGN_BUILD_PYTHON "Build nanobind Python bindings" OFF)
 
 find_package(CUDAToolkit REQUIRED)
+set(CMAKE_BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
 
 add_library(cudesign_common INTERFACE)
 target_include_directories(cudesign_common INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/csrc/common"
-  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/af3/src"
-  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/grad"
 )
+if(CUDESIGN_BUILD_BOLTZGEN)
+  target_include_directories(cudesign_common INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/af3/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/grad"
+  )
+endif()
 target_link_libraries(cudesign_common INTERFACE
   CUDA::cudart
   CUDA::cublas
   CUDA::cublasLt
 )
+
+if(CUDESIGN_BUILD_MPNN)
+  add_library(cudesign_mpnn STATIC
+    csrc/mpnn/mpnn.cu
+  )
+  target_include_directories(cudesign_mpnn PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/mpnn"
+  )
+  target_link_libraries(cudesign_mpnn PUBLIC cudesign_common)
+  target_compile_options(cudesign_mpnn PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -O3>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  )
+
+  add_executable(cudesign-mpnn
+    csrc/mpnn/main.cu
+  )
+  target_link_libraries(cudesign-mpnn PRIVATE cudesign_mpnn)
+endif()
+
+if(CUDESIGN_BUILD_RFANTIBODY)
+  add_library(cudesign_rfantibody STATIC
+    csrc/rfantibody/se3.cu
+    csrc/rfantibody/rf2_engine.cu
+    csrc/rfantibody/rfdiff_engine.cu
+  )
+  target_include_directories(cudesign_rfantibody PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rfantibody"
+  )
+  target_link_libraries(cudesign_rfantibody PUBLIC cudesign_common)
+  target_compile_options(cudesign_rfantibody PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -O3>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  )
+
+  add_executable(cudesign-test-se3
+    csrc/rfantibody/test_se3_main.cu
+  )
+  target_link_libraries(cudesign-test-se3 PRIVATE cudesign_rfantibody)
+
+  add_executable(cudesign-rf2
+    csrc/rfantibody/rf2_main.cu
+  )
+  target_link_libraries(cudesign-rf2 PRIVATE cudesign_rfantibody)
+
+  add_executable(cudesign-rfdiff
+    csrc/rfantibody/rfdiff_main.cu
+  )
+  target_link_libraries(cudesign-rfdiff PRIVATE cudesign_rfantibody)
+
+  if(CUDESIGN_BUILD_MPNN)
+    add_executable(cudesign-rfab
+      csrc/rfantibody/pipeline_main.cu
+    )
+    target_link_libraries(cudesign-rfab PRIVATE cudesign_rfantibody cudesign_mpnn)
+  endif()
+endif()
 
 message(STATUS "cuDesign configured for CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")

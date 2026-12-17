@@ -8,9 +8,9 @@
 
 | Engine | Upstream Reference | Target Scope | Status |
 |---|---|---|---|
-| **`cudesign.boltzgen`** | [HannesStark/boltzgen](https://github.com/HannesStark/boltzgen) | Recycled Pairformer trunk + all-atom EDM denoiser + `BoltzIF` inverse folding + resident `cf-af3 --model=boltz2` refolding (nanobody, antibody, protein, peptide & small-molecule binder protocols) | Phase 1 — Setup & Oracle Parity |
-| **`cudesign.rfantibody`** | [RosettaCommons/RFantibody](https://github.com/RosettaCommons/RFantibody) | Resident-weight 3-track SE(3) `RFdiffusion_Ab` + native CUDA `ProteinMPNN` + `RF2_Ab` validation with zero-disk-thrash `.qv` Quiver streaming | Phase 2 — Setup & Oracle Parity |
-| **`cudesign.mpnn`** | ProteinMPNN / SolubleMPNN / BoltzIF | Standalone fused C++/CUDA graph-message-passing inverse folding shared across all engines | Phase 1–2 Shared Core |
+| **`cudesign.rfantibody`** | [RosettaCommons/RFantibody](https://github.com/RosettaCommons/RFantibody) | Zero-DGL resident-weight 3-track SE(3) `RFdiffusion_Ab` + native CUDA `ProteinMPNN` + `RF2_Ab` validation with zero-disk-thrash `.qv` Quiver streaming | Phase 1 — Verified Lossless |
+| **`cudesign.mpnn`** | ProteinMPNN / SolubleMPNN / BoltzIF | Standalone fused C++/CUDA graph-message-passing inverse folding shared across all engines | Phase 1 — Verified Lossless (8.3×–9.2× speedup) |
+| **`cudesign.boltzgen`** | [HannesStark/boltzgen](https://github.com/HannesStark/boltzgen) | Recycled Pairformer trunk + all-atom EDM denoiser + `BoltzIF` inverse folding + resident `cf-af3 --model=boltz2` refolding (nanobody, antibody, protein, peptide & small-molecule binder protocols) | Phase 2 — Planned |
 | **`cudesign.hallucination`** | ColabDesign / BindCraft2 | Unified CLI bridge to differentiable AF2/AF3 gradient design engines (`bindcraft2-cuda`, `colabfold-cuda/grad`) | Phase 3 — Planned |
 
 ## Architecture Principles
@@ -20,7 +20,25 @@
 3. **Strict oracle parity gates:** Every engine ships with deterministic PyTorch/JAX oracle fixtures (`tests/`) verifying Cα/all-atom RMSD, CDR loop geometry, sequence log-probabilities, and confidence metrics (`pLDDT`, `i_pAE`, `i_pTM`) before claiming speedups.
 4. **Zero-dependency native portability:** Pure C++/CUDA core (`csrc/`) with optional `nanobind` Python orchestration (`cudesign/`), supporting CUDA 12.x and 13.x on x86_64 data-center GPUs and aarch64 DGX Spark (`sm_121`).
 
-See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full phased implementation plan.
+See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full phased implementation plan and [docs/RFANTIBODY_BENCHMARK.md](docs/RFANTIBODY_BENCHMARK.md) for Phase 1 lossless parity gates and paired L40S benchmarks.
+
+## Quick Start (Phase 1 — Zero-DGL `RFantibody` & `ProteinMPNN`)
+
+```bash
+# 1. Build all native CUDA binaries (Ampere / Ada / Hopper / Blackwell / DGX Spark)
+cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES="80;89;90;120;121"
+cmake --build build -j
+
+# 2. Pack upstream .pt checkpoints into 256B-aligned CUDW slabs (one-time)
+python cudesign/mpnn/pack_weights.py --ckpt weights/rfantibody/ProteinMPNN_v48_noise_0.2.pt --out weights/rfantibody/proteinmpnn_v48_020.cudw
+python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RF2_ab.pt --out weights/rfantibody/rf2_ab.cudw
+python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RFdiffusion_Ab.pt --out weights/rfantibody/rfdiffusion_ab.cudw
+
+# 3. Inspect GPUs & built binaries, or invoke engines via CLI
+python -m cudesign.cli info
+python -m cudesign.cli mpnn --help
+python -m cudesign.cli rfantibody run --help
+```
 
 ## Repository Layout
 
