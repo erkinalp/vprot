@@ -326,28 +326,6 @@ std::vector<float> build_sigma_schedule(const BoltzGenSamplerParams& p) {
     return sigmas;
 }
 
-struct StreamCaptureGuard {
-    cudaStream_t stream;
-    bool active = false;
-    explicit StreamCaptureGuard(cudaStream_t s) : stream(s) {
-        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        active = true;
-    }
-    void end(cudaGraph_t* out_graph) {
-        if (active) {
-            active = false;
-            CUDA_CHECK(cudaStreamEndCapture(stream, out_graph));
-        }
-    }
-    ~StreamCaptureGuard() {
-        if (active) {
-            cudaGraph_t discarded = nullptr;
-            cudaStreamEndCapture(stream, &discarded);
-            if (discarded) cudaGraphDestroy(discarded);
-        }
-    }
-};
-
 } // namespace
 
 // ============================================================================
@@ -373,6 +351,12 @@ void BoltzGenEngine::destroy_diff_graph() {
     if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
     graph_M_ = 0;
     graph_N_ = 0;
+    diff_graph_scratch_base_ = nullptr;
+    if (pf_graph_exec_) { cudaGraphExecDestroy(pf_graph_exec_); pf_graph_exec_ = nullptr; }
+    if (pf_graph_) { cudaGraphDestroy(pf_graph_); pf_graph_ = nullptr; }
+    pf_graph_N_ = 0;
+    pf_graph_scratch_used_ = 0;
+    pf_graph_scratch_base_ = nullptr;
 }
 
 void BoltzGenEngine::free_design_buffers() {
@@ -390,6 +374,7 @@ void BoltzGenEngine::free_design_buffers() {
     freep(d_atom_mask_);
     freep(d_atom_mask_k_);
     freep(d_tok_mask_);
+    freep(d_pair_mask_);
     freep(d_atom_to_tok_);
     freep(d_step_r_in_);
     freep(d_step_c_noise_);
@@ -419,6 +404,7 @@ void BoltzGenEngine::alloc_design_buffers(int M, int N) {
     CUDA_CHECK(cudaMalloc(&d_atom_mask_, M * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_atom_mask_k_, static_cast<size_t>(K_win) * 128 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_tok_mask_, N * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_pair_mask_, static_cast<size_t>(NN) * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_atom_to_tok_, M * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_step_r_in_, static_cast<size_t>(M) * 3 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_step_c_noise_, sizeof(float)));
@@ -445,15 +431,26 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
     {
         ArenaScope ps(scratch_);
         float* d_cat = scratch_.alloc<float>(static_cast<size_t>(NN) * (2 * cfg_.token_z));
-        float* d_ln = scratch_.alloc<float>(static_cast<size_t>(NN) * (2 * cfg_.token_z));
         size_t tot = static_cast<size_t>(NN) * (2 * cfg_.token_z);
         concat_last_dim_kernel<<<(tot + 255) / 256, 256, 0, stream_>>>(
             d_z_trunk_, d_rel_pos_, d_cat, NN, cfg_.token_z, cfg_.token_z);
-        launch_layernorm_f32(d_cat, w_.dc_pw_ln_w, w_.dc_pw_ln_b, d_ln, NN, 2 * cfg_.token_z, stream_);
-        linear_f32(cublas_, stream_, d_ln, w_.dc_pw_lin_w, nullptr, d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z);
+        if (fast_mode_) {
+            __nv_bfloat16* d_ln = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * (2 * cfg_.token_z));
+            launch_layernorm_to_bf16(d_cat, w_.dc_pw_ln_w, w_.dc_pw_ln_b, d_ln, NN, 2 * cfg_.token_z, kBoltzLnEps, stream_);
+            linear_bf16_f32out(cublas_, stream_, d_ln, shadow_.map(w_.dc_pw_lin_w), nullptr, d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z);
+        } else {
+            float* d_ln = scratch_.alloc<float>(static_cast<size_t>(NN) * (2 * cfg_.token_z));
+            launch_layernorm_f32(d_cat, w_.dc_pw_ln_w, w_.dc_pw_ln_b, d_ln, NN, 2 * cfg_.token_z, stream_);
+            linear_f32(cublas_, stream_, d_ln, w_.dc_pw_lin_w, nullptr, d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z);
+        }
     }
-    run_transition_f32(cublas_, stream_, d_z_cond, w_.dc_pw_trans[0], d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
-    run_transition_f32(cublas_, stream_, d_z_cond, w_.dc_pw_trans[1], d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
+    if (fast_mode_) {
+        run_transition_bf16(cublas_, stream_, d_z_cond, w_.dc_pw_trans[0], shadow_, d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
+        run_transition_bf16(cublas_, stream_, d_z_cond, w_.dc_pw_trans[1], shadow_, d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
+    } else {
+        run_transition_f32(cublas_, stream_, d_z_cond, w_.dc_pw_trans[0], d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
+        run_transition_f32(cublas_, stream_, d_z_cond, w_.dc_pw_trans[1], d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
+    }
 
     // 2. AtomEncoder(structure_prediction=True) -> d_dc_q_, d_dc_c_, d_p
     float* d_p = scratch_.alloc<float>(num_pairs * cfg_.atom_z);
@@ -542,10 +539,18 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
         float* d_sub = scratch_.alloc<float>(static_cast<size_t>(NN) * cfg_.token_transformer_heads);
         int tot_tok_h = cfg_.token_transformer_depth * cfg_.token_transformer_heads;
         for (int l = 0; l < cfg_.token_transformer_depth; ++l) {
-            launch_layernorm_f32(d_z_cond, w_.dc_token_trans_proj_z[l].ln_w, w_.dc_token_trans_proj_z[l].ln_b,
-                                 d_z_ln, NN, cfg_.token_z, stream_);
-            linear_f32(cublas_, stream_, d_z_ln, w_.dc_token_trans_proj_z[l].lin_w, nullptr,
-                       d_sub, NN, cfg_.token_transformer_heads, cfg_.token_z);
+            if (fast_mode_) {
+                __nv_bfloat16* d_z_ln_b = reinterpret_cast<__nv_bfloat16*>(d_z_ln);
+                launch_layernorm_to_bf16(d_z_cond, w_.dc_token_trans_proj_z[l].ln_w, w_.dc_token_trans_proj_z[l].ln_b,
+                                         d_z_ln_b, NN, cfg_.token_z, kBoltzLnEps, stream_);
+                linear_bf16_f32out(cublas_, stream_, d_z_ln_b, shadow_.map(w_.dc_token_trans_proj_z[l].lin_w), nullptr,
+                                   d_sub, NN, cfg_.token_transformer_heads, cfg_.token_z);
+            } else {
+                launch_layernorm_f32(d_z_cond, w_.dc_token_trans_proj_z[l].ln_w, w_.dc_token_trans_proj_z[l].ln_b,
+                                     d_z_ln, NN, cfg_.token_z, stream_);
+                linear_f32(cublas_, stream_, d_z_ln, w_.dc_token_trans_proj_z[l].lin_w, nullptr,
+                           d_sub, NN, cfg_.token_transformer_heads, cfg_.token_z);
+            }
             size_t t = static_cast<size_t>(NN) * cfg_.token_transformer_heads;
             write_strided_cols_kernel<<<(t + 255) / 256, 256, 0, stream_>>>(
                 d_sub, d_tok_trans_bias_, NN, cfg_.token_transformer_heads, tot_tok_h, l * cfg_.token_transformer_heads);
@@ -602,8 +607,22 @@ void BoltzGenEngine::run_score_model_on_device() {
         size_t tot_s = static_cast<size_t>(N) * D_t;
         broadcast_add_vec_to_rows_kernel<<<(tot_s + 255) / 256, 256, 0, stream_>>>(d_s_base_, d_f2s, d_s, N, D_t);
     }
-    run_transition_f32(cublas_, stream_, d_s, w_.sc_trans[0], d_s, N, D_t, 2 * D_t, D_t, scratch_, 1.0f);
-    run_transition_f32(cublas_, stream_, d_s, w_.sc_trans[1], d_s, N, D_t, 2 * D_t, D_t, scratch_, 1.0f);
+    if (fast_mode_) {
+        run_transition_bf16(cublas_, stream_, d_s, w_.sc_trans[0], shadow_, d_s, N, D_t, 2 * D_t, D_t, scratch_, 1.0f);
+        run_transition_bf16(cublas_, stream_, d_s, w_.sc_trans[1], shadow_, d_s, N, D_t, 2 * D_t, D_t, scratch_, 1.0f);
+    } else {
+        run_transition_f32(cublas_, stream_, d_s, w_.sc_trans[0], d_s, N, D_t, 2 * D_t, D_t, scratch_, 1.0f);
+        run_transition_f32(cublas_, stream_, d_s, w_.sc_trans[1], d_s, N, D_t, 2 * D_t, D_t, scratch_, 1.0f);
+    }
+
+    __nv_bfloat16* d_dc_c_bf16 = nullptr;
+    __nv_bfloat16* d_s_bf16 = nullptr;
+    if (fast_mode_) {
+        d_dc_c_bf16 = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(M) * D_a);
+        d_s_bf16 = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(N) * D_t);
+        launch_cast_f32_to_bf16(d_dc_c_, d_dc_c_bf16, static_cast<size_t>(M) * D_a, stream_);
+        launch_cast_f32_to_bf16(d_s, d_s_bf16, static_cast<size_t>(N) * D_t, stream_);
+    }
 
     // 2. AtomAttentionEncoder(structure_prediction=True): q = dc_q + r_to_q(r_in) -> 3x AtomTransformer -> pool to a [N, 768]
     float* d_q = scratch_.alloc<float>(static_cast<size_t>(M) * D_a);
@@ -612,10 +631,17 @@ void BoltzGenEngine::run_score_model_on_device() {
 
     int tot_enc_h = cfg_.atom_encoder_depth * cfg_.atom_encoder_heads;
     for (int l = 0; l < cfg_.atom_encoder_depth; ++l) {
-        run_diff_transformer_layer_f32(
-            cublas_, stream_, d_q, d_dc_c_, d_atom_enc_bias_, d_atom_mask_k_, w_.dm_atom_enc_layers[l],
-            K_win, 32, 128, D_a, D_a, cfg_.atom_encoder_heads,
-            tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_);
+        if (fast_mode_) {
+            run_diff_transformer_layer_bf16(
+                cublas_, stream_, d_q, d_dc_c_, d_dc_c_bf16, d_atom_enc_bias_, d_atom_mask_k_,
+                w_.dm_atom_enc_layers[l], shadow_, K_win, 32, 128, D_a, D_a, cfg_.atom_encoder_heads,
+                tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_);
+        } else {
+            run_diff_transformer_layer_f32(
+                cublas_, stream_, d_q, d_dc_c_, d_atom_enc_bias_, d_atom_mask_k_, w_.dm_atom_enc_layers[l],
+                K_win, 32, 128, D_a, D_a, cfg_.atom_encoder_heads,
+                tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_);
+        }
     }
 
     float* d_a = scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
@@ -625,33 +651,58 @@ void BoltzGenEngine::run_score_model_on_device() {
         float* d_q2a = scratch_.alloc<float>(static_cast<size_t>(M) * D_t);
         float* d_cnt = scratch_.alloc<float>(N);
         CUDA_CHECK(cudaMemsetAsync(d_cnt, 0, N * sizeof(float), stream_));
-        linear_relu_f32(cublas_, stream_, d_q, w_.dm_atom_to_tok_w, nullptr, d_q2a, M, D_t, D_a);
+        if (fast_mode_) {
+            linear_f32in_bf16tc_f32out(cublas_, stream_, d_q, shadow_.map(w_.dm_atom_to_tok_w), nullptr, d_q2a, M, D_t, D_a, scratch_);
+            size_t tot_ma = static_cast<size_t>(M) * D_t;
+            add_bias_relu_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(d_q2a, nullptr, static_cast<size_t>(M), D_t);
+        } else {
+            linear_relu_f32(cublas_, stream_, d_q, w_.dm_atom_to_tok_w, nullptr, d_q2a, M, D_t, D_a);
+        }
         dm_atom_to_tok_count_kernel<<<(M + 255) / 256, 256, 0, stream_>>>(d_atom_to_tok_, d_cnt, M, N);
         size_t tot_ma = static_cast<size_t>(M) * D_t;
         dm_atom_to_tok_pool_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(d_q2a, d_atom_to_tok_, d_cnt, d_a, M, N, D_t);
 
         // a += s_to_a_linear(s)
-        float* d_s_ln = scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
-        launch_layernorm_f32(d_s, w_.dm_s_to_a_ln_w, w_.dm_s_to_a_ln_b, d_s_ln, N, D_t, stream_);
-        linear_f32(cublas_, stream_, d_s_ln, w_.dm_s_to_a_lin_w, nullptr, d_a, N, D_t, D_t, /*beta=*/1.0f);
+        if (fast_mode_) {
+            __nv_bfloat16* d_s_ln = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(N) * D_t);
+            launch_layernorm_to_bf16(d_s, w_.dm_s_to_a_ln_w, w_.dm_s_to_a_ln_b, d_s_ln, N, D_t, kBoltzLnEps, stream_);
+            linear_bf16_f32out(cublas_, stream_, d_s_ln, shadow_.map(w_.dm_s_to_a_lin_w), nullptr, d_a, N, D_t, D_t, /*beta=*/1.0f);
+        } else {
+            float* d_s_ln = scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
+            launch_layernorm_f32(d_s, w_.dm_s_to_a_ln_w, w_.dm_s_to_a_ln_b, d_s_ln, N, D_t, stream_);
+            linear_f32(cublas_, stream_, d_s_ln, w_.dm_s_to_a_lin_w, nullptr, d_a, N, D_t, D_t, /*beta=*/1.0f);
+        }
     }
 
     // 3. 24-layer DiffusionTransformer(dim=768, heads=16)
     int tot_tok_h = cfg_.token_transformer_depth * cfg_.token_transformer_heads;
     for (int l = 0; l < cfg_.token_transformer_depth; ++l) {
-        run_diff_transformer_layer_f32(
-            cublas_, stream_, d_a, d_s, d_tok_trans_bias_, d_tok_mask_, w_.dm_token_layers[l],
-            1, N, N, D_t, D_t, cfg_.token_transformer_heads,
-            tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_);
+        if (fast_mode_) {
+            run_diff_transformer_layer_bf16(
+                cublas_, stream_, d_a, d_s, d_s_bf16, d_tok_trans_bias_, d_tok_mask_,
+                w_.dm_token_layers[l], shadow_, 1, N, N, D_t, D_t, cfg_.token_transformer_heads,
+                tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_);
+        } else {
+            run_diff_transformer_layer_f32(
+                cublas_, stream_, d_a, d_s, d_tok_trans_bias_, d_tok_mask_, w_.dm_token_layers[l],
+                1, N, N, D_t, D_t, cfg_.token_transformer_heads,
+                tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_);
+        }
     }
 
     // 4. a_norm -> AtomAttentionDecoder: q += broadcast(a_to_q(a_norm)) -> 3x AtomTransformer -> LN -> Linear(128->3)
     {
         ArenaScope ds(scratch_);
-        float* d_a_ln = scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
         float* d_a2q = scratch_.alloc<float>(static_cast<size_t>(N) * D_a);
-        launch_layernorm_f32(d_a, w_.dm_a_norm_w, w_.dm_a_norm_b, d_a_ln, N, D_t, stream_);
-        linear_f32(cublas_, stream_, d_a_ln, w_.dm_a_to_q_w, nullptr, d_a2q, N, D_a, D_t);
+        if (fast_mode_) {
+            __nv_bfloat16* d_a_ln = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(N) * D_t);
+            launch_layernorm_to_bf16(d_a, w_.dm_a_norm_w, w_.dm_a_norm_b, d_a_ln, N, D_t, kBoltzLnEps, stream_);
+            linear_bf16_f32out(cublas_, stream_, d_a_ln, shadow_.map(w_.dm_a_to_q_w), nullptr, d_a2q, N, D_a, D_t);
+        } else {
+            float* d_a_ln = scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
+            launch_layernorm_f32(d_a, w_.dm_a_norm_w, w_.dm_a_norm_b, d_a_ln, N, D_t, stream_);
+            linear_f32(cublas_, stream_, d_a_ln, w_.dm_a_to_q_w, nullptr, d_a2q, N, D_a, D_t);
+        }
         size_t tot_ma = static_cast<size_t>(M) * D_a;
         broadcast_tok_to_atom_add_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(
             d_q, d_a2q, d_atom_to_tok_, M, N, D_a);
@@ -659,10 +710,17 @@ void BoltzGenEngine::run_score_model_on_device() {
 
     int tot_dec_h = cfg_.atom_decoder_depth * cfg_.atom_decoder_heads;
     for (int l = 0; l < cfg_.atom_decoder_depth; ++l) {
-        run_diff_transformer_layer_f32(
-            cublas_, stream_, d_q, d_dc_c_, d_atom_dec_bias_, d_atom_mask_k_, w_.dm_atom_dec_layers[l],
-            K_win, 32, 128, D_a, D_a, cfg_.atom_decoder_heads,
-            tot_dec_h, l * cfg_.atom_decoder_heads, /*windowed_atom_keys=*/true, scratch_);
+        if (fast_mode_) {
+            run_diff_transformer_layer_bf16(
+                cublas_, stream_, d_q, d_dc_c_, d_dc_c_bf16, d_atom_dec_bias_, d_atom_mask_k_,
+                w_.dm_atom_dec_layers[l], shadow_, K_win, 32, 128, D_a, D_a, cfg_.atom_decoder_heads,
+                tot_dec_h, l * cfg_.atom_decoder_heads, /*windowed_atom_keys=*/true, scratch_);
+        } else {
+            run_diff_transformer_layer_f32(
+                cublas_, stream_, d_q, d_dc_c_, d_atom_dec_bias_, d_atom_mask_k_, w_.dm_atom_dec_layers[l],
+                K_win, 32, 128, D_a, D_a, cfg_.atom_decoder_heads,
+                tot_dec_h, l * cfg_.atom_decoder_heads, /*windowed_atom_keys=*/true, scratch_);
+        }
     }
 
     float* d_q_ln = scratch_.alloc<float>(static_cast<size_t>(M) * D_a);
@@ -690,8 +748,10 @@ void BoltzGenEngine::denoise_step(const float* h_r_noisy, float sigma, bool use_
     CUDA_CHECK(cudaMemcpyAsync(d_step_c_noise_, &c_noise, sizeof(float), cudaMemcpyHostToDevice, stream_));
 
     if (use_cuda_graph) {
-        if (!diff_graph_exec_ || graph_M_ != M || graph_N_ != cur_N_) {
-            destroy_diff_graph();
+        if (!diff_graph_exec_ || graph_M_ != M || graph_N_ != cur_N_ ||
+            diff_graph_scratch_base_ != scratch_.base()) {
+            if (diff_graph_exec_) { cudaGraphExecDestroy(diff_graph_exec_); diff_graph_exec_ = nullptr; }
+            if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
             run_score_model_on_device();
             CUDA_CHECK(cudaStreamSynchronize(stream_));
             {
@@ -702,6 +762,7 @@ void BoltzGenEngine::denoise_step(const float* h_r_noisy, float sigma, bool use_
             CUDA_CHECK(cudaGraphInstantiate(&diff_graph_exec_, diff_graph_, nullptr, nullptr, 0));
             graph_M_ = M;
             graph_N_ = cur_N_;
+            diff_graph_scratch_base_ = scratch_.base();
         }
         CUDA_CHECK(cudaGraphLaunch(diff_graph_exec_, stream_));
     } else {

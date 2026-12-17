@@ -856,11 +856,35 @@ void RFdiffAbEngine::destroy_graph() {
         trunk_graph_ = nullptr;
     }
     graph_L_ = 0;
+    graph_fast_ = false;
+    graph_scratch_base_ = nullptr;
 }
 
-void RFdiffAbEngine::load_weights(const std::string& cudw_path, const RFdiffConfig& cfg) {
+void RFdiffAbEngine::set_fast_mode(bool enabled) {
+    if (enabled && !slab_.has_bf16()) {
+        slab_.build_bf16_shadow(stream_);
+        shadow_ = BF16Shadow{slab_.raw_f32_base(), slab_.raw_f32_count(), slab_.raw_bf16_base()};
+    }
+    if (fast_mode_ != enabled) {
+        destroy_graph();
+    }
+    fast_mode_ = enabled;
+    CUBLAS_CHECK(cublasSetMathMode(cublas_, enabled ? CUBLAS_DEFAULT_MATH : CUBLAS_PEDANTIC_MATH));
+}
+
+void RFdiffAbEngine::load_weights(const std::string& cudw_path, const RFdiffConfig& cfg, bool fast_mode) {
+    destroy_graph();
+    ws_L_ = 0;
     cfg_ = cfg;
     slab_.load(cudw_path, stream_);
+    if (fast_mode) {
+        slab_.build_bf16_shadow(stream_);
+        shadow_ = BF16Shadow{slab_.raw_f32_base(), slab_.raw_f32_count(), slab_.raw_bf16_base()};
+    } else {
+        shadow_ = BF16Shadow{};
+    }
+    fast_mode_ = fast_mode;
+    CUBLAS_CHECK(cublasSetMathMode(cublas_, fast_mode ? CUBLAS_DEFAULT_MATH : CUBLAS_PEDANTIC_MATH));
 
     // latent_emb
     w_.lat_emb_w = slab_.f32("latent_emb.emb.weight");
@@ -981,33 +1005,28 @@ void RFdiffAbEngine::run_pair_str_to_pair(float* d_pair, const float* d_rbf,
                                           DeviceArena& scratch) {
     ArenaScope scope(scratch);
     int LL = L * L;
+    const BF16Shadow* bf16 = opt_bf16();
     float* rbf_proj = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
     {
         ArenaScope s_r(scratch);
         float* rbf_h = scratch.alloc<float>(static_cast<size_t>(LL) * C_hidden);
-        linear_f32(cublas_, stream_, d_rbf, w.emb_rbf_w, w.emb_rbf_b, rbf_h, LL, C_hidden, cfg_.d_rbf, true, false);
-        linear_f32(cublas_, stream_, rbf_h, w.proj_rbf_w, w.proj_rbf_b, rbf_proj, LL, C_pair, C_hidden);
+        linear_opt_bf16(cublas_, stream_, d_rbf, w.emb_rbf_w, w.emb_rbf_b, rbf_h, LL, C_hidden, cfg_.d_rbf, scratch, bf16, true, false);
+        linear_opt_bf16(cublas_, stream_, rbf_h, w.proj_rbf_w, w.proj_rbf_b, rbf_proj, LL, C_pair, C_hidden, scratch, bf16);
     }
     // RFdiffusion BiasedAxialAttention: key / sqrt(L), out[i, k] = sum_j attn[i,j] * val[k,j]
     {
         ArenaScope s1(scratch);
         run_biased_axial_attn_add_f32(cublas_, stream_, d_pair, rbf_proj, w.row_attn,
                                       L, C_pair, C_pair, n_head, C_hidden, true, scratch,
-                                      /*sqrt_l_norm=*/true, /*transpose_out_ni=*/true);
+                                      /*sqrt_l_norm=*/true, /*transpose_out_ni=*/true, bf16);
     }
     {
         ArenaScope s2(scratch);
         run_biased_axial_attn_add_f32(cublas_, stream_, d_pair, rbf_proj, w.col_attn,
                                       L, C_pair, C_pair, n_head, C_hidden, false, scratch,
-                                      /*sqrt_l_norm=*/true, /*transpose_out_ni=*/true);
+                                      /*sqrt_l_norm=*/true, /*transpose_out_ni=*/true, bf16);
     }
-    {
-        ArenaScope s3(scratch);
-        float* sn = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
-        float* sff = scratch.alloc<float>(static_cast<size_t>(LL) * (2 * C_pair));
-        float* sout = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
-        run_ffn_add_f32(cublas_, stream_, d_pair, w.ff, LL, C_pair, 2 * C_pair, sn, sff, sout);
-    }
+    run_ffn_add_arena(cublas_, stream_, d_pair, w.ff, LL, C_pair, 2 * C_pair, scratch, bf16);
 }
 
 void RFdiffAbEngine::run_str2str(const float* d_msa, const float* d_pair,
@@ -1039,24 +1058,31 @@ void RFdiffAbEngine::run_str2str(const float* d_msa, const float* d_pair,
     }
 
     // 2. Edge: norm_edge2(embed_e2(cat(norm_edge1(embed_e1(norm_pair(pair))), rbf36(CA), seqsep)))
+    const BF16Shadow* bf16 = opt_bf16();
     float* edge_ln = scratch.alloc<float>(static_cast<size_t>(LL) * n_edge);
     {
         ArenaScope se_s(scratch);
-        float* pair_n = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
         float* e1 = scratch.alloc<float>(static_cast<size_t>(LL) * n_edge);
         float* e1_n = scratch.alloc<float>(static_cast<size_t>(LL) * n_edge);
         float* rbf_seq = scratch.alloc<float>(static_cast<size_t>(LL) * (cfg_.d_rbf + 1));
         float* cat_e = scratch.alloc<float>(static_cast<size_t>(LL) * (n_edge + cfg_.d_rbf + 1));
         float* e2 = scratch.alloc<float>(static_cast<size_t>(LL) * n_edge);
 
-        launch_layernorm_f32(d_pair, w.norm_pair_w, w.norm_pair_b, pair_n, LL, C_pair, kRfLnEps, stream_);
-        linear_f32(cublas_, stream_, pair_n, w.embed_e1_w, w.embed_e1_b, e1, LL, n_edge, C_pair);
+        if (bf16) {
+            __nv_bfloat16* pair_n = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(LL) * C_pair);
+            launch_layernorm_to_bf16(d_pair, w.norm_pair_w, w.norm_pair_b, pair_n, LL, C_pair, kRfLnEps, stream_);
+            linear_bf16_f32out(cublas_, stream_, pair_n, bf16->map(w.embed_e1_w), w.embed_e1_b, e1, LL, n_edge, C_pair);
+        } else {
+            float* pair_n = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
+            launch_layernorm_f32(d_pair, w.norm_pair_w, w.norm_pair_b, pair_n, LL, C_pair, kRfLnEps, stream_);
+            linear_f32(cublas_, stream_, pair_n, w.embed_e1_w, w.embed_e1_b, e1, LL, n_edge, C_pair);
+        }
         launch_layernorm_f32(e1, w.norm_edge1_w, w.norm_edge1_b, e1_n, LL, n_edge, kRfLnEps, stream_);
         pairwise_rbf_seqsep_kernel<<<(LL + 255) / 256, 256, 0, stream_>>>(
             d_xyz, d_idx, rbf_seq, L, 3, 1, cfg_.d_rbf, kRfDiffDMin, kRfDiffDMax, kRfDiffDSigma);
         concat_last_dim_kernel<<<(LL * (n_edge + cfg_.d_rbf + 1) + 255) / 256, 256, 0, stream_>>>(
             e1_n, rbf_seq, cat_e, LL, n_edge, cfg_.d_rbf + 1);
-        linear_f32(cublas_, stream_, cat_e, w.embed_e2_w, w.embed_e2_b, e2, LL, n_edge, n_edge + cfg_.d_rbf + 1);
+        linear_opt_bf16(cublas_, stream_, cat_e, w.embed_e2_w, w.embed_e2_b, e2, LL, n_edge, n_edge + cfg_.d_rbf + 1, scratch, bf16);
         launch_layernorm_f32(e2, w.norm_edge2_w, w.norm_edge2_b, edge_ln, LL, n_edge, kRfLnEps, stream_);
     }
 
@@ -1116,7 +1142,7 @@ void RFdiffAbEngine::run_str2str(const float* d_msa, const float* d_pair,
         ArenaScope se3_s(scratch);
         // RFdiffusion Str2Str overwrites state directly with shift['0'] (no residual!)
         se3_transformer_forward_f32(cublas_, stream_, se3_cfg, w.se3, graph,
-                                    node_ln, d_l1, d_edge_feats, d_state_inout, d_shift1, scratch);
+                                    node_ln, d_l1, d_edge_feats, d_state_inout, d_shift1, scratch, bf16);
     }
 
     // 5. Update rigid frames: delTi = offset[:,0]/10, R = offset[:,1]/100
@@ -1148,6 +1174,7 @@ void RFdiffAbEngine::run_iter_block(float* d_msa, float* d_pair,
         d_xyz, nullptr, nullptr, nullptr, d_rbf, L, 3, 1, cfg_.d_rbf, kRfDiffDMin, kRfDiffDMax, kRfDiffDSigma);
 
     // 2. msa2msa: pair = proj_pair(cat(norm_pair(pair), rbf36))
+    const BF16Shadow* bf16 = opt_bf16();
     {
         ArenaScope m2m_s(scratch);
         float* pair_proj = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
@@ -1158,8 +1185,8 @@ void RFdiffAbEngine::run_iter_block(float* d_msa, float* d_pair,
             launch_layernorm_f32(d_pair, w.m2m_norm_pair_w, w.m2m_norm_pair_b, pair_n, LL, C_pair, kRfLnEps, stream_);
             concat_last_dim_kernel<<<(LL * (C_pair + cfg_.d_rbf) + 255) / 256, 256, 0, stream_>>>(
                 pair_n, d_rbf, cat_p, LL, C_pair, cfg_.d_rbf);
-            linear_f32(cublas_, stream_, cat_p, w.m2m_proj_pair_w, w.m2m_proj_pair_b,
-                       pair_proj, LL, C_pair, C_pair + cfg_.d_rbf);
+            linear_opt_bf16(cublas_, stream_, cat_p, w.m2m_proj_pair_w, w.m2m_proj_pair_b,
+                            pair_proj, LL, C_pair, C_pair + cfg_.d_rbf, scratch, bf16);
         }
 
         float* st_n = scratch.alloc<float>(L * C_state);
@@ -1171,27 +1198,21 @@ void RFdiffAbEngine::run_iter_block(float* d_msa, float* d_pair,
         {
             ArenaScope ra_s(scratch);
             run_msa_row_attn_n1_add_f32(cublas_, stream_, d_msa, pair_proj, w.m2m_row_attn,
-                                        L, C_msa, C_pair, n_head_msa, C_hidden_msa, scratch);
+                                        L, C_msa, C_pair, n_head_msa, C_hidden_msa, scratch, bf16);
         }
         {
             ArenaScope ca_s(scratch);
             run_msa_col_attn_n1_add_f32(cublas_, stream_, d_msa, w.m2m_col_attn,
-                                        L, C_msa, n_head_msa, C_hidden_msa, use_global_col, scratch);
+                                        L, C_msa, n_head_msa, C_hidden_msa, use_global_col, scratch, bf16);
         }
-        {
-            ArenaScope ff_s(scratch);
-            float* f1 = scratch.alloc<float>(L * C_msa);
-            float* f2 = scratch.alloc<float>(L * 4 * C_msa);
-            float* f3 = scratch.alloc<float>(L * C_msa);
-            run_ffn_add_f32(cublas_, stream_, d_msa, w.m2m_ff, L, C_msa, 4 * C_msa, f1, f2, f3);
-        }
+        run_ffn_add_arena(cublas_, stream_, d_msa, w.m2m_ff, L, C_msa, 4 * C_msa, scratch, bf16);
     }
 
     // 3. msa2pair
     {
         ArenaScope m2p_s(scratch);
         run_msa2pair_n1_add_f32(cublas_, stream_, d_msa, d_pair, w.m2p,
-                                L, C_msa, C_pair, cfg_.d_hidden / 2, scratch);
+                                L, C_msa, C_pair, cfg_.d_hidden / 2, scratch, bf16);
     }
 
     // 4. pair2pair
@@ -1360,6 +1381,7 @@ RFdiffStepOutput RFdiffAbEngine::forward_step(const RFdiffStepInputs& in,
     int C_state_top = cfg_.se3_topk.l0_out;
 
     ensure_workspace(L);
+    scratch_.set_used(ws_base_offset_);
 
     // Upload step inputs into fixed-address workspace
     CUDA_CHECK(cudaMemcpyAsync(d_msa_lat_in_, in.msa_latent, L * 48 * sizeof(float), cudaMemcpyHostToDevice, stream_));
@@ -1384,17 +1406,19 @@ RFdiffStepOutput RFdiffAbEngine::forward_step(const RFdiffStepInputs& in,
 
     // Run fixed-topology trunk (optionally via captured whole-step CUDA Graph!)
     if (use_cuda_graph && !(debug && debug->dump_stages)) {
-        if (!trunk_graph_exec_ || graph_L_ != L) {
+        if (!trunk_graph_exec_ || graph_L_ != L || graph_fast_ != fast_mode_ || graph_scratch_base_ != scratch_.base()) {
             destroy_graph();
             // Warm up once eagerly so cuBLAS initializes all internal plans before capture
             run_trunk_on_device(L, nullptr);
             CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-            CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+            StreamCaptureGuard cap(stream_);
             run_trunk_on_device(L, nullptr);
-            CUDA_CHECK(cudaStreamEndCapture(stream_, &trunk_graph_));
+            cap.end(&trunk_graph_);
             CUDA_CHECK(cudaGraphInstantiate(&trunk_graph_exec_, trunk_graph_, nullptr, nullptr, 0));
             graph_L_ = L;
+            graph_fast_ = fast_mode_;
+            graph_scratch_base_ = scratch_.base();
         }
         CUDA_CHECK(cudaGraphLaunch(trunk_graph_exec_, stream_));
     } else {
@@ -1470,6 +1494,7 @@ void RFdiffAbEngine::sample_trajectory(const float* xyz_true_bb,
                                        std::vector<float>& out_final_bb,
                                        float& out_mean_plddt) {
     ensure_workspace(L);
+    scratch_.set_used(ws_base_offset_);
     int LL = L * L;
     int T = diff_params.T;
 
@@ -1571,15 +1596,17 @@ void RFdiffAbEngine::sample_trajectory(const float* xyz_true_bb,
 
         // Run fixed-topology trunk (CUDA Graph captured on t=T, replayed on t=T-1..1!)
         if (use_cuda_graph) {
-            if (!trunk_graph_exec_ || graph_L_ != L) {
+            if (!trunk_graph_exec_ || graph_L_ != L || graph_fast_ != fast_mode_ || graph_scratch_base_ != scratch_.base()) {
                 destroy_graph();
                 run_trunk_on_device(L, nullptr);
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
-                CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+                StreamCaptureGuard cap(stream_);
                 run_trunk_on_device(L, nullptr);
-                CUDA_CHECK(cudaStreamEndCapture(stream_, &trunk_graph_));
+                cap.end(&trunk_graph_);
                 CUDA_CHECK(cudaGraphInstantiate(&trunk_graph_exec_, trunk_graph_, nullptr, nullptr, 0));
                 graph_L_ = L;
+                graph_fast_ = fast_mode_;
+                graph_scratch_base_ = scratch_.base();
             }
             CUDA_CHECK(cudaGraphLaunch(trunk_graph_exec_, stream_));
         } else {

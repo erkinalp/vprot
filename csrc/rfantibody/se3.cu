@@ -175,6 +175,121 @@ __global__ void compute_se3_basis_deg1_kernel(
     }
 }
 
+// Fast pure-FP32 spherical harmonics + Wigner-3j basis (avoids 1/64th-rate FP64 on L40S/Blackwell!)
+__global__ void compute_se3_basis_deg1_f32_kernel(
+    const float* __restrict__ rel_pos, // [E, 3]
+    int E,
+    float* __restrict__ basis_in0,     // [E, 1, 2, 4] or nullptr
+    float* __restrict__ basis_in1,     // [E, 3, 4, 4] or nullptr
+    float* __restrict__ basis_out0,    // [E, 4, 2, 1] or nullptr
+    float* __restrict__ basis_out1) {  // [E, 4, 4, 3] or nullptr
+    int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= E) return;
+
+    float x = rel_pos[e * 3 + 0];
+    float y = rel_pos[e * 3 + 1];
+    float z = rel_pos[e * 3 + 2];
+    float r2 = x * x + y * y + z * z;
+    float inv_r = (r2 > 0.0f) ? rsqrtf(r2) : 0.0f;
+    float nx = x * inv_r;
+    float ny = y * inv_r;
+    float nz = z * inv_r;
+
+    constexpr float kY0 = 0.28209479177387814f;
+    constexpr float kY1 = 0.4886025119029199f;
+    constexpr float kY2_off = 1.0925484305920792f;
+    constexpr float kY2_2 = 0.31539156525252005f;
+    constexpr float kY2_4 = 0.5462742152960396f;
+
+    constexpr float kInvSqrt3 = 0.57735026918962576f;
+    constexpr float kInvSqrt6 = 0.40824829046386302f;
+    constexpr float kC2a = 0.18257418583505541f;
+    constexpr float kC2b = 0.31622776601683794f;
+    constexpr float kC2c = 0.36514837167011088f;
+
+    float y1[3] = {kY1 * nx, kY1 * ny, kY1 * nz};
+    float y2_0 = kY2_off * nx * nz;
+    float y2_1 = kY2_off * nx * ny;
+    float y2_2 = kY2_2 * (2.0f * ny * ny - nx * nx - nz * nz);
+    float y2_3 = kY2_off * ny * nz;
+    float y2_4 = kY2_4 * (nz * nz - nx * nx);
+
+    float b00 = kY0;
+    float b01[3] = {y1[0] * kInvSqrt3, y1[1] * kInvSqrt3, y1[2] * kInvSqrt3};
+
+    float b11[3][3][3];
+    float d0 = kY0 * kInvSqrt3;
+    b11[0][0][0] = d0;   b11[0][0][1] = 0.0f; b11[0][0][2] = 0.0f;
+    b11[1][0][0] = 0.0f; b11[1][0][1] = d0;   b11[1][0][2] = 0.0f;
+    b11[2][0][0] = 0.0f; b11[2][0][1] = 0.0f; b11[2][0][2] = d0;
+
+    float q1x = kInvSqrt6 * y1[0];
+    float q1y = kInvSqrt6 * y1[1];
+    float q1z = kInvSqrt6 * y1[2];
+    b11[0][1][0] = 0.0f; b11[0][1][1] =  q1z; b11[0][1][2] = -q1y;
+    b11[1][1][0] = -q1z; b11[1][1][1] = 0.0f; b11[1][1][2] =  q1x;
+    b11[2][1][0] =  q1y; b11[2][1][1] = -q1x; b11[2][1][2] = 0.0f;
+
+    float k00 = -kC2a * y2_2 - kC2b * y2_4;
+    float k11 =  kC2c * y2_2;
+    float k22 = -kC2a * y2_2 + kC2b * y2_4;
+    float k01 =  kC2b * y2_1;
+    float k02 =  kC2b * y2_0;
+    float k12 =  kC2b * y2_3;
+    b11[0][2][0] = k00; b11[0][2][1] = k01; b11[0][2][2] = k02;
+    b11[1][2][0] = k01; b11[1][2][1] = k11; b11[1][2][2] = k12;
+    b11[2][2][0] = k02; b11[2][2][1] = k12; b11[2][2][2] = k22;
+
+    if (basis_in0) {
+        float* dst = basis_in0 + static_cast<size_t>(e) * 8;
+        dst[0] = b00;  dst[1] = 0.0f;   dst[2] = 0.0f;   dst[3] = 0.0f;
+        dst[4] = 0.0f; dst[5] = b01[0]; dst[6] = b01[1]; dst[7] = b01[2];
+    }
+
+    if (basis_in1) {
+        float* dst = basis_in1 + static_cast<size_t>(e) * 48;
+        #pragma unroll
+        for (int l = 0; l < 3; ++l) {
+            float* dl = dst + l * 16;
+            dl[0] = b01[l]; dl[1] = 0.0f; dl[2] = 0.0f; dl[3] = 0.0f;
+            #pragma unroll
+            for (int f = 0; f < 3; ++f) {
+                float* df = dl + (f + 1) * 4;
+                df[0] = 0.0f;
+                df[1] = b11[l][f][0];
+                df[2] = b11[l][f][1];
+                df[3] = b11[l][f][2];
+            }
+        }
+    }
+
+    if (basis_out0) {
+        float* dst = basis_out0 + static_cast<size_t>(e) * 8;
+        dst[0] = b00;  dst[1] = 0.0f;
+        dst[2] = 0.0f; dst[3] = b01[0];
+        dst[4] = 0.0f; dst[5] = b01[1];
+        dst[6] = 0.0f; dst[7] = b01[2];
+    }
+
+    if (basis_out1) {
+        float* dst = basis_out1 + static_cast<size_t>(e) * 48;
+        dst[0] = b01[0]; dst[1] = b01[1]; dst[2] = b01[2];
+        #pragma unroll
+        for (int idx = 3; idx < 12; ++idx) dst[idx] = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < 3; ++l) {
+            float* dl = dst + (l + 1) * 12;
+            dl[0] = 0.0f; dl[1] = 0.0f; dl[2] = 0.0f;
+            #pragma unroll
+            for (int f = 0; f < 3; ++f) {
+                dl[(f + 1) * 3 + 0] = b11[l][f][0];
+                dl[(f + 1) * 3 + 1] = b11[l][f][1];
+                dl[(f + 1) * 3 + 2] = b11[l][f][2];
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Edge feature population: [E, E_dim] -> [E, E_dim + 1]
 // ============================================================================
@@ -236,6 +351,14 @@ __global__ void versatile_conv_single_deg_kernel(
     const float* rw = radial_w + (static_cast<size_t>(e) * c_out + o) * (c_in * freq);
     const float* bs = basis + static_cast<size_t>(e) * (in_dim * freq * out_dim);
 
+    // Cache basis[e, l, f, k] in registers outside the c_in loop (in_dim <= 3, freq <= 4)
+    float b_reg[12];
+    for (int f = 0; f < freq; ++f) {
+        for (int l = 0; l < in_dim; ++l) {
+            b_reg[f * in_dim + l] = bs[(l * freq + f) * out_dim + k];
+        }
+    }
+
     float acc = 0.0f;
     for (int i = 0; i < c_in; ++i) {
         const float* nfi = nf + i * in_dim;
@@ -243,7 +366,7 @@ __global__ void versatile_conv_single_deg_kernel(
         for (int f = 0; f < freq; ++f) {
             float bdot = 0.0f;
             for (int l = 0; l < in_dim; ++l) {
-                bdot += nfi[l] * bs[(l * freq + f) * out_dim + k];
+                bdot += nfi[l] * b_reg[f * in_dim + l];
             }
             acc += rwi[f] * bdot;
         }
@@ -279,6 +402,15 @@ __global__ void versatile_conv_fused_in_kernel(
     const float* rw = radial_w + (static_cast<size_t>(e) * c_out + o) * (c_in * freq);
     const float* bs = basis + static_cast<size_t>(e) * (4 * freq * out_dim);
 
+    // Cache basis[e, 0..3, f, k] in registers outside the c_in loop (freq <= 4)
+    float b_reg[16];
+    for (int f = 0; f < freq; ++f) {
+        b_reg[f * 4 + 0] = bs[(0 * freq + f) * out_dim + k];
+        b_reg[f * 4 + 1] = bs[(1 * freq + f) * out_dim + k];
+        b_reg[f * 4 + 2] = bs[(2 * freq + f) * out_dim + k];
+        b_reg[f * 4 + 3] = bs[(3 * freq + f) * out_dim + k];
+    }
+
     float acc = 0.0f;
     for (int i = 0; i < c_in; ++i) {
         float x0 = h0s[i];
@@ -287,10 +419,10 @@ __global__ void versatile_conv_fused_in_kernel(
         float x3 = h1s[i * 3 + 2];
         const float* rwi = rw + i * freq;
         for (int f = 0; f < freq; ++f) {
-            float bdot = x0 * bs[(0 * freq + f) * out_dim + k]
-                       + x1 * bs[(1 * freq + f) * out_dim + k]
-                       + x2 * bs[(2 * freq + f) * out_dim + k]
-                       + x3 * bs[(3 * freq + f) * out_dim + k];
+            float bdot = x0 * b_reg[f * 4 + 0]
+                       + x1 * b_reg[f * 4 + 1]
+                       + x2 * b_reg[f * 4 + 2]
+                       + x3 * b_reg[f * 4 + 3];
             acc += rwi[f] * bdot;
         }
     }
@@ -657,6 +789,25 @@ void run_radial_mlp_f32(cublasHandle_t cublas, cudaStream_t stream,
     linear_f32(cublas, stream, tmp2, w.w2, nullptr, out, E_chunk, out_dim, mid_dim);
 }
 
+void run_radial_mlp_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                         const __nv_bfloat16* inv_edge_bf16, // [E_chunk, in_dim]
+                         const RadialMLPWeights& w,
+                         const BF16Shadow& bf16,
+                         float* out,                         // [E_chunk, out_dim]
+                         int E_chunk, int in_dim, int mid_dim, int out_dim,
+                         float* tmp1_f32, __nv_bfloat16* tmp2_bf16) {
+    // Layer 0: BF16 TC Linear -> fused FP32 LN + ReLU -> BF16
+    linear_bf16_f32out(cublas, stream, inv_edge_bf16, bf16.map(w.w0), w.b0, tmp1_f32, E_chunk, mid_dim, in_dim);
+    launch_layernorm_relu_to_bf16(tmp1_f32, w.ln0_w, w.ln0_b, tmp2_bf16, E_chunk, mid_dim, kRfLnEps, stream);
+
+    // Layer 1: BF16 TC Linear -> fused FP32 LN + ReLU -> BF16
+    linear_bf16_f32out(cublas, stream, tmp2_bf16, bf16.map(w.w1), w.b1, tmp1_f32, E_chunk, mid_dim, mid_dim);
+    launch_layernorm_relu_to_bf16(tmp1_f32, w.ln1_w, w.ln1_b, tmp2_bf16, E_chunk, mid_dim, kRfLnEps, stream);
+
+    // Layer 2: BF16 TC Linear(bias=False) -> FP32
+    linear_bf16_f32out(cublas, stream, tmp2_bf16, bf16.map(w.w2), nullptr, out, E_chunk, out_dim, mid_dim);
+}
+
 // GPU CSR builder by destination node
 __global__ void count_dst_kernel(const int32_t* __restrict__ dst, int32_t* __restrict__ counts, int E) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
@@ -753,10 +904,16 @@ void compute_se3_basis_deg1(const float* d_rel_pos, int E,
                             float* d_basis_in1,
                             float* d_basis_out0,
                             float* d_basis_out1,
-                            cudaStream_t stream) {
+                            cudaStream_t stream,
+                            bool fast_fp32_basis) {
     if (E <= 0) return;
-    compute_se3_basis_deg1_kernel<<<(E + 255) / 256, 256, 0, stream>>>(
-        d_rel_pos, E, d_basis_in0, d_basis_in1, d_basis_out0, d_basis_out1);
+    if (fast_fp32_basis) {
+        compute_se3_basis_deg1_f32_kernel<<<(E + 255) / 256, 256, 0, stream>>>(
+            d_rel_pos, E, d_basis_in0, d_basis_in1, d_basis_out0, d_basis_out1);
+    } else {
+        compute_se3_basis_deg1_kernel<<<(E + 255) / 256, 256, 0, stream>>>(
+            d_rel_pos, E, d_basis_in0, d_basis_in1, d_basis_out0, d_basis_out1);
+    }
 }
 
 void se3_transformer_forward_f32(
@@ -770,13 +927,15 @@ void se3_transformer_forward_f32(
     const float* d_e0,
     float* d_out0,
     float* d_out1,
-    DeviceArena& scratch) {
+    DeviceArena& scratch,
+    const BF16Shadow* bf16) {
     int N = graph.N;
     int E = graph.E;
     int C_hid = cfg.num_channels;
     int C_val = C_hid / cfg.channels_div;
     int E_in = cfg.edge_dim + 1;
     int mid = cfg.mid_dim;
+    bool use_fast = (bf16 != nullptr && bf16->active());
 
     // 1. Populated invariant edge features [E, edge_dim + 1]
     float* d_inv_edge = scratch.alloc<float>(static_cast<size_t>(std::max(E, 1)) * E_in);
@@ -802,24 +961,37 @@ void se3_transformer_forward_f32(
     float* d_mlp1 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * mid);
     float* d_mlp2 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * mid);
     float* d_rw = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * rw_max);
+    __nv_bfloat16* d_inv_edge_c_bf16 = use_fast ? scratch.alloc<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * E_in) : nullptr;
+    __nv_bfloat16* d_mlp2_bf16 = reinterpret_cast<__nv_bfloat16*>(d_mlp2);
 
     for (int e0_idx = 0; e0_idx < E; e0_idx += kEdgeChunk) {
         int ec = std::min(kEdgeChunk, E - e0_idx);
         compute_se3_basis_deg1(graph.d_rel_pos + static_cast<size_t>(e0_idx) * 3, ec,
-                               d_b_in0, d_b_in1, nullptr, nullptr, stream);
+                               d_b_in0, d_b_in1, nullptr, nullptr, stream, use_fast);
 
         const float* inv_e_c = d_inv_edge + static_cast<size_t>(e0_idx) * E_in;
+        if (use_fast) {
+            launch_cast_f32_to_bf16(inv_e_c, d_inv_edge_c_bf16, static_cast<size_t>(ec) * E_in, stream);
+        }
         const int32_t* src_c = graph.d_src + e0_idx;
         float* kv_c = d_kv + static_cast<size_t>(e0_idx) * (2 * C_val) * 4;
 
         // conv_in['0'] -> overwrite kv_c
-        run_radial_mlp_f32(cublas, stream, inv_e_c, w.kv_in0, d_rw, ec, E_in, mid, rw0_dim, d_mlp1, d_mlp2);
+        if (use_fast) {
+            run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.kv_in0, *bf16, d_rw, ec, E_in, mid, rw0_dim, d_mlp1, d_mlp2_bf16);
+        } else {
+            run_radial_mlp_f32(cublas, stream, inv_e_c, w.kv_in0, d_rw, ec, E_in, mid, rw0_dim, d_mlp1, d_mlp2);
+        }
         int tot_kv = ec * (2 * C_val) * 4;
         versatile_conv_single_deg_kernel<<<(tot_kv + 255) / 256, 256, 0, stream>>>(
             d_x0, src_c, d_rw, d_b_in0, kv_c, ec, cfg.l0_in, 2 * C_val, 1, 2, 4, false);
 
         // conv_in['1'] -> accumulate into kv_c
-        run_radial_mlp_f32(cublas, stream, inv_e_c, w.kv_in1, d_rw, ec, E_in, mid, rw1_dim, d_mlp1, d_mlp2);
+        if (use_fast) {
+            run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.kv_in1, *bf16, d_rw, ec, E_in, mid, rw1_dim, d_mlp1, d_mlp2_bf16);
+        } else {
+            run_radial_mlp_f32(cublas, stream, inv_e_c, w.kv_in1, d_rw, ec, E_in, mid, rw1_dim, d_mlp1, d_mlp2);
+        }
         versatile_conv_single_deg_kernel<<<(tot_kv + 255) / 256, 256, 0, stream>>>(
             d_x1, src_c, d_rw, d_b_in1, kv_c, ec, cfg.l1_in, 2 * C_val, 3, 4, 4, true);
     }
@@ -874,19 +1046,30 @@ void se3_transformer_forward_f32(
             int ec = std::min(kEdgeChunk, E - e0_idx);
             // Reuse d_b_in0 (size 8*ec) as d_b_out0 (size 8*ec) and d_b_in1 (size 48*ec) as d_b_out1 (size 48*ec)!
             compute_se3_basis_deg1(graph.d_rel_pos + static_cast<size_t>(e0_idx) * 3, ec,
-                                   nullptr, nullptr, d_b_in0, d_b_in1, stream);
+                                   nullptr, nullptr, d_b_in0, d_b_in1, stream, use_fast);
 
             const float* inv_e_c = d_inv_edge + static_cast<size_t>(e0_idx) * E_in;
+            if (use_fast) {
+                launch_cast_f32_to_bf16(inv_e_c, d_inv_edge_c_bf16, static_cast<size_t>(ec) * E_in, stream);
+            }
             const int32_t* src_c = graph.d_src + e0_idx;
 
-            run_radial_mlp_f32(cublas, stream, inv_e_c, w.fin_conv_out0, d_rw, ec, E_in, mid, rw_f0, d_mlp1, d_mlp2);
+            if (use_fast) {
+                run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.fin_conv_out0, *bf16, d_rw, ec, E_in, mid, rw_f0, d_mlp1, d_mlp2_bf16);
+            } else {
+                run_radial_mlp_f32(cublas, stream, inv_e_c, w.fin_conv_out0, d_rw, ec, E_in, mid, rw_f0, d_mlp1, d_mlp2);
+            }
             int tot0 = ec * cfg.l0_out;
             versatile_conv_fused_in_kernel<<<(tot0 + 255) / 256, 256, 0, stream>>>(
                 d_h0, d_h1, src_c, d_rw, d_b_in0,
                 d_eout0 + static_cast<size_t>(e0_idx) * cfg.l0_out,
                 ec, C_hid, cfg.l0_out, 2, 1);
 
-            run_radial_mlp_f32(cublas, stream, inv_e_c, w.fin_conv_out1, d_rw, ec, E_in, mid, rw_f1, d_mlp1, d_mlp2);
+            if (use_fast) {
+                run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.fin_conv_out1, *bf16, d_rw, ec, E_in, mid, rw_f1, d_mlp1, d_mlp2_bf16);
+            } else {
+                run_radial_mlp_f32(cublas, stream, inv_e_c, w.fin_conv_out1, d_rw, ec, E_in, mid, rw_f1, d_mlp1, d_mlp2);
+            }
             int tot1 = ec * cfg.l1_out * 3;
             versatile_conv_fused_in_kernel<<<(tot1 + 255) / 256, 256, 0, stream>>>(
                 d_h0, d_h1, src_c, d_rw, d_b_in1,

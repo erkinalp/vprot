@@ -447,11 +447,12 @@ int run_mpnn_rf2(int argc, char** argv) {
     std::string mpnn_w, rf2_w, input_path, out_qv, loops = "H1,H2,H3,L1,L2,L3";
     int seqs_per_struct = 2, recycles = 10;
     float temp = 0.1f;
+    bool fast_mode = false, use_graph = true;
     uint64_t seed = 42;
     auto print_usage = []() {
         fprintf(stderr, "Usage: cudesign-rfab run-mpnn-rf2 --mpnn-weights <w> --rf2-weights <w> "
                         "--input <pdb|qv> --out-quiver <out.qv> [--loops H1,H2,H3,L1,L2,L3] "
-                        "[--seqs-per-struct 2] [--recycles 10] [--temp 0.1] [--seed 42]\n");
+                        "[--seqs-per-struct 2] [--recycles 10] [--temp 0.1] [--seed 42] [--fast|--exact] [--no-cuda-graph]\n");
     };
     auto need_val = [&](int& i, const std::string& flag) -> const char* {
         if (i + 1 >= argc) throw std::runtime_error("Missing value for flag: " + flag);
@@ -469,6 +470,9 @@ int run_mpnn_rf2(int argc, char** argv) {
         else if (a == "--recycles") recycles = std::stoi(need_val(i, a));
         else if (a == "--temp") temp = std::stof(need_val(i, a));
         else if (a == "--seed") seed = std::stoull(need_val(i, a));
+        else if (a == "--fast") fast_mode = true;
+        else if (a == "--exact") fast_mode = false;
+        else if (a == "--no-cuda-graph") use_graph = false;
         else throw std::runtime_error("Unknown flag for run-mpnn-rf2: " + a);
     }
     if (mpnn_w.empty() || rf2_w.empty() || input_path.empty() || out_qv.empty()) {
@@ -484,7 +488,7 @@ int run_mpnn_rf2(int argc, char** argv) {
     ProteinMPNNEngine mpnn;
     mpnn.load_weights(mpnn_w);
     RF2AbEngine rf2;
-    rf2.load_weights(rf2_w);
+    rf2.load_weights(rf2_w, RF2Config(), fast_mode);
     auto t_loaded = std::chrono::high_resolution_clock::now();
 
     std::vector<BackbonePose> poses;
@@ -543,7 +547,7 @@ int run_mpnn_rf2(int argc, char** argv) {
             auto tr0 = std::chrono::high_resolution_clock::now();
             auto rf2_buf = build_rf2_inputs_resident(pose, seq_b, seed + pi * 1000 + b, rf2.stream());
             int best_cyc = 0;
-            auto cyc_res = rf2.predict(rf2_buf.as_inputs(), recycles, best_cyc, nullptr);
+            auto cyc_res = rf2.predict(rf2_buf.as_inputs(), recycles, best_cyc, nullptr, use_graph);
             auto tr1 = std::chrono::high_resolution_clock::now();
             rf2_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
 
@@ -738,7 +742,7 @@ int run_all(int argc, char** argv) {
     std::string loops_override;
     int L_legacy = 0, num_designs = 1, T = 50, seqs_per_design = 2, recycles = 10;
     float temp = 0.1f;
-    bool use_graph = true;
+    bool use_graph = true, fast_mode = false;
     uint64_t seed = 42;
     auto print_usage = []() {
         fprintf(stderr,
@@ -746,7 +750,7 @@ int run_all(int argc, char** argv) {
                 "  cudesign-rfab run-all --rfdiff-weights <w> --mpnn-weights <w> --rf2-weights <w>\n"
                 "    --target <target.pdb> --framework <framework.pdb> --design-loops \"H1:7,H2:6,H3:5-13\"\n"
                 "    [--hotspots \"T305,T456\"] --out-quiver <out.qv>\n"
-                "    [--num-designs 1] [--T 50] [--seqs-per-design 2] [--recycles 10] [--seed 42]\n"
+                "    [--num-designs 1] [--T 50] [--seqs-per-design 2] [--recycles 10] [--seed 42] [--fast|--exact] [--no-cuda-graph]\n"
                 "\nUsage (legacy pre-featurized init-dir mode):\n"
                 "  cudesign-rfab run-all --rfdiff-weights <w> --mpnn-weights <w> --rf2-weights <w>\n"
                 "    --init-dir <dir> --template-pdb <hlt.pdb> --L <L> --out-quiver <out.qv>\n");
@@ -778,6 +782,8 @@ int run_all(int argc, char** argv) {
         else if (a == "--loops") loops_override = need_val(i, a);
         else if (a == "--seed") seed = std::stoull(need_val(i, a));
         else if (a == "--no-cuda-graph") use_graph = false;
+        else if (a == "--fast") fast_mode = true;
+        else if (a == "--exact") fast_mode = false;
         else throw std::runtime_error("Unknown flag for run-all: " + a);
     }
 
@@ -802,11 +808,11 @@ int run_all(int argc, char** argv) {
     auto t_start = std::chrono::high_resolution_clock::now();
     // All 3 engines loaded ONCE and resident on GPU in one process!
     RFdiffAbEngine rfdiff;
-    rfdiff.load_weights(rfdiff_w);
+    rfdiff.load_weights(rfdiff_w, RFdiffConfig{}, fast_mode);
     ProteinMPNNEngine mpnn;
     mpnn.load_weights(mpnn_w);
     RF2AbEngine rf2;
-    rf2.load_weights(rf2_w);
+    rf2.load_weights(rf2_w, RF2Config(), fast_mode);
     auto t_loaded = std::chrono::high_resolution_clock::now();
 
     AbPose ab_pose;
@@ -972,7 +978,7 @@ int run_all(int argc, char** argv) {
             auto tr0 = std::chrono::high_resolution_clock::now();
             auto rf2_buf = build_rf2_inputs_resident(des_pose, seq_b, seed + d * 10000 + b, rf2.stream());
             int best_cyc = 0;
-            auto cyc_res = rf2.predict(rf2_buf.as_inputs(), recycles, best_cyc, nullptr);
+            auto cyc_res = rf2.predict(rf2_buf.as_inputs(), recycles, best_cyc, nullptr, use_graph);
             auto tr1 = std::chrono::high_resolution_clock::now();
             rf2_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
 
@@ -1008,9 +1014,10 @@ int run_all(int argc, char** argv) {
     double used_mib = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
     double load_ms = std::chrono::duration<double, std::milli>(t_loaded - t_start).count();
     double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-    printf("[cudesign-rfab] Resident 3-Stage Pipeline complete: %zu scored designs -> %s\n"
+    printf("[cudesign-rfab] Resident 3-Stage Pipeline (%s) complete: %zu scored designs -> %s\n"
            "  load=%.1fms | AbPose=%.2fms | RFdiffusion_Ab=%.1fms | ProteinMPNN=%.1fms | RF2_Ab=%.1fms | total=%.1fms | gpu_used=%.1f MiB (0 intermediate PDBs)\n",
-           out_recs.size(), out_qv.c_str(), load_ms, feat_ms, rfdiff_ms, mpnn_ms, rf2_ms, total_ms, used_mib);
+           fast_mode ? "bf16-fast" : "fp32-exact", out_recs.size(), out_qv.c_str(),
+           load_ms, feat_ms, rfdiff_ms, mpnn_ms, rf2_ms, total_ms, used_mib);
     return 0;
 }
 

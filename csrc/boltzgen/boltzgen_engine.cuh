@@ -228,11 +228,22 @@ void run_transition_f32(cublasHandle_t cublas, cudaStream_t stream,
                         int rows, int D, int H, int D_out, DeviceArena& scratch,
                         float beta_out = 0.0f);
 
+void run_transition_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                         const float* X, const TransitionWeights& w, const BF16Shadow& sh,
+                         float* Y, int rows, int D, int H, int D_out, DeviceArena& scratch,
+                         float beta_out = 0.0f);
+
 void run_pairformer_noseq_layer_f32(cublasHandle_t cublas, cudaStream_t stream,
                                     float* d_z, const float* d_pair_mask,
                                     const PairformerNoSeqLayerWeights& w,
                                     int N, int C, int tri_h_width, int tri_n_heads,
                                     DeviceArena& scratch);
+
+void run_pairformer_noseq_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                                     float* d_z, const float* d_pair_mask,
+                                     const PairformerNoSeqLayerWeights& w, const BF16Shadow& sh,
+                                     int N, int C, int tri_h_width, int tri_n_heads,
+                                     DeviceArena& scratch);
 
 void run_pairformer_layer_f32(cublasHandle_t cublas, cudaStream_t stream,
                               float* d_s, float* d_z,
@@ -242,12 +253,25 @@ void run_pairformer_layer_f32(cublasHandle_t cublas, cudaStream_t stream,
                               int tri_h_width, int tri_n_heads,
                               DeviceArena& scratch);
 
+void run_pairformer_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                               float* d_s, float* d_z,
+                               const float* d_mask, const float* d_pair_mask,
+                               const PairformerLayerWeights& w, const BF16Shadow& sh,
+                               int N, int C_s, int C_z, int n_heads_s,
+                               int tri_h_width, int tri_n_heads,
+                               DeviceArena& scratch);
+
 class BoltzGenEngine {
 public:
     BoltzGenEngine();
     ~BoltzGenEngine();
 
-    void load_weights(const std::string& cudw_path, const BoltzGenConfig& cfg = BoltzGenConfig{});
+    void load_weights(const std::string& cudw_path, const BoltzGenConfig& cfg = BoltzGenConfig{},
+                      bool fast_mode = false);
+
+    // Toggle BF16 Tensor Core fast mode (requires BF16 shadow; auto-built on demand)
+    void set_fast_mode(bool enabled);
+    bool fast_mode() const { return fast_mode_; }
 
     // Run full recycling trunk + DiffusionConditioning; keeps trunk & conditioning resident on GPU!
     void prepare_design(const BoltzGenHostInputs& in, int recycling_steps = 3,
@@ -270,6 +294,8 @@ private:
     cudaStream_t stream_ = nullptr;
     cublasHandle_t cublas_ = nullptr;
     WeightSlab slab_;
+    BF16Shadow shadow_;
+    bool fast_mode_ = false;
     BoltzGenConfig cfg_;
     BoltzGenWeights w_;
     DeviceArena scratch_;
@@ -293,6 +319,7 @@ private:
     float* d_atom_mask_ = nullptr;       // [M]
     float* d_atom_mask_k_ = nullptr;     // [K_win, 128]
     float* d_tok_mask_ = nullptr;        // [N]
+    float* d_pair_mask_ = nullptr;       // [N, N]
     int32_t* d_atom_to_tok_ = nullptr;   // [M]
 
     // Graph-captured step I/O buffers
@@ -304,6 +331,13 @@ private:
     cudaGraphExec_t diff_graph_exec_ = nullptr;
     int graph_M_ = 0;
     int graph_N_ = 0;
+
+    cudaGraph_t pf_graph_ = nullptr;
+    cudaGraphExec_t pf_graph_exec_ = nullptr;
+    int pf_graph_N_ = 0;
+    size_t pf_graph_scratch_used_ = 0;
+    const void* pf_graph_scratch_base_ = nullptr;
+    const void* diff_graph_scratch_base_ = nullptr;
 
     void destroy_diff_graph();
     void free_design_buffers();

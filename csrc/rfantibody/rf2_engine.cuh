@@ -181,19 +181,29 @@ public:
     RF2AbEngine(const RF2AbEngine&) = delete;
     RF2AbEngine& operator=(const RF2AbEngine&) = delete;
 
-    void load_weights(const std::string& cudw_path, const RF2Config& cfg = RF2Config());
+    void load_weights(const std::string& cudw_path, const RF2Config& cfg = RF2Config(), bool fast_mode = false);
+
+    void set_fast_mode(bool enabled);
+    bool fast_mode() const { return fast_mode_; }
 
     // Run num_recycles + 1 cycles (matching AbPredictor loop) resident on GPU.
     // Returns per-cycle results (and populates best_idx).
     std::vector<RF2CycleResult> predict(const RF2Inputs& in,
                                         int num_recycles,
                                         int& best_cycle_idx,
-                                        const RF2DebugDump* debug = nullptr);
+                                        const RF2DebugDump* debug = nullptr,
+                                        bool use_cuda_graph = true);
 
     const RF2Config& config() const { return cfg_; }
     cudaStream_t stream() const { return stream_; }
 
 private:
+    const BF16Shadow* opt_bf16() const { return (fast_mode_ && shadow_.active()) ? &shadow_ : nullptr; }
+    void ensure_workspace(int L);
+    void destroy_graph();
+
+    void run_cycle_trunk_on_device(int L, bool apply_mask_recycle, const RF2DebugDump* debug);
+
     void run_pair_str_to_pair(float* d_pair, const float* d_rbf, const float* d_state,
                               const PairStr2PairWeights& w,
                               int L, int C_pair, int n_head, int C_hidden, int C_state,
@@ -215,10 +225,32 @@ private:
 
     RF2Config cfg_;
     WeightSlab slab_;
+    BF16Shadow shadow_{};
+    bool fast_mode_ = false;
     RF2Weights w_{};
     cublasHandle_t cublas_ = nullptr;
     cudaStream_t stream_ = nullptr;
     DeviceArena scratch_;
+
+    // Persistent fixed-address workspace (enables whole-cycle CUDA Graph capture!)
+    int ws_L_ = 0;
+    size_t ws_base_offset_ = 0;
+    float *d_msa_lat_in_ = nullptr, *d_msa_full_in_ = nullptr;
+    int32_t *d_seq_ = nullptr, *d_idx_ = nullptr;
+    float *d_t1d_ = nullptr, *d_t2d_ = nullptr, *d_xyz_t_ = nullptr, *d_alpha_t_ = nullptr;
+    float *d_mask_t_ = nullptr, *d_mask_rec_ = nullptr;
+    float *d_msa_prev_ = nullptr, *d_pair_prev_ = nullptr, *d_state_prev_ = nullptr, *d_xyz_prev_ = nullptr;
+    float *d_templ_pair_add_ = nullptr, *d_templ_state_add_ = nullptr;
+    float *d_msa_ = nullptr, *d_msa_full_ = nullptr, *d_pair_ = nullptr;
+    float *d_state_top_ = nullptr, *d_state_full_ = nullptr;
+    float *d_R_ = nullptr, *d_T_ = nullptr, *d_xyz_in_ = nullptr, *d_xyz_cur_ = nullptr;
+    float *d_alpha_ = nullptr, *d_logits_pae_ = nullptr, *d_logits_lddt_ = nullptr;
+
+    cudaGraph_t trunk_graph_ = nullptr;
+    cudaGraphExec_t trunk_graph_exec_ = nullptr;
+    int graph_L_ = 0;
+    bool graph_fast_ = false;
+    const void* graph_scratch_base_ = nullptr;
 };
 
 } // namespace rfantibody

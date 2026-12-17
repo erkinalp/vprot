@@ -76,6 +76,7 @@ int run_verify(int argc, char** argv) {
     int M = 0, N = 0, S_msa = 1, recycles = 3;
     float sigma = 16.0f;
     bool test_graph = true;
+    bool fast_mode = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--weights" && i + 1 < argc) weights = argv[++i];
@@ -87,16 +88,19 @@ int run_verify(int argc, char** argv) {
         else if (a == "--recycles" && i + 1 < argc) recycles = std::stoi(argv[++i]);
         else if (a == "--sigma" && i + 1 < argc) sigma = std::stof(argv[++i]);
         else if (a == "--no-cuda-graph") test_graph = false;
+        else if (a == "--fast") fast_mode = true;
+        else if (a == "--exact") fast_mode = false;
+        else { fprintf(stderr, "Unknown flag for verify: %s\n", a.c_str()); return 1; }
     }
-    if (weights.empty() || fixture_dir.empty() || out_dir.empty() || M <= 0 || N <= 0) {
-        fprintf(stderr, "Usage: cudesign-boltzgen verify --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--sigma 16.0]\n");
+    if (weights.empty() || fixture_dir.empty() || out_dir.empty() || M <= 0 || N <= 0 || recycles < 0) {
+        fprintf(stderr, "Usage: cudesign-boltzgen verify --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--sigma 16.0] [--fast|--exact]\n");
         return 1;
     }
 
     std::filesystem::create_directories(out_dir);
     auto t0 = std::chrono::high_resolution_clock::now();
     BoltzGenEngine engine;
-    engine.load_weights(weights);
+    engine.load_weights(weights, BoltzGenConfig{}, fast_mode);
     auto t1 = std::chrono::high_resolution_clock::now();
 
     auto in = load_fixture(fixture_dir, M, N, S_msa);
@@ -148,6 +152,7 @@ int run_bench(int argc, char** argv) {
     std::string weights, fixture_dir;
     int M = 0, N = 0, S_msa = 1, recycles = 3, steps = 50;
     bool use_graph = true;
+    bool fast_mode = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--weights" && i + 1 < argc) weights = argv[++i];
@@ -158,18 +163,24 @@ int run_bench(int argc, char** argv) {
         else if (a == "--recycles" && i + 1 < argc) recycles = std::stoi(argv[++i]);
         else if (a == "--steps" && i + 1 < argc) steps = std::stoi(argv[++i]);
         else if (a == "--no-cuda-graph") use_graph = false;
+        else if (a == "--fast") fast_mode = true;
+        else if (a == "--exact") fast_mode = false;
+        else { fprintf(stderr, "Unknown flag for bench: %s\n", a.c_str()); return 1; }
     }
-    if (weights.empty() || fixture_dir.empty() || M <= 0 || N <= 0 || steps <= 0) {
-        fprintf(stderr, "Usage: cudesign-boltzgen bench --weights <cudw> --fixture <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--steps 50]\n");
+    if (weights.empty() || fixture_dir.empty() || M <= 0 || N <= 0 || steps <= 0 || recycles < 0) {
+        fprintf(stderr, "Usage: cudesign-boltzgen bench --weights <cudw> --fixture <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--steps 50] [--fast|--exact]\n");
         return 1;
     }
 
     auto t0 = std::chrono::high_resolution_clock::now();
     BoltzGenEngine engine;
-    engine.load_weights(weights);
+    engine.load_weights(weights, BoltzGenConfig{}, fast_mode);
     auto t1 = std::chrono::high_resolution_clock::now();
 
     auto in = load_fixture(fixture_dir, M, N, S_msa);
+    // Warmup trunk once before timing steady-state trunk+cond
+    engine.prepare_design(in, recycles);
+    auto t1b = std::chrono::high_resolution_clock::now();
     engine.prepare_design(in, recycles);
     auto t2 = std::chrono::high_resolution_clock::now();
 
@@ -188,10 +199,11 @@ int run_bench(int argc, char** argv) {
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     double used_mib = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
     double load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    double trunk_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    double trunk_ms = std::chrono::duration<double, std::milli>(t2 - t1b).count();
     double diff_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
-    printf("[cudesign-boltzgen] bench: M=%d N=%d rec=%d steps=%d graph=%d | load=%.1fms trunk+cond=%.1fms diff=%.1fms (%.2fms/step) | gpu_used=%.1f MiB\n",
-           M, N, recycles, steps, use_graph ? 1 : 0, load_ms, trunk_ms, diff_ms, diff_ms / steps, used_mib);
+    printf("[cudesign-boltzgen] bench (%s): M=%d N=%d rec=%d steps=%d graph=%d | load=%.1fms trunk+cond=%.1fms diff=%.1fms (%.2fms/step) | gpu_used=%.1f MiB\n",
+           fast_mode ? "bf16-fast" : "fp32-exact", M, N, recycles, steps, use_graph ? 1 : 0,
+           load_ms, trunk_ms, diff_ms, diff_ms / steps, used_mib);
     return 0;
 }
 

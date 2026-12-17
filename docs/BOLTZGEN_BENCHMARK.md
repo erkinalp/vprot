@@ -65,6 +65,25 @@ Verified across all 12 stages (4 recycling passes × 64 Pairformer blocks + 4 MS
 | 50-Step EDM Denoiser (CUDA Graph) | `1,014.6 ms` (`20.29 ms/step`) | **`794.3 ms` (`15.89 ms/step`)** | **`1.28×`** |
 | Standalone Total GPU Memory (weights + scratch + CUDA ctx) | `2,244 MiB` (PyTorch alloc only) | **`2,994.2 MiB` (full process)** | — |
 
+### Opt-In `--fast` Mode (BF16 Tensor Cores + Fused Epilogues + Persistent Pairformer & Diffusion CUDA Graphs)
+
+Because upstream `BoltzGen-1` runs in BF16-mixed precision (`torch.autocast("cuda", dtype=torch.bfloat16)`) by default, `cudesign-boltzgen` provides an opt-in `--fast` flag (while keeping strict lossless IEEE FP32 `--exact` as the default). `--fast` maintains a contiguous GPU BF16 shadow weight slab (`BF16Shadow`), keeps residuals, LayerNorms, softmax, and Tensor Core accumulation in FP32, uses L2-cache-resident in-place BF16 `TriAttn` (`chunk_i=32`), fuses `LN -> BF16`, `SwiGLU/SiLU -> BF16`, and warp-reduced `AttentionPairBias` TC kernels, and persists both the 64-block Pairformer and 24-layer Diffusion CUDA Graphs across calls.
+
+#### Paired L40S Performance (`3ivq.yaml`, `M=1600`, `N=176`, `rec=3`, 50 EDM Steps)
+
+| Engine / Precision Mode | Trunk + Cond (`rec=3`) | 50-Step EDM (`ms/step`) | Projected 500-Step Design | End-to-End Speedup vs PyTorch BF16+cuEq | Standalone GPU Memory |
+|---|---:|---:|---:|---:|---:|
+| Upstream PyTorch FP32 (`use_kernels=False`) | `1,656.4 ms` | `1,014.6 ms` (`20.29 ms/step`) | `11.80 s` | — | — |
+| Upstream PyTorch BF16-mixed (`use_kernels=False`) | `777.3 ms` | `1,161.7 ms` (`23.23 ms/step`) | `12.39 s` | `0.95×` | — |
+| Upstream PyTorch BF16-mixed + cuEquivariance (`use_kernels=True`) | `795.2 ms` | `1,093.8 ms` (`21.88 ms/step`) | `11.73 s` | `1.00×` | — |
+| **`cudesign-boltzgen --exact` (Strict IEEE FP32, default)** | `1,357.2 ms` | `807.6 ms` (`16.15 ms/step`) | `9.43 s` | `1.24×` | **`2,994.2 MiB`** |
+| **`cudesign-boltzgen --fast` (BF16 TC + Fused + Graphs)** | **`727.0 ms`** (`1.09×` vs cuEq / `2.28×` vs FP32) | **`201.9 ms` (`4.04 ms/step`, `5.42×` vs cuEq!)** | **`2.75 s`** | **`4.27×`** | `4,000.2 MiB` |
+
+#### `--fast` vs `--exact` FP32 Numerical Agreement (`3ivq.yaml`, `rec=3`, `sigma=16.0`)
+
+- `s_trunk`: `cos = 0.999972` | `z_trunk`: `cos = 0.999257` | `dc_c`: `cos = 1.000000`
+- `r_update`: `cos = 0.999616`, **`0.0557 Å` RMSD** | `x_denoised` (`c_out = 11.31` at `sigma = 16`): `cos = 0.999442`, `0.6305 Å` RMSD.
+
 ---
 
 ## 3. `Boltz-2` Refolding Bridge (`cf-af3 --model=boltz2`)

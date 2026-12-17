@@ -36,6 +36,7 @@ python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RFdiffusion
 
 # 3. Run the 100% standalone zero-Python 3-stage RFantibody pipeline directly from PDBs!
 #    (Native C++ AbPose -> RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab -> .qv, 0 intermediate PDBs)
+#    Default is strict lossless IEEE FP32 (--exact); pass --fast for BF16 Tensor Core + FP32 SE3 acceleration!
 ./build/cudesign-rfab run-all \
   --rfdiff-weights weights/rfantibody/rfdiffusion_ab.cudw \
   --mpnn-weights weights/rfantibody/proteinmpnn_v48_020.cudw \
@@ -45,7 +46,7 @@ python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RFdiffusion
   --design-loops "L1:8-13,L2:7,L3:9-11,H1:7,H2:6,H3:5-13" \
   --hotspots "T305,T456" \
   --num-designs 2 --seqs-per-design 2 --T 50 --recycles 10 \
-  --out-quiver designs.qv
+  --out-quiver designs.qv --fast
 
 # 4. Or inspect GPUs & built binaries via the optional Python CLI wrapper
 python -m cudesign.cli info
@@ -67,9 +68,10 @@ python cudesign/mpnn/pack_weights.py --ckpt weights/boltzgen/solublempnn_v_48_02
 # 2. Build cf-af3 for resident Boltz-2 refolding (optional, sm_80/89 example)
 bash third_party/colabfold-cuda/build.sh af3 --archs="80 89"
 
-# 3. Run strict IEEE FP32 oracle verification & paired benchmarks
+# 3. Run strict IEEE FP32 oracle verification & paired benchmarks (or --fast BF16 Tensor Core mode: 5.4x faster EDM!)
 python tests/boltzif_oracle.py --bench
 python tests/boltzgen_oracle.py --recycles 3 --sigma 16.0 --bench
+./build/cudesign-boltzgen bench --weights weights/boltzgen/boltzgen1_diverse.cudw --fixture fixtures/boltzgen_3ivq --M 1600 --N 176 --recycles 3 --steps 50 --fast
 ```
 
 ## Repository Layout

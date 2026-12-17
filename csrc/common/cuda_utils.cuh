@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cublas_v2.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
@@ -47,6 +48,7 @@ struct TensorView {
     uint64_t offset = 0;
     uint64_t nbytes = 0;
     void* d_ptr = nullptr;
+    void* d_ptr_bf16 = nullptr;
 
     int64_t numel() const {
         int64_t n = 1;
@@ -57,6 +59,21 @@ struct TensorView {
     const float* f32() const { return reinterpret_cast<const float*>(d_ptr); }
     const int32_t* i32() const { return reinterpret_cast<const int32_t*>(d_ptr); }
 };
+
+__global__ inline void slab_f32_to_bf16_kernel(const float* __restrict__ src,
+                                               __nv_bfloat16* __restrict__ dst,
+                                               size_t n) {
+    size_t idx4 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t base = idx4 * 4;
+    if (base + 3 < n) {
+        float4 v = reinterpret_cast<const float4*>(src)[idx4];
+        __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(dst + base);
+        d2[0] = __float22bfloat162_rn(make_float2(v.x, v.y));
+        d2[1] = __float22bfloat162_rn(make_float2(v.z, v.w));
+    } else {
+        for (size_t i = base; i < n; ++i) dst[i] = __float2bfloat16_rn(src[i]);
+    }
+}
 
 class WeightSlab {
 public:
@@ -71,7 +88,13 @@ public:
             cudaFree(d_slab_);
             d_slab_ = nullptr;
         }
+        if (d_bf16_slab_) {
+            cudaFree(d_bf16_slab_);
+            d_bf16_slab_ = nullptr;
+        }
         slab_bytes_ = 0;
+        bf16_bytes_ = 0;
+        bf16_only_2d_ = false;
         tensors_.clear();
     }
 
@@ -153,12 +176,52 @@ public:
     }
 
     const float* f32(const std::string& name) const { return get(name).f32(); }
-    uint64_t total_bytes() const { return slab_bytes_; }
+    const __nv_bfloat16* bf16(const std::string& name) const {
+        const auto& tv = get(name);
+        if (!d_bf16_slab_) {
+            throw std::runtime_error("WeightSlab::bf16 called without BF16 slab initialized for: " + name);
+        }
+        if (bf16_only_2d_) {
+            if (!tv.d_ptr_bf16) {
+                throw std::runtime_error("Tensor not stored in BF16 slab: " + name);
+            }
+            return reinterpret_cast<const __nv_bfloat16*>(tv.d_ptr_bf16);
+        }
+        return reinterpret_cast<const __nv_bfloat16*>(
+            reinterpret_cast<const uint8_t*>(d_bf16_slab_) + (tv.offset / 2));
+    }
+    const float* raw_f32_base() const { return reinterpret_cast<const float*>(d_slab_); }
+    size_t raw_f32_count() const { return slab_bytes_ / sizeof(float); }
+    const __nv_bfloat16* raw_bf16_base() const { return reinterpret_cast<const __nv_bfloat16*>(d_bf16_slab_); }
+    bool has_bf16() const { return d_bf16_slab_ != nullptr; }
+
+    // Build contiguous BF16 shadow of FP32 slab on GPU (keeps original FP32 slab intact; 1-cycle pointer map)
+    void build_bf16_shadow(cudaStream_t stream = nullptr) {
+        if (!d_slab_ || slab_bytes_ == 0) return;
+        if (d_bf16_slab_) return;
+        size_t n_f32 = slab_bytes_ / sizeof(float);
+        bf16_bytes_ = n_f32 * sizeof(__nv_bfloat16);
+        bf16_only_2d_ = false;
+        CUDA_CHECK(cudaMalloc(&d_bf16_slab_, bf16_bytes_));
+        size_t n4 = (n_f32 + 3) / 4;
+        slab_f32_to_bf16_kernel<<<(n4 + 255) / 256, 256, 0, stream>>>(
+            reinterpret_cast<const float*>(d_slab_),
+            reinterpret_cast<__nv_bfloat16*>(d_bf16_slab_),
+            n_f32);
+        CUDA_CHECK(cudaGetLastError());
+        if (stream) CUDA_CHECK(cudaStreamSynchronize(stream));
+        else CUDA_CHECK(cudaDeviceSynchronize());
+    }
+
+    uint64_t total_bytes() const { return slab_bytes_ + bf16_bytes_; }
     size_t num_tensors() const { return tensors_.size(); }
 
 private:
     void* d_slab_ = nullptr;
+    void* d_bf16_slab_ = nullptr;
     uint64_t slab_bytes_ = 0;
+    uint64_t bf16_bytes_ = 0;
+    bool bf16_only_2d_ = false;
     std::unordered_map<std::string, TensorView> tensors_;
 };
 
@@ -198,6 +261,7 @@ public:
 
     size_t used() const { return offset_; }
     size_t capacity() const { return capacity_; }
+    const void* base() const { return base_; }
 
     void release() {
         if (base_) {
@@ -219,6 +283,32 @@ struct ArenaScope {
     size_t saved;
     explicit ArenaScope(DeviceArena& a) : arena(a), saved(a.used()) {}
     ~ArenaScope() { arena.set_used(saved); }
+};
+
+struct StreamCaptureGuard {
+    cudaStream_t stream;
+    bool active = false;
+    explicit StreamCaptureGuard(cudaStream_t s) : stream(s) {
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        active = true;
+    }
+    StreamCaptureGuard(const StreamCaptureGuard&) = delete;
+    StreamCaptureGuard& operator=(const StreamCaptureGuard&) = delete;
+    StreamCaptureGuard(StreamCaptureGuard&&) = delete;
+    StreamCaptureGuard& operator=(StreamCaptureGuard&&) = delete;
+    void end(cudaGraph_t* out_graph) {
+        if (active) {
+            active = false;
+            CUDA_CHECK(cudaStreamEndCapture(stream, out_graph));
+        }
+    }
+    ~StreamCaptureGuard() {
+        if (active) {
+            cudaGraph_t discarded = nullptr;
+            cudaStreamEndCapture(stream, &discarded);
+            if (discarded) cudaGraphDestroy(discarded);
+        }
+    }
 };
 
 // Row-major FP32 GEMM wrapper: C[M, N] = alpha * A[M, K] @ B^T[K, N] + beta * C[M, N]

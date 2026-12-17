@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_utils.cuh"
+#include "tc_ops.cuh"
 #include <cstdint>
 #include <string>
 
@@ -89,9 +90,10 @@ void compute_se3_basis_deg1(const float* d_rel_pos, int E,
                             float* d_basis_in1,
                             float* d_basis_out0,
                             float* d_basis_out1,
-                            cudaStream_t stream);
+                            cudaStream_t stream,
+                            bool fast_fp32_basis = false);
 
-// Run full zero-DGL SE3Transformer forward pass (strict FP32):
+// Run full zero-DGL SE3Transformer forward pass (strict FP32, or BF16 TC + FP32 basis when bf16 != nullptr):
 //   d_x0:   [N, l0_in]
 //   d_x1:   [N, l1_in, 3]
 //   d_e0:   [E, edge_dim]
@@ -108,7 +110,8 @@ void se3_transformer_forward_f32(
     const float* d_e0,
     float* d_out0,
     float* d_out1,
-    DeviceArena& scratch);
+    DeviceArena& scratch,
+    const BF16Shadow* bf16 = nullptr);
 
 } // namespace rfantibody
 } // namespace cudesign

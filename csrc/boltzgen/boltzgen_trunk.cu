@@ -176,6 +176,179 @@ __global__ void tri_out_unpack_gate_kernel(
     O[dst] = O_ch[idx] * gv;
 }
 
+// ---------------- BF16 Tensor Core Fast Path Kernels ----------------
+
+__global__ void trimul_gate_split_bf16_kernel(
+    const float* __restrict__ p_in,
+    const float* __restrict__ g_in,
+    const float* __restrict__ mask,
+    __nv_bfloat16* __restrict__ A_cnn,
+    __nv_bfloat16* __restrict__ B_cnn,
+    int N, int C) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t NN = static_cast<size_t>(N) * N;
+    size_t total = NN * C;
+    if (idx >= total) return;
+    int c = static_cast<int>(idx % C);
+    size_t ij = idx / C;
+    float m = mask ? mask[ij] : 1.0f;
+    size_t base = ij * (2 * C);
+    float pa = p_in[base + c];
+    float ga = g_in[base + c];
+    float pb = p_in[base + C + c];
+    float gb = g_in[base + C + c];
+    A_cnn[static_cast<size_t>(c) * NN + ij] = __float2bfloat16_rn(pa * (1.0f / (1.0f + expf(-ga))) * m);
+    B_cnn[static_cast<size_t>(c) * NN + ij] = __float2bfloat16_rn(pb * (1.0f / (1.0f + expf(-gb))) * m);
+}
+
+// Fused transpose [C, N, N] -> [N, N, C] + FP32 LayerNorm -> BF16 (saves 2 full HBM passes!)
+__global__ void transpose_cnn_ln_to_bf16_kernel(
+    const float* __restrict__ src_cnn,   // [C, NN]
+    const float* __restrict__ ln_w,      // [C]
+    const float* __restrict__ ln_b,      // [C]
+    __nv_bfloat16* __restrict__ dst_nnc, // [NN, C]
+    int N, int C) {
+    size_t ij = blockIdx.x;
+    size_t NN = static_cast<size_t>(N) * N;
+    if (ij >= NN) return;
+
+    float sum = 0.0f;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        sum += src_cnn[static_cast<size_t>(c) * NN + ij];
+    }
+    __shared__ float smem[32];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+    if (lane == 0) smem[wid] = sum;
+    __syncthreads();
+    int nwarps = (blockDim.x + 31) >> 5;
+    if (wid == 0) {
+        sum = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+        if (lane == 0) smem[0] = sum / static_cast<float>(C);
+    }
+    __syncthreads();
+    float mean = smem[0];
+
+    float vsum = 0.0f;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        float d = src_cnn[static_cast<size_t>(c) * NN + ij] - mean;
+        vsum += d * d;
+    }
+    for (int off = 16; off > 0; off >>= 1) vsum += __shfl_down_sync(0xffffffff, vsum, off);
+    if (lane == 0) smem[wid] = vsum;
+    __syncthreads();
+    if (wid == 0) {
+        vsum = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) vsum += __shfl_down_sync(0xffffffff, vsum, off);
+        if (lane == 0) smem[0] = rsqrtf(vsum / static_cast<float>(C) + kBoltzLnEps);
+    }
+    __syncthreads();
+    float inv_std = smem[0];
+
+    __nv_bfloat16* out_row = dst_nnc + ij * C;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        float v = (src_cnn[static_cast<size_t>(c) * NN + ij] - mean) * inv_std;
+        if (ln_w) v *= ln_w[c];
+        if (ln_b) v += ln_b[c];
+        out_row[c] = __float2bfloat16_rn(v);
+    }
+}
+
+__global__ void tri_qkv_pack_bf16_kernel(
+    const __nv_bfloat16* __restrict__ Q,
+    const __nv_bfloat16* __restrict__ K,
+    const __nv_bfloat16* __restrict__ V,
+    __nv_bfloat16* __restrict__ Q_ch,
+    __nv_bfloat16* __restrict__ K_ch,
+    __nv_bfloat16* __restrict__ V_ch,
+    int i0, int ci, int N, int H, int hd) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(ci) * H * N * hd;
+    if (idx >= total) return;
+    int d = static_cast<int>(idx % hd);
+    size_t tmp = idx / hd;
+    int j = static_cast<int>(tmp % N);
+    tmp /= N;
+    int h = static_cast<int>(tmp % H);
+    int di = static_cast<int>(tmp / H);
+    int D = H * hd;
+    size_t src = (static_cast<size_t>(i0 + di) * N + j) * D + h * hd + d;
+    Q_ch[idx] = Q[src];
+    K_ch[idx] = K[src];
+    V_ch[idx] = V[src];
+}
+
+// 1-warp-per-row in-place BF16 triangle bias + mask + FP32 softmax -> BF16 (L2-resident, zero __syncthreads!)
+__global__ void tri_bias_mask_softmax_inplace_bf16_kernel(
+    __nv_bfloat16* __restrict__ S_ch,    // [ci*H, N, N] (in/out)
+    const float* __restrict__ tri_bias,  // [N, N, H]
+    const float* __restrict__ mask,      // [N, N] or nullptr
+    int i0, int ci, int N, int H) {
+    size_t warp_id = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    size_t num_rows = static_cast<size_t>(ci) * H * N;
+    if (warp_id >= num_rows) return;
+    int lane = threadIdx.x & 31;
+
+    int j = static_cast<int>(warp_id % N);
+    size_t bh = warp_id / N;
+    int h = static_cast<int>(bh % H);
+    int di = static_cast<int>(bh / H);
+    int i = i0 + di;
+
+    __nv_bfloat16* s_row = S_ch + warp_id * N;
+    const float* b_row = tri_bias + static_cast<size_t>(j) * N * H + h;
+    const float* m_row = mask ? (mask + static_cast<size_t>(i) * N) : nullptr;
+
+    float mx = -1e30f;
+    for (int k = lane; k < N; k += 32) {
+        float v = __bfloat162float(s_row[k]) + b_row[static_cast<size_t>(k) * H];
+        if (m_row) v += (m_row[k] - 1.0f) * 1e9f;
+        if (v > mx) mx = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float o = __shfl_xor_sync(0xffffffff, mx, off);
+        if (o > mx) mx = o;
+    }
+
+    float sum = 0.0f;
+    for (int k = lane; k < N; k += 32) {
+        float v = __bfloat162float(s_row[k]) + b_row[static_cast<size_t>(k) * H];
+        if (m_row) v += (m_row[k] - 1.0f) * 1e9f;
+        sum += expf(v - mx);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffff, sum, off);
+    }
+    float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (int k = lane; k < N; k += 32) {
+        float v = __bfloat162float(s_row[k]) + b_row[static_cast<size_t>(k) * H];
+        if (m_row) v += (m_row[k] - 1.0f) * 1e9f;
+        s_row[k] = __float2bfloat16_rn(expf(v - mx) * inv);
+    }
+}
+
+__global__ void tri_out_unpack_gate_to_bf16_kernel(
+    const float* __restrict__ O_ch,
+    const float* __restrict__ G,
+    __nv_bfloat16* __restrict__ O_bf16,
+    int i0, int ci, int N, int H, int hd) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(ci) * H * N * hd;
+    if (idx >= total) return;
+    int d = static_cast<int>(idx % hd);
+    size_t tmp = idx / hd;
+    int j = static_cast<int>(tmp % N);
+    tmp /= N;
+    int h = static_cast<int>(tmp % H);
+    int di = static_cast<int>(tmp / H);
+    int D = H * hd;
+    size_t dst = (static_cast<size_t>(i0 + di) * N + j) * D + h * hd + d;
+    float gv = 1.0f / (1.0f + expf(-G[dst]));
+    O_bf16[dst] = __float2bfloat16_rn(O_ch[idx] * gv);
+}
+
 // PairWeightedAveraging softmax over j for each (h, i): b[h, i, j] = softmax(proj_z[i, j, h] + (1 - mask[i,j]) * -1e6)
 __global__ void pwa_softmax_kernel(const float* __restrict__ b_nnh, // [N, N, H]
                                    const float* __restrict__ mask,  // [N, N]
@@ -652,6 +825,231 @@ void run_pairformer_layer_f32(cublasHandle_t cublas, cudaStream_t stream,
 }
 
 // ============================================================================
+// BF16 Tensor Core Fast Path Trunk Building Blocks (FP32 residuals/norms)
+// ============================================================================
+
+void run_transition_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                         const float* X, const TransitionWeights& w, const BF16Shadow& sh,
+                         float* Y, int rows, int D, int H, int D_out, DeviceArena& scratch,
+                         float beta_out) {
+    ArenaScope scope(scratch);
+    __nv_bfloat16* x_ln = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows) * D);
+    float* h1 = scratch.alloc<float>(static_cast<size_t>(rows) * H);
+    float* h2 = scratch.alloc<float>(static_cast<size_t>(rows) * H);
+    __nv_bfloat16* h_mid = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows) * H);
+
+    launch_layernorm_to_bf16(X, w.norm_w, w.norm_b, x_ln, rows, D, kBoltzLnEps, stream);
+    linear_bf16_f32out(cublas, stream, x_ln, sh.map(w.fc1_w), nullptr, h1, rows, H, D);
+    linear_bf16_f32out(cublas, stream, x_ln, sh.map(w.fc2_w), nullptr, h2, rows, H, D);
+    size_t tot_h = static_cast<size_t>(rows) * H;
+    silu_mul_to_bf16_kernel<<<(tot_h + 255) / 256, 256, 0, stream>>>(h1, h2, h_mid, tot_h);
+    linear_bf16_f32out(cublas, stream, h_mid, sh.map(w.fc3_w), nullptr, Y, rows, D_out, H, beta_out);
+}
+
+static void run_trimul_resadd_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                                   float* d_z, const float* d_mask,
+                                   const TriMulWeights& w, const BF16Shadow& sh,
+                                   int N, int C, bool outgoing, DeviceArena& scratch) {
+    ArenaScope scope(scratch);
+    int NN = N * N;
+    __nv_bfloat16* z_ln = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * C);
+    float* p_in = scratch.alloc<float>(static_cast<size_t>(NN) * (2 * C));
+    float* g_in = scratch.alloc<float>(static_cast<size_t>(NN) * (2 * C));
+    __nv_bfloat16* A_cnn = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(C) * NN);
+    __nv_bfloat16* B_cnn = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(C) * NN);
+    float* C_cnn = scratch.alloc<float>(static_cast<size_t>(C) * NN);
+
+    launch_layernorm_to_bf16(d_z, w.norm_in_w, w.norm_in_b, z_ln, NN, C, kBoltzLnEps, stream);
+    linear_bf16_f32out(cublas, stream, z_ln, sh.map(w.p_in_w), nullptr, p_in, NN, 2 * C, C);
+    linear_bf16_f32out(cublas, stream, z_ln, sh.map(w.g_in_w), nullptr, g_in, NN, 2 * C, C);
+
+    size_t tot = static_cast<size_t>(NN) * C;
+    trimul_gate_split_bf16_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(p_in, g_in, d_mask, A_cnn, B_cnn, N, C);
+
+    float alpha = 1.0f, beta = 0.0f;
+    long long stride = static_cast<long long>(NN);
+    if (outgoing) {
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, N, N, &alpha,
+            B_cnn, CUDA_R_16BF, N, stride,
+            A_cnn, CUDA_R_16BF, N, stride,
+            &beta,
+            C_cnn, CUDA_R_32F, N, stride,
+            C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else {
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+            cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            N, N, N, &alpha,
+            B_cnn, CUDA_R_16BF, N, stride,
+            A_cnn, CUDA_R_16BF, N, stride,
+            &beta,
+            C_cnn, CUDA_R_32F, N, stride,
+            C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+
+    // Fused transpose [C, NN] -> [NN, C] + FP32 LayerNorm -> BF16
+    __nv_bfloat16* c_ln = A_cnn; // reuse A_cnn buffer!
+    float* p_out = p_in;         // reuse p_in (has 2*NN*C capacity)
+    float* g_out = g_in;         // reuse g_in
+    int ln_threads = (C <= 64) ? 64 : ((C <= 128) ? 128 : 256);
+    transpose_cnn_ln_to_bf16_kernel<<<NN, ln_threads, 0, stream>>>(C_cnn, w.norm_out_w, w.norm_out_b, c_ln, N, C);
+    linear_bf16_f32out(cublas, stream, c_ln, sh.map(w.p_out_w), nullptr, p_out, NN, C, C);
+    linear_bf16_f32out(cublas, stream, z_ln, sh.map(w.g_out_w), nullptr, g_out, NN, C, C);
+    sigmoid_gate_resadd_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(d_z, g_out, p_out, tot);
+}
+
+static void run_triattn_resadd_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                                    float* d_z, const float* d_mask,
+                                    const TriAttnWeights& w, const BF16Shadow& sh,
+                                    int N, int C, int hd, int H, bool starting,
+                                    DeviceArena& scratch) {
+    ArenaScope scope(scratch);
+    int NN = N * N;
+    int D = H * hd;
+    float* x_work = d_z;
+    const float* m_work = d_mask;
+    if (!starting) {
+        x_work = scratch.alloc<float>(static_cast<size_t>(NN) * C);
+        size_t tot = static_cast<size_t>(NN) * C;
+        transpose_pair_ij_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(d_z, x_work, N, C);
+        if (d_mask) {
+            float* m_t = scratch.alloc<float>(NN);
+            transpose_pair_ij_kernel<<<(NN + 255) / 256, 256, 0, stream>>>(d_mask, m_t, N, 1);
+            m_work = m_t;
+        }
+    }
+
+    __nv_bfloat16* x_ln = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * C);
+    __nv_bfloat16* Q = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * D);
+    __nv_bfloat16* K = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * D);
+    __nv_bfloat16* V = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * D);
+    float* G = scratch.alloc<float>(static_cast<size_t>(NN) * D);
+    float* B_tri = scratch.alloc<float>(static_cast<size_t>(NN) * H);
+    __nv_bfloat16* O_bf16 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * D);
+
+    launch_layernorm_to_bf16(x_work, w.ln_w, w.ln_b, x_ln, NN, C, kBoltzLnEps, stream);
+    linear_bf16_bf16out(cublas, stream, x_ln, sh.map(w.q_w), nullptr, Q, NN, D, C);
+    linear_bf16_bf16out(cublas, stream, x_ln, sh.map(w.k_w), nullptr, K, NN, D, C);
+    linear_bf16_bf16out(cublas, stream, x_ln, sh.map(w.v_w), nullptr, V, NN, D, C);
+    linear_bf16_f32out(cublas, stream, x_ln, sh.map(w.g_w), nullptr, G, NN, D, C);
+    linear_bf16_f32out(cublas, stream, x_ln, sh.map(w.bias_w), nullptr, B_tri, NN, H, C);
+
+    // L2-cache-resident chunked in-place BF16 Triangle Attention (chunk_i=32 -> ~7.9 MB at N=176!)
+    int chunk_i = std::min(N, 32);
+    size_t max_qkv = static_cast<size_t>(chunk_i) * H * N * hd;
+    size_t max_scores = static_cast<size_t>(chunk_i) * H * NN;
+    __nv_bfloat16* Q_ch = scratch.alloc<__nv_bfloat16>(max_qkv);
+    __nv_bfloat16* K_ch = scratch.alloc<__nv_bfloat16>(max_qkv);
+    __nv_bfloat16* V_ch = scratch.alloc<__nv_bfloat16>(max_qkv);
+    __nv_bfloat16* S_ch = scratch.alloc<__nv_bfloat16>(max_scores);
+    float* O_ch = scratch.alloc<float>(max_qkv);
+
+    float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    float one = 1.0f, zero = 0.0f;
+    long long stride_nhd = static_cast<long long>(N) * hd;
+    long long stride_nn = static_cast<long long>(NN);
+
+    for (int i0 = 0; i0 < N; i0 += chunk_i) {
+        int ci = std::min(chunk_i, N - i0);
+        int batch_cnt = ci * H;
+        size_t tot_ch = static_cast<size_t>(batch_cnt) * N * hd;
+
+        tri_qkv_pack_bf16_kernel<<<(tot_ch + 255) / 256, 256, 0, stream>>>(
+            Q, K, V, Q_ch, K_ch, V_ch, i0, ci, N, H, hd);
+
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, N, hd, &scale,
+            K_ch, CUDA_R_16BF, hd, stride_nhd,
+            Q_ch, CUDA_R_16BF, hd, stride_nhd,
+            &zero,
+            S_ch, CUDA_R_16BF, N, stride_nn,
+            batch_cnt, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+        size_t sm_threads = static_cast<size_t>(batch_cnt) * N * 32;
+        tri_bias_mask_softmax_inplace_bf16_kernel<<<(sm_threads + 127) / 128, 128, 0, stream>>>(
+            S_ch, B_tri, m_work, i0, ci, N, H);
+
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+            cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            hd, N, N, &one,
+            V_ch, CUDA_R_16BF, hd, stride_nhd,
+            S_ch, CUDA_R_16BF, N, stride_nn,
+            &zero,
+            O_ch, CUDA_R_32F, hd, stride_nhd,
+            batch_cnt, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+        tri_out_unpack_gate_to_bf16_kernel<<<(tot_ch + 255) / 256, 256, 0, stream>>>(
+            O_ch, G, O_bf16, i0, ci, N, H, hd);
+    }
+
+    if (starting) {
+        linear_bf16_f32out(cublas, stream, O_bf16, sh.map(w.o_w), nullptr, d_z, NN, C, D, /*beta=*/1.0f);
+    } else {
+        float* o_proj = scratch.alloc<float>(static_cast<size_t>(NN) * C);
+        float* o_t = scratch.alloc<float>(static_cast<size_t>(NN) * C);
+        linear_bf16_f32out(cublas, stream, O_bf16, sh.map(w.o_w), nullptr, o_proj, NN, C, D);
+        size_t tot_c = static_cast<size_t>(NN) * C;
+        transpose_pair_ij_kernel<<<(tot_c + 255) / 256, 256, 0, stream>>>(o_proj, o_t, N, C);
+        add_inplace_kernel<<<(tot_c + 255) / 256, 256, 0, stream>>>(d_z, o_t, tot_c);
+    }
+}
+
+void run_pairformer_noseq_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                                     float* d_z, const float* d_pair_mask,
+                                     const PairformerNoSeqLayerWeights& w, const BF16Shadow& sh,
+                                     int N, int C, int tri_h_width, int tri_n_heads,
+                                     DeviceArena& scratch) {
+    run_trimul_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_mul_out, sh, N, C, true, scratch);
+    run_trimul_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_mul_in, sh, N, C, false, scratch);
+    run_triattn_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_att_start, sh, N, C, tri_h_width, tri_n_heads, true, scratch);
+    run_triattn_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_att_end, sh, N, C, tri_h_width, tri_n_heads, false, scratch);
+    run_transition_bf16(cublas, stream, d_z, w.transition_z, sh, d_z, N * N, C, C * 4, C, scratch, /*beta_out=*/1.0f);
+}
+
+void run_pairformer_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                               float* d_s, float* d_z,
+                               const float* d_mask, const float* d_pair_mask,
+                               const PairformerLayerWeights& w, const BF16Shadow& sh,
+                               int N, int C_s, int C_z, int n_heads_s,
+                               int tri_h_width, int tri_n_heads,
+                               DeviceArena& scratch) {
+    // 1. Pair track
+    run_pairformer_noseq_layer_bf16(cublas, stream, d_z, d_pair_mask, w.pair, sh, N, C_z, tri_h_width, tri_n_heads, scratch);
+
+    // 2. Single track: BF16 TC AttentionPairBias + Transition_s
+    {
+        ArenaScope sc(scratch);
+        int NN = N * N;
+        int hd = C_s / n_heads_s;
+        __nv_bfloat16* s_ln = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * C_s);
+        __nv_bfloat16* z_ln = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * C_z);
+        float* z_bias = scratch.alloc<float>(static_cast<size_t>(NN) * n_heads_s);
+        __nv_bfloat16* Q = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * C_s);
+        __nv_bfloat16* K = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * C_s);
+        __nv_bfloat16* V = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * C_s);
+        float* G = scratch.alloc<float>(static_cast<size_t>(N) * C_s);
+        __nv_bfloat16* O_bf16 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(N) * C_s);
+
+        launch_layernorm_to_bf16(d_s, w.pre_norm_s_w, w.pre_norm_s_b, s_ln, N, C_s, kBoltzLnEps, stream);
+        launch_layernorm_to_bf16(d_z, w.attn_z_ln_w, w.attn_z_ln_b, z_ln, NN, C_z, kBoltzLnEps, stream);
+        linear_bf16_f32out(cublas, stream, z_ln, sh.map(w.attn_z_w), nullptr, z_bias, NN, n_heads_s, C_z);
+
+        linear_bf16_bf16out(cublas, stream, s_ln, sh.map(w.attn_q_w), w.attn_q_b, Q, N, C_s, C_s);
+        linear_bf16_bf16out(cublas, stream, s_ln, sh.map(w.attn_k_w), nullptr, K, N, C_s, C_s);
+        linear_bf16_bf16out(cublas, stream, s_ln, sh.map(w.attn_v_w), nullptr, V, N, C_s, C_s);
+        linear_bf16_f32out(cublas, stream, s_ln, sh.map(w.attn_g_w), nullptr, G, N, C_s, C_s);
+
+        launch_attn_pair_bias_bf16_tc(cublas, stream, Q, K, V, G, z_bias, d_mask, O_bf16,
+                                      1, N, N, n_heads_s, hd, n_heads_s, 0, scratch);
+        linear_bf16_f32out(cublas, stream, O_bf16, sh.map(w.attn_o_w), nullptr, d_s, N, C_s, C_s, /*beta=*/1.0f);
+    }
+
+    run_transition_bf16(cublas, stream, d_s, w.transition_s, sh, d_s, N, C_s, C_s * 4, C_s, scratch, /*beta_out=*/1.0f);
+}
+
+// ============================================================================
 // Weight Binding Helpers & Trunk Execution
 // ============================================================================
 
@@ -709,9 +1107,37 @@ static ProjLNWeights bind_proj_ln(const WeightSlab& slab, const std::string& pfx
     };
 }
 
-void BoltzGenEngine::load_weights(const std::string& cudw_path, const BoltzGenConfig& cfg) {
+void BoltzGenEngine::set_fast_mode(bool enabled) {
+    if (enabled == fast_mode_) return;
+    destroy_diff_graph();
+    fast_mode_ = enabled;
+    if (fast_mode_) {
+        if (slab_.total_bytes() > 0 && !slab_.has_bf16()) {
+            slab_.build_bf16_shadow(stream_);
+        }
+        if (slab_.has_bf16()) {
+            shadow_.f32_base = slab_.raw_f32_base();
+            shadow_.f32_count = slab_.raw_f32_count();
+            shadow_.bf16_base = slab_.raw_bf16_base();
+        }
+        CUBLAS_CHECK(cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH));
+    } else {
+        CUBLAS_CHECK(cublasSetMathMode(cublas_, CUBLAS_PEDANTIC_MATH));
+    }
+}
+
+void BoltzGenEngine::load_weights(const std::string& cudw_path, const BoltzGenConfig& cfg, bool fast_mode) {
+    destroy_diff_graph();
+    free_design_buffers();
     cfg_ = cfg;
     slab_.load(cudw_path, stream_);
+    fast_mode_ = false;
+    shadow_ = BF16Shadow{};
+    if (fast_mode) {
+        set_fast_mode(true);
+    } else {
+        CUBLAS_CHECK(cublasSetMathMode(cublas_, CUBLAS_PEDANTIC_MATH));
+    }
 
     w_.embedder = bind_input_embedder(slab_, cfg_.embedder, "input_embedder.");
     w_.s_init_w = slab_.f32("s_init.weight");
@@ -924,10 +1350,8 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
     check_sz("msa_feat", in.msa_feat.size(), SN * 36);
     check_sz("msa_mask", in.msa_mask.size(), SN);
 
-    // Always invalidate cached CUDA Graph before scratch_.reserve() may relocate scratch_.base_!
-    destroy_diff_graph();
-
-    // Exact peak scratch budget across InputEmbedder, DistanceTokenEncoder, MSAModule, Pairformer, & DiffusionConditioning
+    // Invalidate cached graphs only if scratch_.reserve() relocated base or (M, N) changed!
+    const void* old_base = scratch_.base();
     size_t peak_embed_dc = Mz * 7200 * sizeof(float) + NN * 768 * sizeof(float);
     size_t peak_dte = NN * 3200 * sizeof(float) + Nz * 1024 * sizeof(float);
     size_t peak_msa = NN * 2200 * sizeof(float) + SN * 1150 * sizeof(float);
@@ -940,6 +1364,9 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
         peak_tri + 64ULL * 1024 * 1024,
     });
     scratch_.reserve(scratch_bytes);
+    if (scratch_.base() != old_base) {
+        destroy_diff_graph();
+    }
     scratch_.reset();
     alloc_design_buffers(M, N);
     h_atom_mask_ = in.atom_pad_mask;
@@ -1074,12 +1501,12 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
             d_z_init, d_cc_out, d_cc, w_.cc_unspec, w_.cc_unsel, N, cfg_.token_z);
     }
 
-    // 4. Precompute pair_mask [N, N], TokenDistance a_ij [N, N, 64], and MSA m_init [S, N, 64] once before recycles!
+    // 4. Precompute pair_mask [N, N] into persistent d_pair_mask_, TokenDistance a_ij [N, N, 64], and MSA m_init [S, N, 64]
     std::vector<float> h_pair_mask(NN);
     for (int i = 0; i < N; ++i)
         for (int j = 0; j < N; ++j)
             h_pair_mask[static_cast<size_t>(i) * N + j] = in.token_pad_mask[i] * in.token_pad_mask[j];
-    float* d_pair_mask = scratch_.alloc<float>(NN);
+    float* d_pair_mask = d_pair_mask_;
     CUDA_CHECK(cudaMemcpyAsync(d_pair_mask, h_pair_mask.data(), NN * sizeof(float), cudaMemcpyHostToDevice, stream_));
 
     float* d_td_a_ij = scratch_.alloc<float>(static_cast<size_t>(NN) * cfg_.token_distance_dim);
@@ -1100,12 +1527,22 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
         size_t tot_4nn = static_cast<size_t>(4) * NN;
         build_dist_tok_enc_in_kernel<<<(tot_4nn + 255) / 256, 256, 0, stream_>>>(
             d_bb4, d_rel_pos_, w_.td_gauss_offset, d_dte_in, N, gcoeff);
-        run_transition_f32(cublas_, stream_, d_dte_in, w_.td_dist_trans, d_dte_out,
-                           static_cast<int>(tot_4nn), 161, 128, 128, scratch_);
-        // Allocate d_td_550 AFTER run_transition_f32 frees x_ln/h1/h2 to cut peak scratch by 550*NN floats
+        if (fast_mode_) {
+            run_transition_bf16(cublas_, stream_, d_dte_in, w_.td_dist_trans, shadow_, d_dte_out,
+                                static_cast<int>(tot_4nn), 161, 128, 128, scratch_);
+        } else {
+            run_transition_f32(cublas_, stream_, d_dte_in, w_.td_dist_trans, d_dte_out,
+                               static_cast<int>(tot_4nn), 161, 128, 128, scratch_);
+        }
+        // Allocate d_td_550 AFTER run_transition frees x_ln/h1/h2 to cut peak scratch by 550*NN floats
         float* d_td_550 = scratch_.alloc<float>(NN * 550);
         assemble_td_a_in_kernel<<<(NN + 255) / 256, 256, 0, stream_>>>(d_cc, d_dte_out, d_td_m, d_td_550, N);
-        linear_f32(cublas_, stream_, d_td_550, w_.td_a_proj_w, nullptr, d_td_a_ij, static_cast<int>(NN), cfg_.token_distance_dim, 550);
+        if (fast_mode_) {
+            linear_f32in_bf16tc_f32out(cublas_, stream_, d_td_550, shadow_.map(w_.td_a_proj_w), nullptr,
+                                       d_td_a_ij, static_cast<int>(NN), cfg_.token_distance_dim, 550, scratch_);
+        } else {
+            linear_f32(cublas_, stream_, d_td_550, w_.td_a_proj_w, nullptr, d_td_a_ij, static_cast<int>(NN), cfg_.token_distance_dim, 550);
+        }
     }
 
     float* d_m_init = scratch_.alloc<float>(static_cast<size_t>(S_msa) * N * cfg_.msa_s);
@@ -1138,109 +1575,185 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
     CUDA_CHECK(cudaMemsetAsync(d_z_trunk_, 0, static_cast<size_t>(NN) * cfg_.token_z * sizeof(float), stream_));
 
     for (int rec = 0; rec <= recycling_steps; ++rec) {
-        // s = s_init + s_recycle(s_norm(s)), z = z_init + z_recycle(z_norm(z))
-        {
-            ArenaScope rs(scratch_);
-            float* d_sn = scratch_.alloc<float>(static_cast<size_t>(N) * cfg_.token_s);
-            float* d_zn = scratch_.alloc<float>(static_cast<size_t>(NN) * cfg_.token_z);
-            launch_layernorm_f32(d_s_trunk_, w_.s_norm_w, w_.s_norm_b, d_sn, N, cfg_.token_s, stream_);
-            launch_layernorm_f32(d_z_trunk_, w_.z_norm_w, w_.z_norm_b, d_zn, NN, cfg_.token_z, stream_);
-            CUDA_CHECK(cudaMemcpyAsync(d_s_trunk_, d_s_init, static_cast<size_t>(N) * cfg_.token_s * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-            CUDA_CHECK(cudaMemcpyAsync(d_z_trunk_, d_z_init, static_cast<size_t>(NN) * cfg_.token_z * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-            linear_f32(cublas_, stream_, d_sn, w_.s_recycle_w, nullptr, d_s_trunk_, N, cfg_.token_s, cfg_.token_s, /*beta=*/1.0f);
-            linear_f32(cublas_, stream_, d_zn, w_.z_recycle_w, nullptr, d_z_trunk_, NN, cfg_.token_z, cfg_.token_z, /*beta=*/1.0f);
-        }
-
-        // TokenDistanceModule: v = z_proj(z_norm(z)) + a_ij; v = v + pf(v); z += u_proj(relu(v_norm(v)))
-        {
-            ArenaScope ts(scratch_);
-            int C_td = cfg_.token_distance_dim;
-            float* z_ln = scratch_.alloc<float>(static_cast<size_t>(NN) * cfg_.token_z);
-            float* v_in = scratch_.alloc<float>(static_cast<size_t>(NN) * C_td);
-            float* v_pf = scratch_.alloc<float>(static_cast<size_t>(NN) * C_td);
-            launch_layernorm_f32(d_z_trunk_, w_.td_z_norm_w, w_.td_z_norm_b, z_ln, NN, cfg_.token_z, stream_);
-            CUDA_CHECK(cudaMemcpyAsync(v_in, d_td_a_ij, static_cast<size_t>(NN) * C_td * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-            linear_f32(cublas_, stream_, z_ln, w_.td_z_proj_w, nullptr, v_in, NN, C_td, cfg_.token_z, /*beta=*/1.0f);
-            CUDA_CHECK(cudaMemcpyAsync(v_pf, v_in, static_cast<size_t>(NN) * C_td * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-            for (int l = 0; l < cfg_.token_distance_blocks; ++l) {
-                run_pairformer_noseq_layer_f32(cublas_, stream_, v_pf, d_pair_mask, w_.td_layers[l],
-                                               N, C_td, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
-            }
-            size_t tot_v = NN * C_td;
-            add_inplace_kernel<<<(tot_v + 255) / 256, 256, 0, stream_>>>(v_in, v_pf, tot_v);
-            launch_layernorm_f32(v_in, w_.td_v_norm_w, w_.td_v_norm_b, v_pf, NN, C_td, stream_);
-            relu_inplace_f32_kernel<<<(tot_v + 255) / 256, 256, 0, stream_>>>(v_pf, tot_v);
-            linear_f32(cublas_, stream_, v_pf, w_.td_u_proj_w, nullptr, d_z_trunk_, NN, cfg_.token_z, C_td, /*beta=*/1.0f);
-        }
-
-        // MSAModule (4 blocks; note boltz.py:919 does z = z + msa_module(z, ...), i.e. msaDoubleAddPair!)
-        {
-            ArenaScope ms(scratch_);
-            int C_m = cfg_.msa_s;
-            int C_z = cfg_.token_z;
-            float* d_z_msa = scratch_.alloc<float>(static_cast<size_t>(NN) * C_z);
-            float* d_m = scratch_.alloc<float>(static_cast<size_t>(S_msa) * N * C_m);
-            CUDA_CHECK(cudaMemcpyAsync(d_z_msa, d_z_trunk_, static_cast<size_t>(NN) * C_z * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-            CUDA_CHECK(cudaMemcpyAsync(d_m, d_m_init, static_cast<size_t>(S_msa) * N * C_m * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-
-            for (int l = 0; l < cfg_.msa_blocks; ++l) {
-                const auto& ml = w_.msa_layers[l];
-                // 1) PairWeightedAveraging (c_m=64, c_z=128, c_h=32, num_heads=8 -> 256)
-                {
-                    ArenaScope ps(scratch_);
-                    int SN = S_msa * N;
-                    float* m_ln = scratch_.alloc<float>(static_cast<size_t>(SN) * C_m);
-                    float* z_ln = scratch_.alloc<float>(static_cast<size_t>(NN) * C_z);
-                    float* v_m = scratch_.alloc<float>(static_cast<size_t>(SN) * 256);
-                    float* g_m = scratch_.alloc<float>(static_cast<size_t>(SN) * 256);
-                    float* b_z = scratch_.alloc<float>(static_cast<size_t>(NN) * 8);
-                    float* w_z = scratch_.alloc<float>(static_cast<size_t>(8) * NN);
-                    float* o_m = scratch_.alloc<float>(static_cast<size_t>(SN) * 256);
-
-                    launch_layernorm_f32(d_m, ml.pwa_norm_m_w, ml.pwa_norm_m_b, m_ln, SN, C_m, stream_);
-                    launch_layernorm_f32(d_z_msa, ml.pwa_norm_z_w, ml.pwa_norm_z_b, z_ln, NN, C_z, stream_);
-                    linear_f32(cublas_, stream_, m_ln, ml.pwa_proj_m_w, nullptr, v_m, SN, 256, C_m);
-                    linear_f32(cublas_, stream_, m_ln, ml.pwa_proj_g_w, nullptr, g_m, SN, 256, C_m);
-                    linear_f32(cublas_, stream_, z_ln, ml.pwa_proj_z_w, nullptr, b_z, NN, 8, C_z);
-                    pwa_softmax_kernel<<<dim3(N, 8), 1, 0, stream_>>>(b_z, d_pair_mask, w_z, N, 8);
-                    pwa_weighted_sum_gate_kernel<<<dim3(SN, 8), 32, 0, stream_>>>(w_z, v_m, g_m, o_m, S_msa, N, 8, 32);
-                    linear_f32(cublas_, stream_, o_m, ml.pwa_proj_o_w, nullptr, d_m, SN, C_m, 256, /*beta=*/1.0f);
+            // s = s_init + s_recycle(s_norm(s)), z = z_init + z_recycle(z_norm(z))
+            {
+                ArenaScope rs(scratch_);
+                if (fast_mode_) {
+                    __nv_bfloat16* d_sn = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(N) * cfg_.token_s);
+                    __nv_bfloat16* d_zn = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * cfg_.token_z);
+                    launch_layernorm_to_bf16(d_s_trunk_, w_.s_norm_w, w_.s_norm_b, d_sn, N, cfg_.token_s, kBoltzLnEps, stream_);
+                    launch_layernorm_to_bf16(d_z_trunk_, w_.z_norm_w, w_.z_norm_b, d_zn, static_cast<int>(NN), cfg_.token_z, kBoltzLnEps, stream_);
+                    CUDA_CHECK(cudaMemcpyAsync(d_s_trunk_, d_s_init, static_cast<size_t>(N) * cfg_.token_s * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                    CUDA_CHECK(cudaMemcpyAsync(d_z_trunk_, d_z_init, static_cast<size_t>(NN) * cfg_.token_z * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                    linear_bf16_f32out(cublas_, stream_, d_sn, shadow_.map(w_.s_recycle_w), nullptr, d_s_trunk_, N, cfg_.token_s, cfg_.token_s, /*beta=*/1.0f);
+                    linear_bf16_f32out(cublas_, stream_, d_zn, shadow_.map(w_.z_recycle_w), nullptr, d_z_trunk_, static_cast<int>(NN), cfg_.token_z, cfg_.token_z, /*beta=*/1.0f);
+                } else {
+                    float* d_sn = scratch_.alloc<float>(static_cast<size_t>(N) * cfg_.token_s);
+                    float* d_zn = scratch_.alloc<float>(static_cast<size_t>(NN) * cfg_.token_z);
+                    launch_layernorm_f32(d_s_trunk_, w_.s_norm_w, w_.s_norm_b, d_sn, N, cfg_.token_s, stream_);
+                    launch_layernorm_f32(d_z_trunk_, w_.z_norm_w, w_.z_norm_b, d_zn, static_cast<int>(NN), cfg_.token_z, stream_);
+                    CUDA_CHECK(cudaMemcpyAsync(d_s_trunk_, d_s_init, static_cast<size_t>(N) * cfg_.token_s * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                    CUDA_CHECK(cudaMemcpyAsync(d_z_trunk_, d_z_init, static_cast<size_t>(NN) * cfg_.token_z * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                    linear_f32(cublas_, stream_, d_sn, w_.s_recycle_w, nullptr, d_s_trunk_, N, cfg_.token_s, cfg_.token_s, /*beta=*/1.0f);
+                    linear_f32(cublas_, stream_, d_zn, w_.z_recycle_w, nullptr, d_z_trunk_, static_cast<int>(NN), cfg_.token_z, cfg_.token_z, /*beta=*/1.0f);
                 }
-                // 2) MSA Transition
-                run_transition_f32(cublas_, stream_, d_m, ml.msa_transition, d_m, S_msa * N, C_m, C_m * 4, C_m, scratch_, /*beta_out=*/1.0f);
-
-                // 3) OuterProductMean (c_in=64, c_hidden=32, c_out=128)
-                {
-                    ArenaScope os(scratch_);
-                    int SN = S_msa * N;
-                    float* m_ln = scratch_.alloc<float>(static_cast<size_t>(SN) * C_m);
-                    float* pa = scratch_.alloc<float>(static_cast<size_t>(SN) * 32);
-                    float* pb = scratch_.alloc<float>(static_cast<size_t>(SN) * 32);
-                    float* z_opm = scratch_.alloc<float>(static_cast<size_t>(NN) * 1024);
-
-                    launch_layernorm_f32(d_m, ml.opm_norm_w, ml.opm_norm_b, m_ln, SN, C_m, stream_);
-                    linear_f32(cublas_, stream_, m_ln, ml.opm_proj_a_w, nullptr, pa, SN, 32, C_m);
-                    linear_f32(cublas_, stream_, m_ln, ml.opm_proj_b_w, nullptr, pb, SN, 32, C_m);
-                    size_t tot_a = static_cast<size_t>(SN) * 32;
-                    opm_mask_mul_kernel<<<(tot_a + 255) / 256, 256, 0, stream_>>>(pa, pb, d_msa_mask, S_msa, N, 32);
-                    opm_compute_kernel<<<NN, 256, 0, stream_>>>(pa, pb, d_msa_mask, z_opm, S_msa, N, 32);
-                    linear_f32(cublas_, stream_, z_opm, ml.opm_proj_o_w, ml.opm_proj_o_b, d_z_msa, NN, C_z, 1024, /*beta=*/1.0f);
-                }
-                // 4) PairformerNoSeqLayer(128)
-                run_pairformer_noseq_layer_f32(cublas_, stream_, d_z_msa, d_pair_mask, ml.pairformer,
-                                               N, C_z, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
             }
-            size_t tot_z = NN * C_z;
-            add_inplace_kernel<<<(tot_z + 255) / 256, 256, 0, stream_>>>(d_z_trunk_, d_z_msa, tot_z);
-        }
 
-        // PairformerModule (64 blocks!)
-        for (int l = 0; l < cfg_.pairformer_blocks; ++l) {
-            run_pairformer_layer_f32(cublas_, stream_, d_s_trunk_, d_z_trunk_, d_tok_mask_, d_pair_mask,
-                                     w_.pf_layers[l], N, cfg_.token_s, cfg_.token_z, cfg_.pairformer_heads,
-                                     cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+            // TokenDistanceModule: v = z_proj(z_norm(z)) + a_ij; v = v + pf(v); z += u_proj(relu(v_norm(v)))
+            {
+                ArenaScope ts(scratch_);
+                int C_td = cfg_.token_distance_dim;
+                float* v_in = scratch_.alloc<float>(static_cast<size_t>(NN) * C_td);
+                float* v_pf = scratch_.alloc<float>(static_cast<size_t>(NN) * C_td);
+                CUDA_CHECK(cudaMemcpyAsync(v_in, d_td_a_ij, static_cast<size_t>(NN) * C_td * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                if (fast_mode_) {
+                    __nv_bfloat16* z_ln = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * cfg_.token_z);
+                    launch_layernorm_to_bf16(d_z_trunk_, w_.td_z_norm_w, w_.td_z_norm_b, z_ln, static_cast<int>(NN), cfg_.token_z, kBoltzLnEps, stream_);
+                    linear_bf16_f32out(cublas_, stream_, z_ln, shadow_.map(w_.td_z_proj_w), nullptr, v_in, static_cast<int>(NN), C_td, cfg_.token_z, /*beta=*/1.0f);
+                } else {
+                    float* z_ln = scratch_.alloc<float>(static_cast<size_t>(NN) * cfg_.token_z);
+                    launch_layernorm_f32(d_z_trunk_, w_.td_z_norm_w, w_.td_z_norm_b, z_ln, static_cast<int>(NN), cfg_.token_z, stream_);
+                    linear_f32(cublas_, stream_, z_ln, w_.td_z_proj_w, nullptr, v_in, static_cast<int>(NN), C_td, cfg_.token_z, /*beta=*/1.0f);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(v_pf, v_in, static_cast<size_t>(NN) * C_td * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                for (int l = 0; l < cfg_.token_distance_blocks; ++l) {
+                    if (fast_mode_) {
+                        run_pairformer_noseq_layer_bf16(cublas_, stream_, v_pf, d_pair_mask, w_.td_layers[l], shadow_,
+                                                        N, C_td, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+                    } else {
+                        run_pairformer_noseq_layer_f32(cublas_, stream_, v_pf, d_pair_mask, w_.td_layers[l],
+                                                       N, C_td, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+                    }
+                }
+                size_t tot_v = NN * C_td;
+                add_inplace_kernel<<<(tot_v + 255) / 256, 256, 0, stream_>>>(v_in, v_pf, tot_v);
+                if (fast_mode_) {
+                    __nv_bfloat16* v_bf16 = scratch_.alloc<__nv_bfloat16>(tot_v);
+                    launch_layernorm_relu_to_bf16(v_in, w_.td_v_norm_w, w_.td_v_norm_b, v_bf16, static_cast<int>(NN), C_td, kBoltzLnEps, stream_);
+                    linear_bf16_f32out(cublas_, stream_, v_bf16, shadow_.map(w_.td_u_proj_w), nullptr, d_z_trunk_, static_cast<int>(NN), cfg_.token_z, C_td, /*beta=*/1.0f);
+                } else {
+                    launch_layernorm_f32(v_in, w_.td_v_norm_w, w_.td_v_norm_b, v_pf, static_cast<int>(NN), C_td, stream_);
+                    relu_inplace_f32_kernel<<<(tot_v + 255) / 256, 256, 0, stream_>>>(v_pf, tot_v);
+                    linear_f32(cublas_, stream_, v_pf, w_.td_u_proj_w, nullptr, d_z_trunk_, static_cast<int>(NN), cfg_.token_z, C_td, /*beta=*/1.0f);
+                }
+            }
+
+            // MSAModule (4 blocks; note boltz.py:919 does z = z + msa_module(z, ...), i.e. msaDoubleAddPair!)
+            {
+                ArenaScope ms(scratch_);
+                int C_m = cfg_.msa_s;
+                int C_z = cfg_.token_z;
+                float* d_z_msa = scratch_.alloc<float>(static_cast<size_t>(NN) * C_z);
+                float* d_m = scratch_.alloc<float>(static_cast<size_t>(S_msa) * N * C_m);
+                CUDA_CHECK(cudaMemcpyAsync(d_z_msa, d_z_trunk_, static_cast<size_t>(NN) * C_z * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                CUDA_CHECK(cudaMemcpyAsync(d_m, d_m_init, static_cast<size_t>(S_msa) * N * C_m * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+
+                for (int l = 0; l < cfg_.msa_blocks; ++l) {
+                    const auto& ml = w_.msa_layers[l];
+                    // 1) PairWeightedAveraging
+                    {
+                        ArenaScope ps(scratch_);
+                        int SN_i = S_msa * N;
+                        float* m_ln = scratch_.alloc<float>(static_cast<size_t>(SN_i) * C_m);
+                        float* z_ln = scratch_.alloc<float>(static_cast<size_t>(NN) * C_z);
+                        float* v_m = scratch_.alloc<float>(static_cast<size_t>(SN_i) * 256);
+                        float* g_m = scratch_.alloc<float>(static_cast<size_t>(SN_i) * 256);
+                        float* b_z = scratch_.alloc<float>(static_cast<size_t>(NN) * 8);
+                        float* w_z = scratch_.alloc<float>(static_cast<size_t>(8) * NN);
+                        float* o_m = scratch_.alloc<float>(static_cast<size_t>(SN_i) * 256);
+
+                        launch_layernorm_f32(d_m, ml.pwa_norm_m_w, ml.pwa_norm_m_b, m_ln, SN_i, C_m, stream_);
+                        launch_layernorm_f32(d_z_msa, ml.pwa_norm_z_w, ml.pwa_norm_z_b, z_ln, static_cast<int>(NN), C_z, stream_);
+                        linear_f32(cublas_, stream_, m_ln, ml.pwa_proj_m_w, nullptr, v_m, SN_i, 256, C_m);
+                        linear_f32(cublas_, stream_, m_ln, ml.pwa_proj_g_w, nullptr, g_m, SN_i, 256, C_m);
+                        linear_f32(cublas_, stream_, z_ln, ml.pwa_proj_z_w, nullptr, b_z, static_cast<int>(NN), 8, C_z);
+                        pwa_softmax_kernel<<<dim3(N, 8), 1, 0, stream_>>>(b_z, d_pair_mask, w_z, N, 8);
+                        pwa_weighted_sum_gate_kernel<<<dim3(SN_i, 8), 32, 0, stream_>>>(w_z, v_m, g_m, o_m, S_msa, N, 8, 32);
+                        linear_f32(cublas_, stream_, o_m, ml.pwa_proj_o_w, nullptr, d_m, SN_i, C_m, 256, /*beta=*/1.0f);
+                    }
+                    // 2) MSA Transition
+                    if (fast_mode_) {
+                        run_transition_bf16(cublas_, stream_, d_m, ml.msa_transition, shadow_, d_m, S_msa * N, C_m, C_m * 4, C_m, scratch_, /*beta_out=*/1.0f);
+                    } else {
+                        run_transition_f32(cublas_, stream_, d_m, ml.msa_transition, d_m, S_msa * N, C_m, C_m * 4, C_m, scratch_, /*beta_out=*/1.0f);
+                    }
+
+                    // 3) OuterProductMean
+                    {
+                        ArenaScope os(scratch_);
+                        int SN_i = S_msa * N;
+                        float* m_ln = scratch_.alloc<float>(static_cast<size_t>(SN_i) * C_m);
+                        float* pa = scratch_.alloc<float>(static_cast<size_t>(SN_i) * 32);
+                        float* pb = scratch_.alloc<float>(static_cast<size_t>(SN_i) * 32);
+                        float* z_opm = scratch_.alloc<float>(static_cast<size_t>(NN) * 1024);
+
+                        launch_layernorm_f32(d_m, ml.opm_norm_w, ml.opm_norm_b, m_ln, SN_i, C_m, stream_);
+                        linear_f32(cublas_, stream_, m_ln, ml.opm_proj_a_w, nullptr, pa, SN_i, 32, C_m);
+                        linear_f32(cublas_, stream_, m_ln, ml.opm_proj_b_w, nullptr, pb, SN_i, 32, C_m);
+                        size_t tot_a = static_cast<size_t>(SN_i) * 32;
+                        opm_mask_mul_kernel<<<(tot_a + 255) / 256, 256, 0, stream_>>>(pa, pb, d_msa_mask, S_msa, N, 32);
+                        opm_compute_kernel<<<static_cast<int>(NN), 256, 0, stream_>>>(pa, pb, d_msa_mask, z_opm, S_msa, N, 32);
+                        if (fast_mode_) {
+                            linear_f32in_bf16tc_f32out(cublas_, stream_, z_opm, shadow_.map(ml.opm_proj_o_w),
+                                                       ml.opm_proj_o_b, d_z_msa, static_cast<int>(NN), C_z, 1024, scratch_, /*beta=*/1.0f);
+                        } else {
+                            linear_f32(cublas_, stream_, z_opm, ml.opm_proj_o_w, ml.opm_proj_o_b, d_z_msa, static_cast<int>(NN), C_z, 1024, /*beta=*/1.0f);
+                        }
+                    }
+                    // 4) PairformerNoSeqLayer(128)
+                    if (fast_mode_) {
+                        run_pairformer_noseq_layer_bf16(cublas_, stream_, d_z_msa, d_pair_mask, ml.pairformer, shadow_,
+                                                        N, C_z, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+                    } else {
+                        run_pairformer_noseq_layer_f32(cublas_, stream_, d_z_msa, d_pair_mask, ml.pairformer,
+                                                       N, C_z, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+                    }
+                }
+                size_t tot_z = NN * C_z;
+                add_inplace_kernel<<<(tot_z + 255) / 256, 256, 0, stream_>>>(d_z_trunk_, d_z_msa, tot_z);
+            }
+
+            // PairformerModule (64 blocks!) — in --fast mode, persist CUDA Graph across recycles & calls!
+            auto run_pf64 = [&]() {
+                for (int l = 0; l < cfg_.pairformer_blocks; ++l) {
+                    if (fast_mode_) {
+                        run_pairformer_layer_bf16(cublas_, stream_, d_s_trunk_, d_z_trunk_, d_tok_mask_, d_pair_mask,
+                                                  w_.pf_layers[l], shadow_, N, cfg_.token_s, cfg_.token_z, cfg_.pairformer_heads,
+                                                  cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+                    } else {
+                        run_pairformer_layer_f32(cublas_, stream_, d_s_trunk_, d_z_trunk_, d_tok_mask_, d_pair_mask,
+                                                 w_.pf_layers[l], N, cfg_.token_s, cfg_.token_z, cfg_.pairformer_heads,
+                                                 cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+                    }
+                }
+            };
+
+            if (fast_mode_) {
+                bool graph_valid = (pf_graph_exec_ != nullptr && pf_graph_N_ == N &&
+                                    pf_graph_scratch_used_ == scratch_.used() &&
+                                    pf_graph_scratch_base_ == scratch_.base());
+                if (graph_valid) {
+                    CUDA_CHECK(cudaGraphLaunch(pf_graph_exec_, stream_));
+                } else if (recycling_steps == 0 || rec == 0) {
+                    // Warmup on rec 0 before capturing on rec 1 (or run eagerly when recycling_steps == 0)
+                    run_pf64();
+                } else {
+                    if (pf_graph_exec_) { cudaGraphExecDestroy(pf_graph_exec_); pf_graph_exec_ = nullptr; }
+                    if (pf_graph_) { cudaGraphDestroy(pf_graph_); pf_graph_ = nullptr; }
+                    CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    StreamCaptureGuard cap(stream_);
+                    run_pf64();
+                    cap.end(&pf_graph_);
+                    CUDA_CHECK(cudaGraphInstantiate(&pf_graph_exec_, pf_graph_, nullptr, nullptr, 0));
+                    pf_graph_N_ = N;
+                    pf_graph_scratch_used_ = scratch_.used();
+                    pf_graph_scratch_base_ = scratch_.base();
+                    CUDA_CHECK(cudaGraphLaunch(pf_graph_exec_, stream_));
+                }
+            } else {
+                run_pf64();
+            }
         }
-    }
 
     if (dbg) {
         dbg->s_trunk.resize(static_cast<size_t>(N) * cfg_.token_s);

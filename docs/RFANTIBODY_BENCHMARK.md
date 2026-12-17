@@ -97,3 +97,18 @@ All parity checks compare native CUDA outputs against deterministic upstream `Ro
   - **Multi-Design VHH (`h-NbBCII10` + `rsv_site3`, 2 designs × 2 seqs = 4 scored designs):** Design 0 sampled `L=370` (`H3:11`) and Design 1 sampled `L=365` (`H3:6`) with automatic CUDA Graph re-capture; **`AbPose = 2.83 ms` total (`1.4 ms/design`)**, `load = 998.1 ms`, `RFdiffusion_Ab = 83.49 s`, `ProteinMPNN = 159.4 ms`, `RF2_Ab = 52.11 s`, **Total = `136.79 s`**, **`4,082.2 MiB`** VRAM, top `RF2_pLDDT = 0.9073`, 0 intermediate PDBs, all 4 `.qv` records verified by upstream `Quiver`.
   - **Fab H+L (`hu-4D5-8_Fv` + `rsv_site3`, 1 design × 1 seq, 6 CDR loops):** Sampled `L=475` (`binder=224`, `H1:7, H2:6, H3:6, L1:13, L2:7, L3:9`); **`AbPose = 2.46 ms`**, `load = 345.2 ms`, `RFdiffusion_Ab = 76.26 s`, `ProteinMPNN = 127.4 ms`, `RF2_Ab = 24.13 s`, **Total = `100.90 s`**, **`5,230.2 MiB`** VRAM, **`RF2_pLDDT = 0.9116`**, `.qv` verified by upstream `Quiver` (1,900 ATOM lines, `H/L/T` chains, 48 CDR labels).
 - **Blackwell (`sm_120`) Compatibility:** Upstream PyTorch 2.3+cu118+DGL fails on Blackwell RTX PRO 6000 (`no kernel image`), whereas `cuDesign` compiles and passes lossless parity natively on `sm_80;89;90;120;121`.
+
+### 3.4 Opt-In `--fast` Mode (BF16 Tensor Cores + Pure-FP32 `SE3` Basis + Whole-Cycle CUDA Graphs)
+
+While strict IEEE FP32 (`--exact`, `CUBLAS_PEDANTIC_MATH`) remains the default, `cudesign-rf2`, `cudesign-rfdiff`, and `cudesign-rfab` now also provide an opt-in `--fast` flag combining:
+- Contiguous GPU BF16 shadow weights (`BF16Shadow`) with FP32 Tensor Core accumulation, FP32 residuals, FP32 LayerNorms, and FP32 softmax across `TriMul`, `BiasedAxialAttn`, `MSARowAttn`, `MSAColAttn`, `MSA2Pair`, `FFN`, and `SE3` `RadialMLP`.
+- Pure-FP32 closed-form `l ∈ {0, 1, 2}` spherical harmonics / Wigner-3j basis (`compute_se3_basis_deg1_f32_kernel`, replacing 1/64th-rate FP64 on L40S/Blackwell) + register-cached `versatile_conv` contractions.
+- Whole-cycle 40-block trunk CUDA Graph capture in `RF2AbEngine` (cycles `1..recycles`, active in both `--exact` and `--fast`) alongside `RFdiffAbEngine` trunk CUDA Graphs.
+
+#### Measured Performance & Parity on NVIDIA RTX PRO 6000 Blackwell (`VHH`, `L=364` / `L=370`)
+
+| Engine / Stage | `--exact` (Strict FP32, Default) | **`--fast` (BF16 TC + FP32 SE3 + Graph)** | Speedup vs FP32 | Accuracy (`--fast` vs `--exact`) | GPU VRAM (`--fast`) |
+|---|---:|---:|---:|---|---:|
+| **`cudesign-rf2`** (10 recycles = 11 cycles, `L=364`) | `7,315.0 ms` (`665.0 ms/cycle`; `0.00016 Å` vs PyTorch) | **`4,163.4 ms` (`378.5 ms/cycle`)** | **`1.76×`** | `0.25 Å` Cα RMSD, `\|ΔpLDDT\|=0.00035`, `\|Δi_pAE\|=0.030` | `2,576.2 MiB` |
+| **`cudesign-rfdiff`** (50 steps, CUDA Graph, `L=364`) | `25,362.5 ms` (`507.3 ms/step`; `0.00013 Å` vs PyTorch) | **`13,431.3 ms` (`268.6 ms/step`)** | **`1.89×`** | `0.047 Å` (`t=50`), **`0.0038 Å`** (`t=49`) Cα RMSD | `2,404.2 MiB` |
+| **Full 3-Stage `cudesign-rfab run-all`** (`T=50`, 2 seqs, 10 recycles, 0 PDBs) | `41.35 s` (`25.96 s` RFdiff + `14.69 s` RF2) | **`23.21 s`** (`14.10 s` RFdiff + `106.6 ms` MPNN + `8.73 s` RF2) | **`1.78×`** | `rfdiff_pLDDT=0.9967`, `RF2_pLDDT=0.8957` | `4,536.2 MiB` |

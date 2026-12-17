@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_utils.cuh"
+#include "tc_ops.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -507,6 +508,289 @@ inline DiffTransformerLayerWeights bind_diff_transformer_layer(const WeightSlab&
     w.transition.out_proj_w = slab.f32(pfx + "transition.output_projection.0.weight");
     w.transition.out_proj_b = slab.f32(pfx + "transition.output_projection.0.bias");
     return w;
+}
+
+// ============================================================================
+// BF16 Tensor Core Fast Path Ops (BoltzGen --fast: BF16 TC + FP32 residuals)
+// ============================================================================
+
+__global__ inline void gather_atom_keys_bf16_kernel(const __nv_bfloat16* __restrict__ src_arr,
+                                                    __nv_bfloat16* __restrict__ dst_arr,
+                                                    int K_win, int M, int D) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(K_win) * 128 * D;
+    if (idx >= total) return;
+    int d = static_cast<int>(idx % D);
+    size_t tmp = idx / D;
+    int j = static_cast<int>(tmp % 128);
+    int k = static_cast<int>(tmp / 128);
+    int src = k * 32 - 48 + j;
+    dst_arr[idx] = (src >= 0 && src < M)
+        ? src_arr[static_cast<size_t>(src) * D + d]
+        : __float2bfloat16_rn(0.0f);
+}
+
+inline void launch_gather_atom_keys_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst,
+                                         int K_win, int M, int D, cudaStream_t stream) {
+    size_t total = static_cast<size_t>(K_win) * 128 * D;
+    if (total == 0) return;
+    gather_atom_keys_bf16_kernel<<<(total + 255) / 256, 256, 0, stream>>>(src, dst, K_win, M, D);
+}
+
+__global__ inline void pack_bnhd_to_bhnd_bf16_kernel(const __nv_bfloat16* __restrict__ src,
+                                                     __nv_bfloat16* __restrict__ dst,
+                                                     int B, int L, int H, int hd) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(B) * H * L * hd;
+    if (idx >= total) return;
+    int d = static_cast<int>(idx % hd);
+    size_t tmp = idx / hd;
+    int l = static_cast<int>(tmp % L);
+    tmp /= L;
+    int h = static_cast<int>(tmp % H);
+    int b = static_cast<int>(tmp / H);
+    int D = H * hd;
+    dst[idx] = src[(static_cast<size_t>(b) * L + l) * D + h * hd + d];
+}
+
+__global__ inline void pack_kv_bnhd_to_bhnd_bf16_kernel(const __nv_bfloat16* __restrict__ K_src,
+                                                        const __nv_bfloat16* __restrict__ V_src,
+                                                        __nv_bfloat16* __restrict__ K_dst,
+                                                        __nv_bfloat16* __restrict__ V_dst,
+                                                        int B, int L, int H, int hd) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(B) * H * L * hd;
+    if (idx >= total) return;
+    int d = static_cast<int>(idx % hd);
+    size_t tmp = idx / hd;
+    int l = static_cast<int>(tmp % L);
+    tmp /= L;
+    int h = static_cast<int>(tmp % H);
+    int b = static_cast<int>(tmp / H);
+    int D = H * hd;
+    size_t s = (static_cast<size_t>(b) * L + l) * D + h * hd + d;
+    K_dst[idx] = K_src[s];
+    V_dst[idx] = V_src[s];
+}
+
+// 1-warp-per-row bias + mask + softmax -> BF16 (zero __syncthreads, pure warp shuffles!)
+__global__ inline void attn_bias_mask_softmax_bf16_kernel(
+    float* __restrict__ S_f32,          // [B*H, Q_len, K_len] (scratch in/out)
+    __nv_bfloat16* __restrict__ P_bf16, // [B*H, Q_len, K_len]
+    const float* __restrict__ bias,     // [B, Q_len, K_len, bias_stride_h] or nullptr
+    const float* __restrict__ mask,     // [B, K_len] or nullptr
+    int B, int Q_len, int K_len, int H,
+    int bias_stride_h, int bias_head_off, float inf_val) {
+    size_t warp_id = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    size_t num_rows = static_cast<size_t>(B) * H * Q_len;
+    if (warp_id >= num_rows) return;
+    int lane = threadIdx.x & 31;
+
+    int q = static_cast<int>(warp_id % Q_len);
+    size_t bh = warp_id / Q_len;
+    int h = static_cast<int>(bh % H);
+    int b = static_cast<int>(bh / H);
+    size_t q_global = static_cast<size_t>(b) * Q_len + q;
+
+    float* s_row = S_f32 + warp_id * K_len;
+    __nv_bfloat16* p_row = P_bf16 + warp_id * K_len;
+    const float* b_row = bias ? (bias + (q_global * K_len) * bias_stride_h + bias_head_off + h) : nullptr;
+    const float* m_row = mask ? (mask + static_cast<size_t>(b) * K_len) : nullptr;
+
+    float mx = -1e30f;
+    for (int k = lane; k < K_len; k += 32) {
+        float v = s_row[k];
+        if (b_row) v += b_row[static_cast<size_t>(k) * bias_stride_h];
+        if (m_row) v += (1.0f - m_row[k]) * (-inf_val);
+        s_row[k] = v;
+        if (v > mx) mx = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float o = __shfl_xor_sync(0xffffffff, mx, off);
+        if (o > mx) mx = o;
+    }
+
+    float sum = 0.0f;
+    for (int k = lane; k < K_len; k += 32) {
+        float e = expf(s_row[k] - mx);
+        s_row[k] = e;
+        sum += e;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffffffff, sum, off);
+    }
+    float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (int k = lane; k < K_len; k += 32) {
+        p_row[k] = __float2bfloat16_rn(s_row[k] * inv);
+    }
+}
+
+__global__ inline void attn_unpack_gate_to_bf16_kernel(
+    const float* __restrict__ O_p,      // [B*H, Q_len, hd]
+    const float* __restrict__ G_f32,    // [B, Q_len, H*hd]
+    __nv_bfloat16* __restrict__ O_bf16, // [B, Q_len, H*hd]
+    int B, int Q_len, int H, int hd) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(B) * Q_len * H * hd;
+    if (idx >= total) return;
+    int D = H * hd;
+    int c = static_cast<int>(idx % D);
+    size_t bq = idx / D;
+    int q = static_cast<int>(bq % Q_len);
+    int b = static_cast<int>(bq / Q_len);
+    int h = c / hd;
+    int d = c % hd;
+    float o = O_p[((static_cast<size_t>(b) * H + h) * Q_len + q) * hd + d];
+    float gv = 1.0f / (1.0f + expf(-G_f32[idx]));
+    O_bf16[idx] = __float2bfloat16_rn(o * gv);
+}
+
+// Batched BF16 Tensor Core AttentionPairBias -> gated O_bf16 [B, Q_len, H*hd]
+inline void launch_attn_pair_bias_bf16_tc(
+    cublasHandle_t cublas, cudaStream_t stream,
+    const __nv_bfloat16* Q_bf16, const __nv_bfloat16* K_bf16, const __nv_bfloat16* V_bf16,
+    const float* G_f32, const float* bias, const float* mask,
+    __nv_bfloat16* O_bf16,
+    int B, int Q_len, int K_len, int H, int hd,
+    int bias_stride_h, int bias_head_off,
+    DeviceArena& scratch, float inf_val = 1e6f) {
+    ArenaScope sc(scratch);
+    int BH = B * H;
+    size_t q_tot = static_cast<size_t>(BH) * Q_len * hd;
+    size_t kv_tot = static_cast<size_t>(BH) * K_len * hd;
+    size_t s_tot = static_cast<size_t>(BH) * Q_len * K_len;
+
+    __nv_bfloat16* Q_p = scratch.alloc<__nv_bfloat16>(q_tot);
+    __nv_bfloat16* K_p = scratch.alloc<__nv_bfloat16>(kv_tot);
+    __nv_bfloat16* V_p = scratch.alloc<__nv_bfloat16>(kv_tot);
+    float* S_f32 = scratch.alloc<float>(s_tot);
+    __nv_bfloat16* P_bf16 = scratch.alloc<__nv_bfloat16>(s_tot);
+    float* O_p = scratch.alloc<float>(q_tot);
+
+    pack_bnhd_to_bhnd_bf16_kernel<<<(q_tot + 255) / 256, 256, 0, stream>>>(Q_bf16, Q_p, B, Q_len, H, hd);
+    pack_kv_bnhd_to_bhnd_bf16_kernel<<<(kv_tot + 255) / 256, 256, 0, stream>>>(K_bf16, V_bf16, K_p, V_p, B, K_len, H, hd);
+
+    float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    float one = 1.0f, zero = 0.0f;
+    CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        K_len, Q_len, hd, &scale,
+        K_p, CUDA_R_16BF, hd, static_cast<long long>(K_len) * hd,
+        Q_p, CUDA_R_16BF, hd, static_cast<long long>(Q_len) * hd,
+        &zero,
+        S_f32, CUDA_R_32F, K_len, static_cast<long long>(Q_len) * K_len,
+        BH, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    size_t num_rows = static_cast<size_t>(BH) * Q_len;
+    size_t sm_threads = num_rows * 32;
+    attn_bias_mask_softmax_bf16_kernel<<<(sm_threads + 127) / 128, 128, 0, stream>>>(
+        S_f32, P_bf16, bias, mask, B, Q_len, K_len, H, bias_stride_h, bias_head_off, inf_val);
+
+    CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+        cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+        hd, Q_len, K_len, &one,
+        V_p, CUDA_R_16BF, hd, static_cast<long long>(K_len) * hd,
+        P_bf16, CUDA_R_16BF, K_len, static_cast<long long>(Q_len) * K_len,
+        &zero,
+        O_p, CUDA_R_32F, hd, static_cast<long long>(Q_len) * hd,
+        BH, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    attn_unpack_gate_to_bf16_kernel<<<(q_tot + 255) / 256, 256, 0, stream>>>(O_p, G_f32, O_bf16, B, Q_len, H, hd);
+}
+
+inline void run_adaln_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                           const float* a, const float* s,
+                           const AdaLNWeights& w, const BF16Shadow& sh,
+                           __nv_bfloat16* out_bf16,
+                           int rows, int D, int D_cond, DeviceArena& scratch) {
+    ArenaScope scope(scratch);
+    float* a_norm = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+    __nv_bfloat16* s_norm = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows) * D_cond);
+    float* s_scale = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+    float* s_bias = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+
+    launch_layernorm_f32(a, nullptr, nullptr, a_norm, rows, D, stream);
+    launch_layernorm_to_bf16(s, w.s_norm_w, nullptr, s_norm, rows, D_cond, kBoltzLnEps, stream);
+    linear_bf16_f32out(cublas, stream, s_norm, sh.map(w.s_scale_w), w.s_scale_b, s_scale, rows, D, D_cond);
+    linear_bf16_f32out(cublas, stream, s_norm, sh.map(w.s_bias_w), nullptr, s_bias, rows, D, D_cond);
+
+    size_t total = static_cast<size_t>(rows) * static_cast<size_t>(D);
+    adaln_combine_to_bf16_kernel<<<(total + 255) / 256, 256, 0, stream>>>(a_norm, s_scale, s_bias, out_bf16, total);
+}
+
+inline void run_conditioned_transition_resadd_bf16(
+    cublasHandle_t cublas, cudaStream_t stream,
+    float* a, const float* s_f32, const __nv_bfloat16* s_bf16,
+    const ConditionedTransitionWeights& w, const BF16Shadow& sh,
+    int rows, int D, int D_cond, int expansion_factor, DeviceArena& scratch) {
+    ArenaScope scope(scratch);
+    int H_inner = D * expansion_factor;
+    __nv_bfloat16* a_mod = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows) * D);
+    run_adaln_bf16(cublas, stream, a, s_f32, w.adaln, sh, a_mod, rows, D, D_cond, scratch);
+
+    float* sw_lin = scratch.alloc<float>(static_cast<size_t>(rows) * (2 * H_inner));
+    float* ab_lin = scratch.alloc<float>(static_cast<size_t>(rows) * H_inner);
+    __nv_bfloat16* b_mid = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows) * H_inner);
+    float* b_out = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+    float* gate_lin = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+
+    linear_bf16_f32out(cublas, stream, a_mod, sh.map(w.swish_gate_w), nullptr, sw_lin, rows, 2 * H_inner, D);
+    linear_bf16_f32out(cublas, stream, a_mod, sh.map(w.a_to_b_w), nullptr, ab_lin, rows, H_inner, D);
+    size_t total_h = static_cast<size_t>(rows) * static_cast<size_t>(H_inner);
+    swiglu_mul_to_bf16_kernel<<<(total_h + 255) / 256, 256, 0, stream>>>(
+        sw_lin, ab_lin, b_mid, static_cast<size_t>(rows), H_inner);
+
+    linear_bf16_f32out(cublas, stream, b_mid, sh.map(w.b_to_a_w), nullptr, b_out, rows, D, H_inner);
+    linear_bf16_f32out(cublas, stream, s_bf16, sh.map(w.out_proj_w), w.out_proj_b, gate_lin, rows, D, D_cond);
+    size_t total_d = static_cast<size_t>(rows) * static_cast<size_t>(D);
+    sigmoid_gate_resadd_kernel<<<(total_d + 255) / 256, 256, 0, stream>>>(a, gate_lin, b_out, total_d);
+}
+
+inline void run_diff_transformer_layer_bf16(
+    cublasHandle_t cublas, cudaStream_t stream,
+    float* a, const float* s_f32, const __nv_bfloat16* s_bf16,
+    const float* bias, const float* mask_k,
+    const DiffTransformerLayerWeights& w, const BF16Shadow& sh,
+    int B_win, int Q_len, int K_len, int D, int D_cond, int num_heads,
+    int bias_stride_h, int bias_head_off,
+    bool windowed_atom_keys, DeviceArena& scratch) {
+    ArenaScope scope(scratch);
+    int rows_q = B_win * Q_len;
+    int rows_k = B_win * K_len;
+    int hd = D / num_heads;
+
+    __nv_bfloat16* b_mod = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows_q) * D);
+    run_adaln_bf16(cublas, stream, a, s_f32, w.adaln, sh, b_mod, rows_q, D, D_cond, scratch);
+
+    const __nv_bfloat16* k_in = b_mod;
+    if (windowed_atom_keys) {
+        __nv_bfloat16* k_gath = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows_k) * D);
+        launch_gather_atom_keys_bf16(b_mod, k_gath, B_win, rows_q, D, stream);
+        k_in = k_gath;
+    }
+
+    __nv_bfloat16* Q = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows_q) * D);
+    __nv_bfloat16* K = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows_k) * D);
+    __nv_bfloat16* V = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows_k) * D);
+    float* G = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
+    __nv_bfloat16* O_bf16 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows_q) * D);
+    float* O_proj = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
+    float* out_gate = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
+
+    linear_bf16_bf16out(cublas, stream, b_mod, sh.map(w.proj_q_w), w.proj_q_b, Q, rows_q, D, D);
+    linear_bf16_bf16out(cublas, stream, k_in, sh.map(w.proj_k_w), nullptr, K, rows_k, D, D);
+    linear_bf16_bf16out(cublas, stream, k_in, sh.map(w.proj_v_w), nullptr, V, rows_k, D, D);
+    linear_bf16_f32out(cublas, stream, b_mod, sh.map(w.proj_g_w), nullptr, G, rows_q, D, D);
+
+    launch_attn_pair_bias_bf16_tc(cublas, stream, Q, K, V, G, bias, mask_k, O_bf16,
+                                  B_win, Q_len, K_len, num_heads, hd, bias_stride_h, bias_head_off, scratch);
+
+    linear_bf16_f32out(cublas, stream, O_bf16, sh.map(w.proj_o_w), nullptr, O_proj, rows_q, D, D);
+    linear_bf16_f32out(cublas, stream, s_bf16, sh.map(w.out_proj_w), w.out_proj_b, out_gate, rows_q, D, D_cond);
+    size_t total_q = static_cast<size_t>(rows_q) * static_cast<size_t>(D);
+    sigmoid_gate_resadd_kernel<<<(total_q + 255) / 256, 256, 0, stream>>>(a, out_gate, O_proj, total_q);
+
+    run_conditioned_transition_resadd_bf16(cublas, stream, a, s_f32, s_bf16, w.transition, sh, rows_q, D, D_cond, 2, scratch);
 }
 
 } // namespace boltzgen
