@@ -1,10 +1,11 @@
 cuDesign — Native C++/CUDA Engines for Biomolecular & Antibody Binder Design
 ============================================================================
 
-This project provides standalone native C++/CUDA inference, diffusion, inverse
-folding, and structure-validation engines for protein and antibody binder design.
-All upstream models, weights, and reference implementations belong to their
-respective authors and remain under their original licenses:
+Original code in `csrc/`, `cudesign/`, `bindcraft2/` (except where noted below),
+`scripts/`, `benchmarks/`, and `tests/` is licensed under "THE COFFEE-WARE
+LICENSE" (Revision 42) (see `LICENSE`). Upstream models, submodules, optional
+runtime libraries, and model parameters remain governed by their original
+licenses:
 
 1. RFantibody (RosettaCommons)
    - Repository: https://github.com/RosettaCommons/RFantibody
@@ -14,11 +15,45 @@ respective authors and remain under their original licenses:
    - Repository: https://github.com/HannesStark/boltzgen
    - Components: All-atom generative binder design (Pairformer + EDM + BoltzIF + Boltz-2)
 
-3. colabfold-cuda (Sergey Ovchinnikov / sokrypton et al.)
-   - Repository: https://github.com/sokrypton/colabfold-cuda
-   - Fork: https://github.com/sanjyotshenoy/colabfold-cuda
+3. BindCraft2 (`third_party/BindCraft2`, unmodified submodule)
+   - Upstream: https://github.com/PacesaLab/BindCraft2
+   - Copyright (c) 2026 Martin Pacesa, University of Zurich, and BindCraft2 contributors
+   - License: BindCraft2 Source-Available License (Hosting-Restricted)
+     (see `third_party/BindCraft2/LICENSE`).
+
+4. colabfold-cuda (`third_party/colabfold-cuda`, forked submodule)
+   - Upstream: https://github.com/sokrypton/colabfold-cuda
+   - Fork: https://github.com/sanjyotshenoy/colabfold-cuda (branch `feat/af2-multimer-grad`)
+   - Author: Sergey Ovchinnikov (`sokrypton`)
+   - License: THE BEER-WARE LICENSE (Revision 42)
+     (see `third_party/colabfold-cuda/LICENSE`).
    - Components: Native CUDA AF3/Boltz-2 (`af3/`), AF2 (`af2/`, `grad/`), RFD4P (`rfd4p/`)
 
-4. ColabDesign (Sergey Ovchinnikov / sokrypton)
+5. TurboCraft2 (Ariax Bio, LLC)
+   - Upstream: https://github.com/cytokineking/TurboCraft2
+   - Copyright (c) 2026 Ariax Bio, LLC
+   - License: Ariax Bio Source-Available License 1.0
+     (`SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0`, verbatim in
+     `LICENSES/AriaxBio-SAL-1.0.txt`; commercial licensing: licensing@ariax.bio).
+   - Attribution & covered material:
+     - `bindcraft2/bc2_cuda/async_stage.py` (`_retire_pending` and the single-target
+       schedule guard) closely mirrors TurboCraft2's `bindcraft/trajectory.py`
+       (`_consume_pending`) and is governed by `LicenseRef-AriaxBio-SAL-1.0`
+       (alongside upstream BindCraft2's `LicenseRef-BindCraft2-SAL`).
+     - `bindcraft2/` also builds on optimization patterns pioneered or popularized
+       by TurboCraft2, including `cuda_async` allocator defaults, submodule
+       rematerialization, and fixed-batch `vmap` ProteinMPNN redesign.
+
+6. AlphaFold 2 Model Parameters (downloaded separately, never redistributed here)
+   - Source: Google DeepMind AlphaFold 2
+   - License: Creative Commons Attribution 4.0 International (CC BY 4.0).
+
+7. Optional Runtime-Loaded NVIDIA cuEquivariance (`libcue_ops.so`)
+   - Not vendored, linked, or redistributed by this repository.
+   - Loaded dynamically at runtime via `dlopen()` only if the user installs
+     `cuequivariance-ops-cu12` or `cuequivariance-ops-cu13` in their Python
+     environment; governed by NVIDIA's license terms.
+
+8. ColabDesign (Sergey Ovchinnikov / sokrypton)
    - Repository: https://github.com/sokrypton/ColabDesign
    - Architectural inspiration for a unified, hackable biomolecular design suite.

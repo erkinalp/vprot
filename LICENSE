@@ -7,6 +7,9 @@
  * ----------------------------------------------------------------------------
  *
  * Note: Third-party upstream repositories referenced as submodules under
- * third_party/ (RFantibody, BoltzGen, colabfold-cuda) remain governed by their
- * own respective licenses. See NOTICE for full upstream attributions.
+ * third_party/ (RFantibody, BoltzGen, BindCraft2, colabfold-cuda) remain
+ * governed by their own respective licenses. In addition,
+ * bindcraft2/bc2_cuda/async_stage.py is adapted from BindCraft2 and remains
+ * governed by the AriaxBio Source-Available License 1.0
+ * (LICENSES/AriaxBio-SAL-1.0.txt). See NOTICE for full attributions.
  */

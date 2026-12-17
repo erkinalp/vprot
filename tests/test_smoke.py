@@ -23,6 +23,7 @@ def test_version_and_cli_info(capsys) -> None:
     assert "rfantibody" in out
     assert "mpnn" in out
     assert "boltzgen" in out
+    assert "bindcraft2" in out
 
 
 def test_native_binary_discovery() -> None:
@@ -250,3 +251,43 @@ def test_native_abpose_featurize_vhh_and_fab(tmp_path: Path) -> None:
     assert meta2["L"] == 479 and meta2["binderlen"] == 228
     ic2 = np.fromfile(fab_out / "cu_interchain_mask.u8", dtype=np.uint8).reshape(479, 479)
     assert int(ic2.sum()) > 0 and int(ic2[228:, :].sum()) == 0 and int(ic2[:, 228:].sum()) == 0
+
+
+def test_bindcraft2_cli_passthrough(capsys) -> None:
+    try:
+        import bc2_cuda  # noqa: F401
+    except ImportError:
+        pytest.skip("bc2_cuda not installed in this environment")
+    assert main(["bindcraft2", "--version"]) == 0
+    out = capsys.readouterr().out
+    assert "bc2-cuda" in out
+
+
+def test_bindcraft2_namespace_and_manifest_resolution(tmp_path: Path, monkeypatch) -> None:
+    import importlib.util
+
+    # Top-level benchmarks/ must not be shadowed by bindcraft2/benchmarks/.
+    spec = importlib.util.find_spec("benchmarks.bench_mpnn")
+    assert spec is not None and spec.origin is not None
+    assert "bindcraft2" not in Path(spec.origin).parts
+
+    # Migrated oracle fixture manifests with legacy absolute paths resolve to cuDesign's submodule.
+    from bindcraft2.tests.test_grad_parity import _resolve_manifest_settings
+
+    legacy = "/nonexistent/legacy/bindcraft2-cuda/third_party/BindCraft2/examples/pdl1_denovo.json"
+    resolved = _resolve_manifest_settings(legacy)
+    assert resolved.is_file()
+    assert resolved.name == "pdl1_denovo.json"
+    assert str(resolved).startswith(str(Path(__file__).resolve().parents[1]))
+
+    # CUDESIGN_COLABFOLD_CUDA_DIR fallback discovers cf-af2 even for non-editable installs.
+    try:
+        from bc2_cuda.cf_af2_predictor import find_cf_af2_binary
+    except ImportError:
+        pytest.skip("bc2_cuda not installed in this environment")
+    fake_cf = tmp_path / "cf-af2"
+    fake_cf.write_text("#!/bin/sh\nexit 0\n")
+    fake_cf.chmod(0o755)
+    monkeypatch.delenv("BC2_CF_AF2_BIN", raising=False)
+    monkeypatch.setenv("CUDESIGN_COLABFOLD_CUDA_DIR", str(tmp_path))
+    assert find_cf_af2_binary() == fake_cf

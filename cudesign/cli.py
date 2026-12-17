@@ -31,6 +31,18 @@ def main(argv: list[str] | None = None) -> int:
             "rf2": "cudesign-rf2",
         }
         return run_native_binary(mapping[raw[1]], raw[2:])
+    if raw and raw[0] in ("bindcraft2", "bc2"):
+        try:
+            from bc2_cuda import cli as bc2_cli
+        except ImportError as exc:
+            print(
+                f"bc2_cuda is not available in this Python environment ({exc}). "
+                "Install bindcraft2 dependencies (pip install -e third_party/BindCraft2 && pip install -e '.[cuda12,dev]') "
+                "or ensure bindcraft2/ is on PYTHONPATH.",
+                file=sys.stderr,
+            )
+            return 1
+        return int(bc2_cli.main(raw[1:]) or 0)
 
     ap = argparse.ArgumentParser(
         prog="cudesign",
@@ -67,6 +79,9 @@ def main(argv: list[str] | None = None) -> int:
         sp = bgen_sub.add_parser(sub_name, help=desc)
         sp.add_argument("extra", nargs=argparse.REMAINDER)
 
+    p_bc2 = sub.add_parser("bindcraft2", aliases=["bc2"], help="Run native CUDA BindCraft2 differentiable AF2 design (bc2_cuda)")
+    p_bc2.add_argument("extra", nargs=argparse.REMAINDER)
+
     args = ap.parse_args(argv)
     if args.cmd == "info" or args.cmd is None:
         gpus = detect_gpus()
@@ -84,8 +99,11 @@ def main(argv: list[str] | None = None) -> int:
         cf_af3 = find_colabfold_cuda_binary("cf-af3")
         if cf_af3 is not None:
             found.append("cf-af3")
+        cf_af2 = find_colabfold_cuda_binary("cf-af2")
+        if cf_af2 is not None:
+            found.append("cf-af2")
         print(f"  Native CUDA binaries: {', '.join(found) if found else 'none built yet'}")
-        print("  Engines: rfantibody (Phase 1 ready), mpnn (ready), boltzgen (Phase 2 ready)")
+        print("  Engines: rfantibody (Phase 1 ready), mpnn (ready), boltzgen (Phase 2 ready), bindcraft2 (v0.3.0 integrated)")
         return 0
 
     if args.cmd == "mpnn":

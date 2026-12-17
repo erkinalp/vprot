@@ -10,12 +10,16 @@ __pycache__/
 
 # Build outputs & native binaries
 build/
+build_csrc/
+build_spark/
 dist/
 *.so
 *.o
 *.a
 *.cubin
 *.ptx
+*.srchash
+.jax_cache/
 
 # Model weights, fixtures, outputs & profiling traces
 weights/

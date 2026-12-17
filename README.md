@@ -10,8 +10,8 @@
 |---|---|---|---|
 | **`cudesign.rfantibody`** | [RosettaCommons/RFantibody](https://github.com/RosettaCommons/RFantibody) | Zero-DGL resident-weight 3-track SE(3) `RFdiffusion_Ab` + native CUDA `ProteinMPNN` + `RF2_Ab` validation with zero-disk-thrash `.qv` Quiver streaming | Phase 1 — Verified Lossless |
 | **`cudesign.mpnn`** | ProteinMPNN / SolubleMPNN / BoltzIF | Standalone fused C++/CUDA graph-message-passing inverse folding shared across all engines (`cudesign-mpnn` + `cudesign-boltzif`) | Phase 1 & 2A — Verified Lossless (8.3×–283×) |
-| **`cudesign.boltzgen`** | [HannesStark/boltzgen](https://github.com/HannesStark/boltzgen) | Recycled 64-block Pairformer trunk + 24-layer all-atom EDM denoiser (`cudesign-boltzgen`) + `BoltzIF` (`cudesign-boltzif`) + resident `cf-af3 --model=boltz2` refolding | Phase 2 — Verified Lossless |
-| **`cudesign.hallucination`** | ColabDesign / BindCraft2 | Unified CLI bridge to differentiable AF2/AF3 gradient design engines (`bindcraft2-cuda`, `colabfold-cuda/grad`) | Phase 3 — Planned |
+| **`cudesign.boltzgen`** | [HannesStark/boltzgen](https://github.com/HannesStark/boltzgen) | Recycled 64-block Pairformer trunk + 24-layer all-atom EDM denoiser (`cudesign-boltzgen`) + `BoltzIF` (`cudesign-boltzif`) + resident `cf-af3 --model=boltz2` refolding | Phase 2 — Verified Lossless (`--fast` 5.4× EDM) |
+| **`cudesign.bindcraft2`** | [PacesaLab/BindCraft2](https://github.com/PacesaLab/BindCraft2) | Differentiable AF2 multimer/ptm hallucination (`bc2_cuda._core` nanobind + XLA FFI + whole-step CUDA Graphs + optional cuEquivariance) + resident `cf-af2` refolding (`v0.3.0`) | Phase 3A — Integrated & Verified |
 
 ## Architecture Principles
 
@@ -74,6 +74,23 @@ python tests/boltzgen_oracle.py --recycles 3 --sigma 16.0 --bench
 ./build/cudesign-boltzgen bench --weights weights/boltzgen/boltzgen1_diverse.cudw --fixture fixtures/boltzgen_3ivq --M 1600 --N 176 --recycles 3 --steps 50 --fast
 ```
 
+## Quick Start (Phase 3A — Native CUDA `BindCraft2` Hallucination)
+
+```bash
+# 1. Install BindCraft2 + cuDesign CUDA 12 (or cuda13 on DGX Spark) in a Python 3.12 venv
+pip install -e third_party/BindCraft2 -e ".[cuda12,dev]"
+
+# 2. Fetch prebuilt verified native binaries (or pass --from-source to compile locally)
+bash scripts/build_ext.sh --from-source --with-cf-af2
+
+# 3. Verify GPU, _core extension, cuEquivariance, cf-af2, and AF2 checkpoints
+cudesign info
+cudesign bindcraft2 selfcheck   # or: bc2-cuda selfcheck
+
+# 4. Run any BindCraft2 campaign accelerated on native CUDA
+cudesign bindcraft2 run --settings third_party/BindCraft2/examples/pdl1_denovo.json
+```
+
 ## Repository Layout
 
 ```text
@@ -83,13 +100,16 @@ cuDesign/
 │   ├── mpnn/         # Native CUDA ProteinMPNN / SolubleMPNN / BoltzIF
 │   ├── boltzgen/     # Native CUDA BoltzGen (Pairformer + EDM denoiser + Boltz-2 refold bridge)
 │   └── rfantibody/   # Native CUDA RFdiffusion_Ab + RF2_Ab (3-track 1D/2D/SE(3) kernels)
-├── cudesign/         # Python CLI, orchestration, oracle parity harnesses & nanobind wrappers
-├── third_party/      # Upstream reference submodules (RFantibody, boltzgen, colabfold-cuda)
-├── tests/            # Deterministic oracle parity & regression test suite
+├── cudesign/         # Unified Python CLI, orchestration, oracle parity harnesses & refold bridges
+├── bindcraft2/       # Integrated bindcraft2-cuda v0.3.0 (bc2_cuda, nanobind csrc, tests, benchmarks)
+├── third_party/      # Upstream submodules (RFantibody, boltzgen, BindCraft2, colabfold-cuda)
+├── scripts/          # Build, DGX Spark setup, source hashing, and verified prebuilt fetch helpers
+├── tests/            # Top-level smoke & deterministic oracle parity test suites
 ├── benchmarks/       # Paired upstream-vs-cuDesign throughput, latency & NVML VRAM harnesses
+├── LICENSES/         # Upstream / file-specific licenses (AriaxBio-SAL-1.0 for async_stage.py)
 └── docs/             # Architecture blueprint & technical reports
 ```
 
 ## License
 
-`cuDesign` original code is released under the **Coffee-Ware License** ([LICENSE](LICENSE)). Third-party submodules under `third_party/` remain under their original licenses ([NOTICE](NOTICE)).
+`cuDesign` original code is released under the **Coffee-Ware License** ([LICENSE](LICENSE)). `bindcraft2/bc2_cuda/async_stage.py` is adapted from BindCraft2 and remains governed by the **AriaxBio Source-Available License 1.0** ([LICENSES/AriaxBio-SAL-1.0.txt](LICENSES/AriaxBio-SAL-1.0.txt)). Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`, `BindCraft2`, `colabfold-cuda`) remain under their own original licenses ([NOTICE](NOTICE)).
