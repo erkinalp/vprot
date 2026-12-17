@@ -1,3 +1,4 @@
+#include "ab_pose.hpp"
 #include "mpnn.cuh"
 #include "pdb_quiver.hpp"
 #include "rf2_engine.cuh"
@@ -8,7 +9,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -133,6 +136,11 @@ void build_mpnn_features(const BackbonePose& pose,
     std::string tok;
     std::vector<std::string> loops;
     while (std::getline(ss, tok, ',')) {
+        size_t a = tok.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) continue;
+        size_t b = tok.find_last_not_of(" \t\r\n");
+        tok = tok.substr(a, b - a + 1);
+        for (char& ch : tok) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         if (!tok.empty()) loops.push_back(tok);
     }
     for (const auto& lp : loops) {
@@ -323,45 +331,59 @@ RF2HostBuffers build_rf2_inputs_resident(const BackbonePose& pose_hlt,
         }
     }
 
-    // Target backbone torsions (omega, phi, psi) in exact upstream (cos, sin, mask) order!
-    // Matches rf2/network/util_module.py:550-595:
-    //   omega[p] = dih(CA_p, C_p, N_{p+1}, CA_{p+1})
-    //   phi[p]   = dih(C_{p-1}, N_p, CA_p, C_p)
-    //   psi[p]   = -dih(N_p, CA_p, C_p, O_p)  (or dih(N_p, CA_p, C_p, N_{p+1}) when O missing)
+    // Target backbone torsions (omega, phi, psi) in exact upstream (cos, sin, mask) order
+    // Idealize N and C matching rf2/network/util_module.py:550-606; leave psi mask=0 when O missing
+    std::vector<float> id_bb(L * 9, 0.0f);
     for (int p = 0; p < L; ++p) {
-        if (!tgt_valid[p]) continue;
-        int orig = b.thl_order[p];
         const float* n_i = b.xyz_prev_bb.data() + p * 9 + 0;
         const float* ca_i = b.xyz_prev_bb.data() + p * 9 + 3;
         const float* c_i = b.xyz_prev_bb.data() + p * 9 + 6;
+        double v1[3] = {c_i[0] - ca_i[0], c_i[1] - ca_i[1], c_i[2] - ca_i[2]};
+        double v2[3] = {n_i[0] - ca_i[0], n_i[1] - ca_i[1], n_i[2] - ca_i[2]};
+        double n1 = std::sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]) + 1e-8;
+        double e1[3] = {v1[0] / n1, v1[1] / n1, v1[2] / n1};
+        double d12 = e1[0] * v2[0] + e1[1] * v2[1] + e1[2] * v2[2];
+        double u2[3] = {v2[0] - d12 * e1[0], v2[1] - d12 * e1[1], v2[2] - d12 * e1[2]};
+        double n2 = std::sqrt(u2[0] * u2[0] + u2[1] * u2[1] + u2[2] * u2[2]) + 1e-8;
+        double e2[3] = {u2[0] / n2, u2[1] / n2, u2[2] / n2};
+        id_bb[p * 9 + 0] = static_cast<float>(e1[0] * (-0.5272) + e2[0] * 1.3593 + ca_i[0]);
+        id_bb[p * 9 + 1] = static_cast<float>(e1[1] * (-0.5272) + e2[1] * 1.3593 + ca_i[1]);
+        id_bb[p * 9 + 2] = static_cast<float>(e1[2] * (-0.5272) + e2[2] * 1.3593 + ca_i[2]);
+        id_bb[p * 9 + 3] = ca_i[0]; id_bb[p * 9 + 4] = ca_i[1]; id_bb[p * 9 + 5] = ca_i[2];
+        id_bb[p * 9 + 6] = static_cast<float>(e1[0] * 1.5233 + ca_i[0]);
+        id_bb[p * 9 + 7] = static_cast<float>(e1[1] * 1.5233 + ca_i[1]);
+        id_bb[p * 9 + 8] = static_cast<float>(e1[2] * 1.5233 + ca_i[2]);
+    }
+    for (int p = 0; p < L; ++p) {
+        if (!tgt_valid[p]) continue;
+        int orig = b.thl_order[p];
+        const float* n_i = id_bb.data() + p * 9 + 0;
+        const float* ca_i = id_bb.data() + p * 9 + 3;
+        const float* c_i = id_bb.data() + p * 9 + 6;
         if (p + 1 < L && tgt_valid[p + 1]) {
-            const float* n_next = b.xyz_prev_bb.data() + (p + 1) * 9 + 0;
-            const float* ca_next = b.xyz_prev_bb.data() + (p + 1) * 9 + 3;
+            const float* n_next = id_bb.data() + (p + 1) * 9 + 0;
+            const float* ca_next = id_bb.data() + (p + 1) * 9 + 3;
             float om = host_dih(ca_i, c_i, n_next, ca_next);
             b.alpha_t[p * 30 + 0] = std::cos(om);
             b.alpha_t[p * 30 + 1] = std::sin(om);
             b.alpha_t[p * 30 + 2] = 1.0f;
         }
         if (p > 0 && tgt_valid[p - 1]) {
-            const float* c_prev = b.xyz_prev_bb.data() + (p - 1) * 9 + 6;
+            const float* c_prev = id_bb.data() + (p - 1) * 9 + 6;
             float ph = host_dih(c_prev, n_i, ca_i, c_i);
             b.alpha_t[p * 30 + 3] = std::cos(ph);
             b.alpha_t[p * 30 + 4] = std::sin(ph);
             b.alpha_t[p * 30 + 5] = 1.0f;
         }
-        if (std::isfinite(pose_hlt.xyz[orig][3][0])) {
+        if (std::isfinite(pose_hlt.xyz[orig][3][0]) &&
+            std::isfinite(pose_hlt.xyz[orig][3][1]) &&
+            std::isfinite(pose_hlt.xyz[orig][3][2])) {
             float o_i[3] = {
                 static_cast<float>(pose_hlt.xyz[orig][3][0] - tgt_com[0]),
                 static_cast<float>(pose_hlt.xyz[orig][3][1] - tgt_com[1]),
                 static_cast<float>(pose_hlt.xyz[orig][3][2] - tgt_com[2]),
             };
             float ps = -host_dih(n_i, ca_i, c_i, o_i);
-            b.alpha_t[p * 30 + 6] = std::cos(ps);
-            b.alpha_t[p * 30 + 7] = std::sin(ps);
-            b.alpha_t[p * 30 + 8] = 1.0f;
-        } else if (p + 1 < L && tgt_valid[p + 1]) {
-            const float* n_next = b.xyz_prev_bb.data() + (p + 1) * 9 + 0;
-            float ps = host_dih(n_i, ca_i, c_i, n_next);
             b.alpha_t[p * 30 + 6] = std::cos(ps);
             b.alpha_t[p * 30 + 7] = std::sin(ps);
             b.alpha_t[p * 30 + 8] = 1.0f;
@@ -412,27 +434,51 @@ void write_scored_quiver(const std::string& path,
     }
 }
 
+void check_out_quiver_writable(const std::string& out_qv) {
+    auto parent = std::filesystem::path(out_qv).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+    std::ofstream probe(out_qv, std::ios::app);
+    if (!probe) {
+        throw std::runtime_error("Cannot open --out-quiver for writing: " + out_qv);
+    }
+}
+
 int run_mpnn_rf2(int argc, char** argv) {
     std::string mpnn_w, rf2_w, input_path, out_qv, loops = "H1,H2,H3,L1,L2,L3";
     int seqs_per_struct = 2, recycles = 10;
     float temp = 0.1f;
     uint64_t seed = 42;
+    auto print_usage = []() {
+        fprintf(stderr, "Usage: cudesign-rfab run-mpnn-rf2 --mpnn-weights <w> --rf2-weights <w> "
+                        "--input <pdb|qv> --out-quiver <out.qv> [--loops H1,H2,H3,L1,L2,L3] "
+                        "[--seqs-per-struct 2] [--recycles 10] [--temp 0.1] [--seed 42]\n");
+    };
+    auto need_val = [&](int& i, const std::string& flag) -> const char* {
+        if (i + 1 >= argc) throw std::runtime_error("Missing value for flag: " + flag);
+        return argv[++i];
+    };
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--mpnn-weights" && i + 1 < argc) mpnn_w = argv[++i];
-        else if (a == "--rf2-weights" && i + 1 < argc) rf2_w = argv[++i];
-        else if (a == "--input" && i + 1 < argc) input_path = argv[++i];
-        else if (a == "--out-quiver" && i + 1 < argc) out_qv = argv[++i];
-        else if (a == "--loops" && i + 1 < argc) loops = argv[++i];
-        else if (a == "--seqs-per-struct" && i + 1 < argc) seqs_per_struct = std::atoi(argv[++i]);
-        else if (a == "--recycles" && i + 1 < argc) recycles = std::atoi(argv[++i]);
-        else if (a == "--temp" && i + 1 < argc) temp = std::atof(argv[++i]);
-        else if (a == "--seed" && i + 1 < argc) seed = std::stoull(argv[++i]);
+        if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        else if (a == "--mpnn-weights") mpnn_w = need_val(i, a);
+        else if (a == "--rf2-weights") rf2_w = need_val(i, a);
+        else if (a == "--input") input_path = need_val(i, a);
+        else if (a == "--out-quiver") out_qv = need_val(i, a);
+        else if (a == "--loops") loops = need_val(i, a);
+        else if (a == "--seqs-per-struct") seqs_per_struct = std::stoi(need_val(i, a));
+        else if (a == "--recycles") recycles = std::stoi(need_val(i, a));
+        else if (a == "--temp") temp = std::stof(need_val(i, a));
+        else if (a == "--seed") seed = std::stoull(need_val(i, a));
+        else throw std::runtime_error("Unknown flag for run-mpnn-rf2: " + a);
     }
     if (mpnn_w.empty() || rf2_w.empty() || input_path.empty() || out_qv.empty()) {
-        fprintf(stderr, "Usage: cudesign-rfab run-mpnn-rf2 --mpnn-weights <w> --rf2-weights <w> --input <pdb|qv> --out-quiver <out.qv> [--seqs-per-struct 2] [--recycles 10]\n");
+        print_usage();
         return 1;
     }
+    if (seqs_per_struct < 1) throw std::runtime_error("--seqs-per-struct must be >= 1");
+    if (recycles < 0) throw std::runtime_error("--recycles must be >= 0");
+    if (temp < 0.0f) throw std::runtime_error("--temp must be >= 0");
+    check_out_quiver_writable(out_qv);
 
     auto t_start = std::chrono::high_resolution_clock::now();
     ProteinMPNNEngine mpnn;
@@ -514,7 +560,7 @@ int run_mpnn_rf2(int argc, char** argv) {
                     };
                 }
             }
-            reconstruct_carbonyl_o(out_pose);
+            reconstruct_carbonyl_o(out_pose, /*only_missing_or_antibody=*/false);
             std::string tag = pose.tag + "_dldesign_" + std::to_string(b);
             out_recs.push_back(QuiverRecord{tag, "", pose_to_pdblines(out_pose)});
             char sbuf[128];
@@ -538,37 +584,220 @@ int run_mpnn_rf2(int argc, char** argv) {
     return 0;
 }
 
+template <typename T>
+void write_raw_file(const std::string& p, const std::vector<T>& v) {
+    std::ofstream f(p, std::ios::binary);
+    if (!f) {
+        fprintf(stderr, "Failed to write %s\n", p.c_str());
+        std::exit(EXIT_FAILURE);
+    }
+    if (!v.empty()) f.write(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(T));
+}
+
+std::map<std::string, int> parse_forced_lengths_csv(const std::string& csv) {
+    std::map<std::string, int> out;
+    if (csv.empty()) return out;
+    std::stringstream ss(csv);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        size_t pos = item.find(':');
+        if (pos == std::string::npos) continue;
+        std::string lp = item.substr(0, pos);
+        for (char& c : lp) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        int val = std::stoi(item.substr(pos + 1));
+        if (cdr_loop_index(lp) >= 0) out[lp] = val;
+    }
+    return out;
+}
+
+std::string derive_mpnn_loops_from_design_spec(const std::string& design_loops_csv) {
+    auto spec = AbPose::parse_design_loops_spec(design_loops_csv);
+    std::string out;
+    for (const auto& kv : spec) {
+        if (!out.empty()) out += ",";
+        out += kv.first;
+    }
+    return out.empty() ? "H1,H2,H3,L1,L2,L3" : out;
+}
+
+int run_featurize_verify(int argc, char** argv) {
+    std::string target_pdb, framework_pdb, design_loops, hotspots, forced_csv, xyz_override, out_dir;
+    int T = 50;
+    uint64_t seed = 0;
+    auto print_usage = []() {
+        fprintf(stderr,
+                "Usage: cudesign-rfab featurize-verify --target <target.pdb> --framework <framework.pdb> "
+                "--design-loops <csv> --out-dir <dir> [--hotspots <csv>] [--forced-lengths <csv>] "
+                "[--xyz-init-override <f32>] [--T 50] [--seed 0]\n");
+    };
+    auto need_val = [&](int& i, const std::string& flag) -> const char* {
+        if (i + 1 >= argc) throw std::runtime_error("Missing value for flag: " + flag);
+        return argv[++i];
+    };
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        else if (a == "--target") target_pdb = need_val(i, a);
+        else if (a == "--framework") framework_pdb = need_val(i, a);
+        else if (a == "--design-loops") design_loops = need_val(i, a);
+        else if (a == "--hotspots") hotspots = need_val(i, a);
+        else if (a == "--forced-lengths") forced_csv = need_val(i, a);
+        else if (a == "--xyz-init-override") xyz_override = need_val(i, a);
+        else if (a == "--out-dir") out_dir = need_val(i, a);
+        else if (a == "--T") T = std::stoi(need_val(i, a));
+        else if (a == "--seed") seed = std::stoull(need_val(i, a));
+        else throw std::runtime_error("Unknown flag for featurize-verify: " + a);
+    }
+    if (target_pdb.empty() || framework_pdb.empty() || design_loops.empty() || out_dir.empty()) {
+        print_usage();
+        return 1;
+    }
+    if (T < 15 || T > 200) throw std::runtime_error("--T must be in [15, 200] (beta_T*200/T < 1)");
+
+    std::filesystem::create_directories(out_dir);
+    AbPose ab_pose;
+    ab_pose.load_framework_hlt(framework_pdb);
+    ab_pose.load_target_hlt(target_pdb);
+
+    ReverseDiffuserParams dparams;
+    dparams.T = T;
+    auto forced = parse_forced_lengths_csv(forced_csv);
+    AbDiffusionInit init = ab_pose.build_diffusion_init(
+        design_loops, hotspots, dparams, seed, forced.empty() ? nullptr : &forced);
+
+    if (!xyz_override.empty()) {
+        auto x_ov = read_raw_file<float>(xyz_override);
+        if (static_cast<int>(x_ov.size()) != init.L * 9) {
+            fprintf(stderr, "xyz-init-override size %zu != L*9 (%d)\n", x_ov.size(), init.L * 9);
+            return 1;
+        }
+        init.xyz_init_bb = x_ov;
+        compute_rfdiff_alpha_t_from_seq(init.xyz_init_bb.data(), init.seq_T_onehot.data(), init.L, init.alpha_t_init);
+    }
+
+    write_raw_file(out_dir + "/cu_xyz_true_bb.f32", init.xyz_true_bb);
+    write_raw_file(out_dir + "/cu_xyz_init_bb.f32", init.xyz_init_bb);
+    write_raw_file(out_dir + "/cu_seq_T_onehot.f32", init.seq_T_onehot);
+    write_raw_file(out_dir + "/cu_idx.i32", init.idx);
+    write_raw_file(out_dir + "/cu_loop_mask.u8", init.loop_mask);
+    write_raw_file(out_dir + "/cu_target_mask.u8", init.target_mask);
+    write_raw_file(out_dir + "/cu_diffusion_mask.u8", init.diffusion_mask);
+    write_raw_file(out_dir + "/cu_interchain_mask.u8", init.interchain_mask);
+    write_raw_file(out_dir + "/cu_hotspots.f32", init.hotspots);
+    write_raw_file(out_dir + "/cu_t1d_init.f32", init.t1d_init);
+    write_raw_file(out_dir + "/cu_alpha_t_init.f32", init.alpha_t_init);
+
+    // Write template PDB and JSON metadata
+    {
+        std::ofstream pf(out_dir + "/cu_template.pdb");
+        for (const auto& l : pose_to_pdblines(init.template_pose)) pf << l << "\n";
+    }
+    {
+        std::ofstream jf(out_dir + "/cu_meta.json");
+        jf << "{\n";
+        jf << "  \"L\": " << init.L << ",\n";
+        jf << "  \"binderlen\": " << init.binderlen << ",\n";
+        jf << "  \"sampled_loop_lengths\": {";
+        bool first = true;
+        for (const auto& kv : init.sampled_loop_lengths) {
+            if (!first) jf << ", ";
+            jf << "\"" << kv.first << "\": " << kv.second;
+            first = false;
+        }
+        jf << "},\n";
+        jf << "  \"cdr_dict\": {";
+        first = true;
+        for (int c = 0; c < kNumCdrLoops; ++c) {
+            std::string name = kCdrLoopNames[c];
+            if (!first) jf << ", ";
+            jf << "\"" << name << "\": [";
+            auto it = init.template_pose.cdr_dict.find(name);
+            if (it != init.template_pose.cdr_dict.end()) {
+                for (size_t k = 0; k < it->second.size(); ++k) {
+                    if (k) jf << ", ";
+                    jf << it->second[k];
+                }
+            }
+            jf << "]";
+            first = false;
+        }
+        jf << "}\n";
+        jf << "}\n";
+    }
+    printf("[cudesign-rfab] featurize-verify complete: L=%d binderlen=%d -> %s\n",
+           init.L, init.binderlen, out_dir.c_str());
+    return 0;
+}
+
 int run_all(int argc, char** argv) {
-    std::string rfdiff_w, mpnn_w, rf2_w, init_dir, template_pdb, out_qv, loops = "H1,H2,H3,L1,L2,L3";
-    int L = 0, num_designs = 1, T = 50, seqs_per_design = 2, recycles = 10;
+    std::string rfdiff_w, mpnn_w, rf2_w, out_qv;
+    // Standalone native AbPose mode inputs:
+    std::string target_pdb, framework_pdb, design_loops, hotspots_csv, forced_csv;
+    // Legacy pre-featurized mode inputs (optional fallback):
+    std::string init_dir, template_pdb;
+    std::string loops_override;
+    int L_legacy = 0, num_designs = 1, T = 50, seqs_per_design = 2, recycles = 10;
     float temp = 0.1f;
     bool use_graph = true;
     uint64_t seed = 42;
+    auto print_usage = []() {
+        fprintf(stderr,
+                "Usage (standalone zero-Python mode):\n"
+                "  cudesign-rfab run-all --rfdiff-weights <w> --mpnn-weights <w> --rf2-weights <w>\n"
+                "    --target <target.pdb> --framework <framework.pdb> --design-loops \"H1:7,H2:6,H3:5-13\"\n"
+                "    [--hotspots \"T305,T456\"] --out-quiver <out.qv>\n"
+                "    [--num-designs 1] [--T 50] [--seqs-per-design 2] [--recycles 10] [--seed 42]\n"
+                "\nUsage (legacy pre-featurized init-dir mode):\n"
+                "  cudesign-rfab run-all --rfdiff-weights <w> --mpnn-weights <w> --rf2-weights <w>\n"
+                "    --init-dir <dir> --template-pdb <hlt.pdb> --L <L> --out-quiver <out.qv>\n");
+    };
+    auto need_val = [&](int& i, const std::string& flag) -> const char* {
+        if (i + 1 >= argc) throw std::runtime_error("Missing value for flag: " + flag);
+        return argv[++i];
+    };
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--rfdiff-weights" && i + 1 < argc) rfdiff_w = argv[++i];
-        else if (a == "--mpnn-weights" && i + 1 < argc) mpnn_w = argv[++i];
-        else if (a == "--rf2-weights" && i + 1 < argc) rf2_w = argv[++i];
-        else if (a == "--init-dir" && i + 1 < argc) init_dir = argv[++i];
-        else if (a == "--template-pdb" && i + 1 < argc) template_pdb = argv[++i];
-        else if (a == "--out-quiver" && i + 1 < argc) out_qv = argv[++i];
-        else if (a == "--L" && i + 1 < argc) L = std::atoi(argv[++i]);
-        else if (a == "--num-designs" && i + 1 < argc) num_designs = std::atoi(argv[++i]);
-        else if (a == "--T" && i + 1 < argc) T = std::atoi(argv[++i]);
-        else if (a == "--seqs-per-design" && i + 1 < argc) seqs_per_design = std::atoi(argv[++i]);
-        else if (a == "--recycles" && i + 1 < argc) recycles = std::atoi(argv[++i]);
-        else if (a == "--temp" && i + 1 < argc) temp = std::atof(argv[++i]);
-        else if (a == "--loops" && i + 1 < argc) loops = argv[++i];
-        else if (a == "--seed" && i + 1 < argc) seed = std::stoull(argv[++i]);
+        if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        else if (a == "--rfdiff-weights") rfdiff_w = need_val(i, a);
+        else if (a == "--mpnn-weights") mpnn_w = need_val(i, a);
+        else if (a == "--rf2-weights") rf2_w = need_val(i, a);
+        else if (a == "--target") target_pdb = need_val(i, a);
+        else if (a == "--framework") framework_pdb = need_val(i, a);
+        else if (a == "--design-loops") design_loops = need_val(i, a);
+        else if (a == "--hotspots") hotspots_csv = need_val(i, a);
+        else if (a == "--forced-lengths") forced_csv = need_val(i, a);
+        else if (a == "--init-dir") init_dir = need_val(i, a);
+        else if (a == "--template-pdb") template_pdb = need_val(i, a);
+        else if (a == "--out-quiver") out_qv = need_val(i, a);
+        else if (a == "--L") L_legacy = std::stoi(need_val(i, a));
+        else if (a == "--num-designs") num_designs = std::stoi(need_val(i, a));
+        else if (a == "--T") T = std::stoi(need_val(i, a));
+        else if (a == "--seqs-per-design") seqs_per_design = std::stoi(need_val(i, a));
+        else if (a == "--recycles") recycles = std::stoi(need_val(i, a));
+        else if (a == "--temp") temp = std::stof(need_val(i, a));
+        else if (a == "--loops") loops_override = need_val(i, a);
+        else if (a == "--seed") seed = std::stoull(need_val(i, a));
         else if (a == "--no-cuda-graph") use_graph = false;
+        else throw std::runtime_error("Unknown flag for run-all: " + a);
     }
-    if (rfdiff_w.empty() || mpnn_w.empty() || rf2_w.empty() || init_dir.empty() || template_pdb.empty() || out_qv.empty() || L <= 0) {
-        fprintf(stderr,
-                "Usage: cudesign-rfab run-all --rfdiff-weights <w> --mpnn-weights <w> --rf2-weights <w> "
-                "--init-dir <dir> --template-pdb <hlt.pdb> --L <L> --out-quiver <out.qv> "
-                "[--num-designs 1] [--T 50] [--seqs-per-design 2] [--recycles 10]\n");
+
+    bool native_mode = !target_pdb.empty() && !framework_pdb.empty() && !design_loops.empty();
+    bool legacy_mode = !init_dir.empty() && !template_pdb.empty() && L_legacy > 0;
+    if (rfdiff_w.empty() || mpnn_w.empty() || rf2_w.empty() || out_qv.empty() || (!native_mode && !legacy_mode)) {
+        print_usage();
         return 1;
     }
+    if (T < 15 || T > 200) throw std::runtime_error("--T must be in [15, 200] (beta_T*200/T < 1)");
+    if (num_designs < 1) throw std::runtime_error("--num-designs must be >= 1");
+    if (seqs_per_design < 1) throw std::runtime_error("--seqs-per-design must be >= 1");
+    if (recycles < 0) throw std::runtime_error("--recycles must be >= 0");
+    if (temp < 0.0f) throw std::runtime_error("--temp must be >= 0");
+    check_out_quiver_writable(out_qv);
+
+    std::string mpnn_loops = !loops_override.empty()
+        ? loops_override
+        : (native_mode ? derive_mpnn_loops_from_design_spec(design_loops) : "H1,H2,H3,L1,L2,L3");
+    auto forced_lengths = parse_forced_lengths_csv(forced_csv);
 
     auto t_start = std::chrono::high_resolution_clock::now();
     // All 3 engines loaded ONCE and resident on GPU in one process!
@@ -580,24 +809,70 @@ int run_all(int argc, char** argv) {
     rf2.load_weights(rf2_w);
     auto t_loaded = std::chrono::high_resolution_clock::now();
 
-    auto xyz_true = read_raw_file<float>(init_dir + "/xyz_true_bb.f32");
-    auto xyz_init = read_raw_file<float>(init_dir + "/s50_xyz_in_bb.f32");
-    auto seq_init = read_raw_file<float>(init_dir + "/s50_seq_onehot.f32");
-    auto idx = read_raw_file<int32_t>(init_dir + "/s50_idx.i32");
-    auto t1d50 = read_raw_file<float>(init_dir + "/s50_t1d.f32");
-    auto alpha_t = read_raw_file<float>(init_dir + "/s50_alpha_t.f32");
-    auto loop_mask = read_raw_file<uint8_t>(init_dir + "/loop_mask.u8");
-    auto target_mask = read_raw_file<uint8_t>(init_dir + "/target_mask.u8");
-    auto interchain_mask = read_raw_file<uint8_t>(init_dir + "/interchain_mask.u8");
-    auto diff_mask = read_raw_file<uint8_t>(init_dir + "/diffusion_mask.u8");
-
-    std::vector<float> hotspots(L, 0.0f);
-    for (int i = 0; i < L; ++i) hotspots[i] = t1d50[i * 23 + 22];
-
-    BackbonePose tmpl_pose = parse_hlt_pdb(template_pdb);
-    if (tmpl_pose.length() != L) {
-        fprintf(stderr, "Template PDB length %d != --L %d\n", tmpl_pose.length(), L);
-        return 1;
+    AbPose ab_pose;
+    AbDiffusionInit legacy_init;
+    if (native_mode) {
+        ab_pose.load_framework_hlt(framework_pdb);
+        ab_pose.load_target_hlt(target_pdb);
+    } else {
+        legacy_init.L = L_legacy;
+        auto expect_sz = [](const char* name, size_t got, size_t want) {
+            if (got != want) {
+                throw std::runtime_error(std::string("Legacy init file ") + name + " size mismatch: got " +
+                                         std::to_string(got) + ", expected " + std::to_string(want));
+            }
+        };
+        legacy_init.xyz_true_bb = read_raw_file<float>(init_dir + "/xyz_true_bb.f32");
+        legacy_init.xyz_init_bb = read_raw_file<float>(init_dir + "/s50_xyz_in_bb.f32");
+        legacy_init.seq_T_onehot = read_raw_file<float>(init_dir + "/s50_seq_onehot.f32");
+        legacy_init.idx = read_raw_file<int32_t>(init_dir + "/s50_idx.i32");
+        auto t1d50 = read_raw_file<float>(init_dir + "/s50_t1d.f32");
+        legacy_init.alpha_t_init = read_raw_file<float>(init_dir + "/s50_alpha_t.f32");
+        legacy_init.loop_mask = read_raw_file<uint8_t>(init_dir + "/loop_mask.u8");
+        legacy_init.target_mask = read_raw_file<uint8_t>(init_dir + "/target_mask.u8");
+        legacy_init.interchain_mask = read_raw_file<uint8_t>(init_dir + "/interchain_mask.u8");
+        legacy_init.diffusion_mask = read_raw_file<uint8_t>(init_dir + "/diffusion_mask.u8");
+        size_t Lu = static_cast<size_t>(L_legacy);
+        expect_sz("xyz_true_bb.f32", legacy_init.xyz_true_bb.size(), Lu * 9);
+        expect_sz("s50_xyz_in_bb.f32", legacy_init.xyz_init_bb.size(), Lu * 9);
+        expect_sz("s50_seq_onehot.f32", legacy_init.seq_T_onehot.size(), Lu * 22);
+        expect_sz("s50_idx.i32", legacy_init.idx.size(), Lu);
+        expect_sz("s50_t1d.f32", t1d50.size(), Lu * 23);
+        expect_sz("s50_alpha_t.f32", legacy_init.alpha_t_init.size(), Lu * 30);
+        expect_sz("loop_mask.u8", legacy_init.loop_mask.size(), Lu);
+        expect_sz("target_mask.u8", legacy_init.target_mask.size(), Lu);
+        expect_sz("interchain_mask.u8", legacy_init.interchain_mask.size(), Lu * Lu);
+        expect_sz("diffusion_mask.u8", legacy_init.diffusion_mask.size(), Lu);
+        legacy_init.hotspots.assign(L_legacy, 0.0f);
+        for (int i = 0; i < L_legacy; ++i) legacy_init.hotspots[i] = t1d50[i * 23 + 22];
+        legacy_init.template_pose = parse_hlt_pdb(template_pdb);
+        if (legacy_init.template_pose.length() != L_legacy) {
+            throw std::runtime_error("Template PDB length " + std::to_string(legacy_init.template_pose.length()) +
+                                     " != --L " + std::to_string(L_legacy));
+        }
+        // Center legacy template_pose (including target O) at target CA CoM to match centered gen_bb!
+        double com[3] = {0.0, 0.0, 0.0};
+        int cnt = 0;
+        for (int i = 0; i < L_legacy; ++i) {
+            if (legacy_init.diffusion_mask[i] && std::isfinite(legacy_init.template_pose.xyz[i][1][0])) {
+                com[0] += legacy_init.template_pose.xyz[i][1][0];
+                com[1] += legacy_init.template_pose.xyz[i][1][1];
+                com[2] += legacy_init.template_pose.xyz[i][1][2];
+                ++cnt;
+            }
+        }
+        if (cnt > 0) {
+            com[0] /= cnt; com[1] /= cnt; com[2] /= cnt;
+            for (int i = 0; i < L_legacy; ++i) {
+                for (int a = 0; a < 4; ++a) {
+                    if (std::isfinite(legacy_init.template_pose.xyz[i][a][0])) {
+                        legacy_init.template_pose.xyz[i][a][0] -= static_cast<float>(com[0]);
+                        legacy_init.template_pose.xyz[i][a][1] -= static_cast<float>(com[1]);
+                        legacy_init.template_pose.xyz[i][a][2] -= static_cast<float>(com[2]);
+                    }
+                }
+            }
+        }
     }
 
     MpnnSampleOptions opts;
@@ -613,25 +888,48 @@ int run_all(int argc, char** argv) {
     ReverseDiffuserParams dparams;
     dparams.T = T;
 
-    double rfdiff_ms = 0.0, mpnn_ms = 0.0, rf2_ms = 0.0;
+    double feat_ms = 0.0, rfdiff_ms = 0.0, mpnn_ms = 0.0, rf2_ms = 0.0;
     std::vector<QuiverRecord> out_recs;
     std::vector<std::string> score_lines;
 
     for (int d = 0; d < num_designs; ++d) {
+        AbDiffusionInit cur_init;
+        if (native_mode) {
+            auto tf0 = std::chrono::high_resolution_clock::now();
+            cur_init = ab_pose.build_diffusion_init(
+                design_loops, hotspots_csv, dparams, seed + static_cast<uint64_t>(d) * 1009ULL,
+                forced_lengths.empty() ? nullptr : &forced_lengths);
+            auto tf1 = std::chrono::high_resolution_clock::now();
+            feat_ms += std::chrono::duration<double, std::milli>(tf1 - tf0).count();
+            std::string lstr;
+            for (const auto& kv : cur_init.sampled_loop_lengths) {
+                if (!lstr.empty()) lstr += ", ";
+                lstr += kv.first + ":" + std::to_string(kv.second);
+            }
+            printf("[cudesign-rfab] design %d: L=%d (binder=%d) loops=[%s]\n",
+                   d, cur_init.L, cur_init.binderlen, lstr.c_str());
+        } else {
+            cur_init = legacy_init;
+        }
+        int L = cur_init.L;
+
         // Stage 1: RFdiffusion_Ab (resident GPU with whole-step CUDA Graph!)
         auto td0 = std::chrono::high_resolution_clock::now();
         std::vector<float> gen_bb;
         float rfdiff_plddt = 0.0f;
         rfdiff.sample_trajectory(
-            xyz_true.data(), xyz_init.data(), seq_init.data(), idx.data(),
-            loop_mask.data(), target_mask.data(), interchain_mask.data(), diff_mask.data(),
-            hotspots.data(), alpha_t.data(), L, dparams, seed + d * 1009ULL, use_graph,
+            cur_init.xyz_true_bb.data(), cur_init.xyz_init_bb.data(), cur_init.seq_T_onehot.data(),
+            cur_init.idx.data(), cur_init.loop_mask.data(), cur_init.target_mask.data(),
+            cur_init.interchain_mask.data(), cur_init.diffusion_mask.data(),
+            cur_init.hotspots.data(), cur_init.alpha_t_init.data(), L, dparams,
+            seed + static_cast<uint64_t>(d) * 1009ULL + 17ULL, use_graph,
             gen_bb, rfdiff_plddt);
         auto td1 = std::chrono::high_resolution_clock::now();
         rfdiff_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
 
         // Populate in-memory BackbonePose directly (zero PDB write!)
-        BackbonePose des_pose = tmpl_pose;
+        // Preserve native target carbonyl O coordinates from template_pose; reconstruct binder O
+        BackbonePose des_pose = cur_init.template_pose;
         for (int i = 0; i < L; ++i) {
             for (int a = 0; a < 3; ++a) {
                 des_pose.xyz[i][a] = {
@@ -647,7 +945,7 @@ int run_all(int argc, char** argv) {
         int B = seqs_per_design;
         std::vector<float> X, mask, cm1;
         std::vector<int32_t> res_idx, chain_lbl, S1;
-        build_mpnn_features(des_pose, loops, X, mask, res_idx, chain_lbl, S1, cm1);
+        build_mpnn_features(des_pose, mpnn_loops, X, mask, res_idx, chain_lbl, S1, cm1);
         auto tm0 = std::chrono::high_resolution_clock::now();
         mpnn.encode_backbone(L, X.data(), mask.data(), res_idx.data(), chain_lbl.data());
         std::vector<int32_t> S_true(static_cast<size_t>(B) * L), order(static_cast<size_t>(B) * L);
@@ -691,7 +989,7 @@ int run_all(int argc, char** argv) {
                     };
                 }
             }
-            reconstruct_carbonyl_o(out_pose);
+            reconstruct_carbonyl_o(out_pose, /*only_missing_or_antibody=*/false);
             std::string tag = "design_" + std::to_string(d) + "_seq_" + std::to_string(b);
             out_recs.push_back(QuiverRecord{tag, "", pose_to_pdblines(out_pose)});
             char sbuf[160];
@@ -711,21 +1009,28 @@ int run_all(int argc, char** argv) {
     double load_ms = std::chrono::duration<double, std::milli>(t_loaded - t_start).count();
     double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
     printf("[cudesign-rfab] Resident 3-Stage Pipeline complete: %zu scored designs -> %s\n"
-           "  load=%.1fms | RFdiffusion_Ab=%.1fms | ProteinMPNN=%.1fms | RF2_Ab=%.1fms | total=%.1fms | gpu_used=%.1f MiB (0 intermediate PDBs)\n",
-           out_recs.size(), out_qv.c_str(), load_ms, rfdiff_ms, mpnn_ms, rf2_ms, total_ms, used_mib);
+           "  load=%.1fms | AbPose=%.2fms | RFdiffusion_Ab=%.1fms | ProteinMPNN=%.1fms | RF2_Ab=%.1fms | total=%.1fms | gpu_used=%.1f MiB (0 intermediate PDBs)\n",
+           out_recs.size(), out_qv.c_str(), load_ms, feat_ms, rfdiff_ms, mpnn_ms, rf2_ms, total_ms, used_mib);
     return 0;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string cmd = (argc >= 2) ? argv[1] : "";
-    if (cmd == "run-mpnn-rf2") return run_mpnn_rf2(argc, argv);
-    if (cmd == "run-all") return run_all(argc, argv);
-    fprintf(stderr,
-            "cudesign-rfab: Resident single-process zero-DGL RFantibody pipeline\n"
-            "Subcommands:\n"
-            "  run-all       Full 3-stage RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab -> .qv\n"
-            "  run-mpnn-rf2  Resident 2-stage ProteinMPNN -> RF2_Ab -> .qv\n");
-    return 1;
+    try {
+        std::string cmd = (argc >= 2) ? argv[1] : "";
+        if (cmd == "run-mpnn-rf2") return run_mpnn_rf2(argc, argv);
+        if (cmd == "run-all") return run_all(argc, argv);
+        if (cmd == "featurize-verify") return run_featurize_verify(argc, argv);
+        fprintf(stderr,
+                "cudesign-rfab: Resident single-process zero-DGL RFantibody pipeline\n"
+                "Subcommands:\n"
+                "  run-all           Full 3-stage AbPose -> RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab -> .qv\n"
+                "  run-mpnn-rf2      Resident 2-stage ProteinMPNN -> RF2_Ab -> .qv\n"
+                "  featurize-verify  CPU-only native AbPose featurizer verification dump\n");
+        return (cmd == "-h" || cmd == "--help") ? 0 : 1;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "Error: %s\n", e.what());
+        return 1;
+    }
 }

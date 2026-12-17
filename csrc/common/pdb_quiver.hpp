@@ -116,12 +116,15 @@ inline BackbonePose parse_hlt_pdblines(const std::vector<std::string>& lines,
 
     // Second pass: fill N, CA, C, O and parse REMARK PDBinfo-LABEL
     for (const auto& line : lines) {
-        if (line.rfind("REMARK PDBinfo-LABEL", 0) == 0 && line.size() >= 29) {
-            std::string loop = line.substr(27, 2);
-            for (char& c : loop) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            if (pose.cdr_dict.count(loop)) {
-                int resi1 = std::stoi(line.substr(21, 5)); // 1-indexed in HLT
-                pose.cdr_dict[loop].push_back(resi1);
+        if (line.rfind("REMARK PDBinfo-LABEL:", 0) == 0) {
+            std::istringstream iss(line.substr(21));
+            int resi1 = 0;
+            std::string loop;
+            if (iss >> resi1 >> loop) {
+                for (char& c : loop) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                if (pose.cdr_dict.count(loop)) {
+                    pose.cdr_dict[loop].push_back(resi1);
+                }
             }
             continue;
         }

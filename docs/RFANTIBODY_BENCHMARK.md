@@ -12,13 +12,14 @@
 | `cudesign-test-se3` | Zero-DGL `SE3Transformer` standalone oracle verifier (`rf2` & `rfdiff` modes) | CUDA Toolkit + cuBLAS only |
 | `cudesign-rf2` | Zero-DGL 40-block multi-recycle `RF2_Ab` complex structure predictor | CUDA Toolkit + cuBLAS only |
 | `cudesign-rfdiff` | Zero-DGL 40-block `RFdiffusion_Ab` denoiser + whole-step trunk CUDA Graphs + IGSO(3)/Euclidean reverse diffusion | CUDA Toolkit + cuBLAS only |
-| `cudesign-rfab` | **Single-process resident 3-stage pipeline** (`RFdiffusion_Ab → ProteinMPNN → RF2_Ab → .qv`) with **0 intermediate PDB files** | CUDA Toolkit + cuBLAS only |
+| `cudesign-rfab` | **100% standalone zero-Python resident 3-stage pipeline** (native C++ `AbPose` → `RFdiffusion_Ab` → `ProteinMPNN` → `RF2_Ab` → `.qv`) with **0 intermediate PDB files** | CUDA Toolkit + cuBLAS only |
 
 ### Key Native CUDA Innovations
 - **Zero-DGL `SE3Transformer` (`csrc/rfantibody/se3.{cuh,cu}`):** Replaces `dgl`, `e3nn`, and NVIDIA `se3_transformer` with closed-form `l ∈ {0, 1, 2}` spherical harmonics, precomputed Clebsch-Gordan / Wigner-3j bases (`5.96e-8` / 1 ULP match to `e3nn==0.5.9`), chunked radial MLP contractions (`kEdgeChunk = 32768`), and a warp-reduced 2-pass `fused_attention_se3_kernel`.
 - **256B-Aligned Flat `CUDW` Weight Slabs (`csrc/common/cuda_utils.cuh`):** Loads all 3 models (`RFdiffusion_Ab` 240 MB + `ProteinMPNN` 6.6 MB + `RF2_Ab` 292 MB = 538 MB) directly into contiguous GPU memory in **`325 ms` total** (17×–60× faster than upstream PyTorch checkpoint + DGL startup).
 - **Scoped Zero-Copy Scratch Arena (`DeviceArena` + `ArenaScope`):** Eliminates PyTorch allocator fragmentation and cuts `RF2_Ab` GPU VRAM footprint by **2.58×** (`2,149 MiB` vs `5,546 MiB` reserved on L40S); all 3 models run resident simultaneously in only **`4,022 MiB`** total GPU VRAM.
-- **Trunk CUDA Graph Capture (`RFdiffAbEngine`):** Captures >2,500 kernels across embeddings, `templ_emb`, 4 `extra_block`s, and 32 `main_block`s into a single `cudaGraphLaunch` with `< 5e-6 Å` diff vs eager.
+- **Native C++ `AbPose` Featurizer (`csrc/rfantibody/ab_pose.hpp`):** Parses HLT framework (`H`/`L`) and target (`T`) PDBs, samples fresh CDR loop lengths (N-terminal shrink/expand), computes `interchain_mask`, `+200` target `idx` jump, hotspots, target CoM centering, exact `alpha_t` backbone torsions (refreshed per denoising step `t`), and forward Euclidean + SO(3) $x_T$ diffusion in **`~1.4 ms/design`** with **zero Python runtime dependencies**.
+- **Trunk CUDA Graph Capture (`RFdiffAbEngine`):** Captures >2,500 kernels across embeddings, `templ_emb`, 4 `extra_block`s, and 32 `main_block`s into a single `cudaGraphLaunch` with `< 5e-6 Å` diff vs eager, and automatically destroys & re-captures when sampled CDR loop lengths change `L` across designs.
 
 ---
 
@@ -56,6 +57,14 @@ All parity checks compare native CUDA outputs against deterministic upstream `Ro
 | **Trunk CUDA Graph vs Eager (`t=49`)** | — | `max_abs = 3.82e-6 Å` | — | — | — | `1.0000000` |
 | **Native GPU `xyz_to_t2d` + `correct_selfcond`** | — | `mean_abs = 6.33e-6` (`mask_max = 0.0`, `bin_flips = 0.0007%`) | — | — | — | — |
 
+### 2.5 Native C++ `AbPose` Featurizer (`cudesign-rfab featurize-verify` vs upstream `AbSampler`)
+
+| Test Case | `L` / `binderlen` | `idx`, `masks`, `interchain`, `hotspots`, `seq_T`, `t1d`, `xyz_true` | `alpha_t_init` Max Diff | 1-Indexed CDR Map (`H1..L3`) |
+|---|---:|---:|---:|---:|
+| **VHH (`h-NbBCII10` + `rsv_site3`, shrink H1 / keep H2 / expand H3)** | `372` / `121` | **`0.000e+00` (100% bit-exact)** | **`4.95e-6`** | **100% exact** |
+| **Fab H+L (`hu-4D5-8_Fv` + `rsv_site3`, 6 CDR loops + `interchain_mask`)** | `479` / `228` | **`0.000e+00` (100% bit-exact)** | **`2.03e-6`** | **100% exact** |
+| **VHH empty specs (`H1:,H2:,H3:` preserving native lengths)** | `378` / `127` | **`0.000e+00` (100% bit-exact)** | **`2.21e-6`** | **100% exact** |
+
 ---
 
 ## 3. Paired Benchmarks on NVIDIA L40S (Strict IEEE FP32)
@@ -84,4 +93,7 @@ All parity checks compare native CUDA outputs against deterministic upstream `Ro
 - **Resident 3-Stage `cudesign-rfab run-all` (1 backbone × `T=50` → 2 CDR sequences → 2 × 10-recycle `RF2_Ab` → streaming `.qv`, 0 intermediate PDB files):**
   - **NVIDIA L40S (`sm_89`):** load **`325.0 ms`** | `RFdiffusion_Ab = 40.08 s` | `ProteinMPNN = 80.4 ms` | `RF2_Ab = 24.89 s` (`12.44 s/design`) | **Total = `65.39 s`** | **`4,022.2 MiB`** VRAM for all 3 models resident simultaneously.
   - **NVIDIA RTX PRO 6000 Blackwell (`sm_120`, post-Audit #2 exact IGSO(3) & RF2 bridge):** load **`513.6 ms`** | `RFdiffusion_Ab = 25.96 s` (`519 ms/step`, `rfdiff_pLDDT = 0.9961`) | `ProteinMPNN = 136.3 ms` | `RF2_Ab = 14.69 s` (`7.35 s/design`) | **Total = `41.35 s`** | **`4,090.5 MiB`** VRAM | top design **`RF2_pLDDT = 0.9080`, `i_pAE = 4.9282`**.
+- **100% Standalone Zero-Python Multi-Design VHH & Fab H+L (`cudesign-rfab run-all --target ... --framework ... --design-loops ...`, NVIDIA L40S, `T=50`, `recycles=10`):**
+  - **Multi-Design VHH (`h-NbBCII10` + `rsv_site3`, 2 designs × 2 seqs = 4 scored designs):** Design 0 sampled `L=370` (`H3:11`) and Design 1 sampled `L=365` (`H3:6`) with automatic CUDA Graph re-capture; **`AbPose = 2.83 ms` total (`1.4 ms/design`)**, `load = 998.1 ms`, `RFdiffusion_Ab = 83.49 s`, `ProteinMPNN = 159.4 ms`, `RF2_Ab = 52.11 s`, **Total = `136.79 s`**, **`4,082.2 MiB`** VRAM, top `RF2_pLDDT = 0.9073`, 0 intermediate PDBs, all 4 `.qv` records verified by upstream `Quiver`.
+  - **Fab H+L (`hu-4D5-8_Fv` + `rsv_site3`, 1 design × 1 seq, 6 CDR loops):** Sampled `L=475` (`binder=224`, `H1:7, H2:6, H3:6, L1:13, L2:7, L3:9`); **`AbPose = 2.46 ms`**, `load = 345.2 ms`, `RFdiffusion_Ab = 76.26 s`, `ProteinMPNN = 127.4 ms`, `RF2_Ab = 24.13 s`, **Total = `100.90 s`**, **`5,230.2 MiB`** VRAM, **`RF2_pLDDT = 0.9116`**, `.qv` verified by upstream `Quiver` (1,900 ATOM lines, `H/L/T` chains, 48 CDR labels).
 - **Blackwell (`sm_120`) Compatibility:** Upstream PyTorch 2.3+cu118+DGL fails on Blackwell RTX PRO 6000 (`no kernel image`), whereas `cuDesign` compiles and passes lossless parity natively on `sm_80;89;90;120;121`.

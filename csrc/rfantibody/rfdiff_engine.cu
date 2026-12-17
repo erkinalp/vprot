@@ -1,4 +1,5 @@
 #include "rfdiff_engine.cuh"
+#include "ab_pose.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -506,6 +507,27 @@ void so3_log(const Mat3& R, double w[3]) {
         w[0] = 0.5 * (R.m[2][1] - R.m[1][2]);
         w[1] = 0.5 * (R.m[0][2] - R.m[2][0]);
         w[2] = 0.5 * (R.m[1][0] - R.m[0][1]);
+    } else if (theta > 3.14159265358979323846 - 1e-4) {
+        // Stable extraction near theta -> pi from symmetric (R + I) / 2 = u * u^T
+        double B[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                B[i][j] = 0.5 * (R.m[i][j] + R.m[j][i]) + (i == j ? 1.0 : 0.0);
+        int best_c = 0;
+        double best_n2 = -1.0;
+        for (int c = 0; c < 3; ++c) {
+            double n2 = B[0][c] * B[0][c] + B[1][c] * B[1][c] + B[2][c] * B[2][c];
+            if (n2 > best_n2) { best_n2 = n2; best_c = c; }
+        }
+        double inv_n = (best_n2 > 1e-18) ? (1.0 / std::sqrt(best_n2)) : 0.0;
+        double ax[3] = {B[0][best_c] * inv_n, B[1][best_c] * inv_n, B[2][best_c] * inv_n};
+        double sk[3] = {R.m[2][1] - R.m[1][2], R.m[0][2] - R.m[2][0], R.m[1][0] - R.m[0][1]};
+        if (ax[0] * sk[0] + ax[1] * sk[1] + ax[2] * sk[2] < 0.0) {
+            ax[0] = -ax[0]; ax[1] = -ax[1]; ax[2] = -ax[2];
+        }
+        w[0] = theta * ax[0];
+        w[1] = theta * ax[1];
+        w[2] = theta * ax[2];
     } else {
         double k = theta / (2.0 * std::sin(theta));
         w[0] = k * (R.m[2][1] - R.m[1][2]);
@@ -565,7 +587,47 @@ double igso3_score_scalar(double omega, double sigma) {
     return num / den;
 }
 
-// Align px0 to xt on fixed motif residues (translation CoM alignment matching align_to_xt_motif for fixed targets)
+// 3x3 symmetric Jacobi eigendecomposition (A = V * diag(d) * V^T)
+void jacobi_sym3(double A[3][3], double V[3][3], double d[3]) {
+    for (int i = 0; i < 3; ++i) {
+        d[i] = A[i][i];
+        for (int j = 0; j < 3; ++j) V[i][j] = (i == j) ? 1.0 : 0.0;
+    }
+    for (int sweep = 0; sweep < 30; ++sweep) {
+        double off = std::fabs(A[0][1]) + std::fabs(A[0][2]) + std::fabs(A[1][2]);
+        if (off < 1e-14) break;
+        const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+        for (int k = 0; k < 3; ++k) {
+            int p = pairs[k][0], q = pairs[k][1];
+            double apq = A[p][q];
+            if (std::fabs(apq) < 1e-15) continue;
+            double tau = (A[q][q] - A[p][p]) / (2.0 * apq);
+            double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+            double c = 1.0 / std::sqrt(1.0 + t * t);
+            double s = t * c;
+            double app = A[p][p], aqq = A[q][q];
+            A[p][p] = app - t * apq;
+            A[q][q] = aqq + t * apq;
+            A[p][q] = A[q][p] = 0.0;
+            for (int r = 0; r < 3; ++r) {
+                if (r == p || r == q) continue;
+                double arp = A[r][p], arq = A[r][q];
+                A[r][p] = A[p][r] = c * arp - s * arq;
+                A[r][q] = A[q][r] = s * arp + c * arq;
+            }
+            for (int r = 0; r < 3; ++r) {
+                double vrp = V[r][p], vrq = V[r][q];
+                V[r][p] = c * vrp - s * vrq;
+                V[r][q] = s * vrp + c * vrq;
+            }
+        }
+    }
+    for (int i = 0; i < 3; ++i) d[i] = A[i][i];
+}
+
+// Align px0 to xt on fixed motif residues via full 3D Kabsch (rotation + translation),
+// matching third_party/RFantibody/src/rfantibody/rfdiffusion/inference/utils.py:align_to_xt_motif
 void align_px0_to_motif_com(const float* xt_bb, const float* px0_bb,
                             const uint8_t* diffusion_mask, int L,
                             std::vector<float>& px0_aligned) {
@@ -582,12 +644,71 @@ void align_px0_to_motif_com(const float* xt_bb, const float* px0_bb,
         ++cnt;
     }
     if (cnt == 0) return;
-    double shift[3] = {(com_xt[0] - com_x0[0]) / cnt, (com_xt[1] - com_x0[1]) / cnt, (com_xt[2] - com_x0[2]) / cnt};
+    for (int c = 0; c < 3; ++c) { com_xt[c] /= cnt; com_x0[c] /= cnt; }
+
+    double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    if (cnt >= 3) {
+        double C[3][3] = {};
+        for (int i = 0; i < L; ++i) {
+            if (!diffusion_mask[i]) continue;
+            double p[3] = {px0_bb[i * 9 + 3] - com_x0[0], px0_bb[i * 9 + 4] - com_x0[1], px0_bb[i * 9 + 5] - com_x0[2]};
+            double q[3] = {xt_bb[i * 9 + 3] - com_xt[0], xt_bb[i * 9 + 4] - com_xt[1], xt_bb[i * 9 + 5] - com_xt[2]};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    C[r][c] += q[r] * p[c];
+        }
+        double CtC[3][3] = {};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                for (int k = 0; k < 3; ++k)
+                    CtC[i][j] += C[k][i] * C[k][j];
+        double V[3][3], evals[3];
+        jacobi_sym3(CtC, V, evals);
+        int ord[3] = {0, 1, 2};
+        for (int a = 0; a < 3; ++a)
+            for (int b = a + 1; b < 3; ++b)
+                if (evals[ord[b]] > evals[ord[a]]) std::swap(ord[a], ord[b]);
+        double Vs[3][3], sig[3];
+        for (int col = 0; col < 3; ++col) {
+            sig[col] = std::sqrt(std::max(0.0, evals[ord[col]]));
+            for (int row = 0; row < 3; ++row) Vs[row][col] = V[row][ord[col]];
+        }
+        double detV = Vs[0][0] * (Vs[1][1] * Vs[2][2] - Vs[1][2] * Vs[2][1])
+                    - Vs[0][1] * (Vs[1][0] * Vs[2][2] - Vs[1][2] * Vs[2][0])
+                    + Vs[0][2] * (Vs[1][0] * Vs[2][1] - Vs[1][1] * Vs[2][0]);
+        if (detV < 0.0) {
+            for (int row = 0; row < 3; ++row) Vs[row][2] = -Vs[row][2];
+        }
+        if (sig[0] > 1e-6 && sig[1] > 1e-6) {
+            double Us[3][3] = {};
+            for (int col = 0; col < 2; ++col) {
+                for (int row = 0; row < 3; ++row) {
+                    double s = 0.0;
+                    for (int k = 0; k < 3; ++k) s += C[row][k] * Vs[k][col];
+                    Us[row][col] = s / sig[col];
+                }
+            }
+            Us[0][2] = Us[1][0] * Us[2][1] - Us[2][0] * Us[1][1];
+            Us[1][2] = Us[2][0] * Us[0][1] - Us[0][0] * Us[2][1];
+            Us[2][2] = Us[0][0] * Us[1][1] - Us[1][0] * Us[0][1];
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    double s = 0.0;
+                    for (int k = 0; k < 3; ++k) s += Us[i][k] * Vs[j][k];
+                    R[i][j] = s;
+                }
+            }
+        }
+    }
+
     for (int i = 0; i < L; ++i) {
         for (int a = 0; a < 3; ++a) {
-            for (int c = 0; c < 3; ++c) {
-                px0_aligned[i * 9 + a * 3 + c] += static_cast<float>(shift[c]);
-            }
+            double x = px0_bb[i * 9 + a * 3 + 0] - com_x0[0];
+            double y = px0_bb[i * 9 + a * 3 + 1] - com_x0[1];
+            double z = px0_bb[i * 9 + a * 3 + 2] - com_x0[2];
+            px0_aligned[i * 9 + a * 3 + 0] = static_cast<float>(R[0][0] * x + R[0][1] * y + R[0][2] * z + com_xt[0]);
+            px0_aligned[i * 9 + a * 3 + 1] = static_cast<float>(R[1][0] * x + R[1][1] * y + R[1][2] * z + com_xt[1]);
+            px0_aligned[i * 9 + a * 3 + 2] = static_cast<float>(R[2][0] * x + R[2][1] * y + R[2][2] * z + com_xt[2]);
         }
     }
 }
@@ -946,12 +1067,14 @@ void RFdiffAbEngine::run_str2str(const float* d_msa, const float* d_pair,
 
     if (top_k <= 0 || top_k >= L - 1) {
         E = L * (L - 1);
-        d_src = scratch.alloc<int32_t>(E);
-        d_dst = scratch.alloc<int32_t>(E);
-        d_rel_pos = scratch.alloc<float>(static_cast<size_t>(E) * 3);
-        d_edge_feats = scratch.alloc<float>(static_cast<size_t>(E) * n_edge);
-        build_full_graph_edges_kernel<<<(E + 255) / 256, 256, 0, stream_>>>(
-            d_xyz, edge_ln, d_src, d_dst, d_rel_pos, d_edge_feats, L, 3, 1, n_edge);
+        d_src = scratch.alloc<int32_t>(std::max(E, 1));
+        d_dst = scratch.alloc<int32_t>(std::max(E, 1));
+        d_rel_pos = scratch.alloc<float>(static_cast<size_t>(std::max(E, 1)) * 3);
+        d_edge_feats = scratch.alloc<float>(static_cast<size_t>(std::max(E, 1)) * n_edge);
+        if (E > 0) {
+            build_full_graph_edges_kernel<<<(E + 255) / 256, 256, 0, stream_>>>(
+                d_xyz, edge_ln, d_src, d_dst, d_rel_pos, d_edge_feats, L, 3, 1, n_edge);
+        }
     } else {
         float* d_D = scratch.alloc<float>(LL);
         uint8_t* d_adj = scratch.alloc<uint8_t>(LL);
@@ -1401,6 +1524,7 @@ void RFdiffAbEngine::sample_trajectory(const float* xyz_true_bb,
     std::vector<float> x_t(xyz_init_bb, xyz_init_bb + L * 9);
     std::vector<float> x_t_next(L * 9);
     std::vector<float> t1d(L * 23, 0.0f);
+    std::vector<float> alpha_t_cur(alpha_t_init, alpha_t_init + L * 30);
     std::vector<float> xyz_t_ca(L * 3, 0.0f);
     std::vector<float> prev_msa(L * cfg_.d_msa, 0.0f);
     std::vector<float> t2d_cur = h_t2d_init;
@@ -1410,7 +1534,7 @@ void RFdiffAbEngine::sample_trajectory(const float* xyz_true_bb,
     CUDA_CHECK(cudaMemcpyAsync(d_msa_full_in_, msa_full.data(), L * 25 * sizeof(float), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_seq_oh_, seq_init_onehot, L * 22 * sizeof(float), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_idx_, idx, L * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(d_alpha_t_, alpha_t_init, L * 30 * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(d_alpha_t_, alpha_t_cur.data(), L * 30 * sizeof(float), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_motif_mask_, diffusion_mask, L * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_));
 
     out_final_bb.resize(L * 9);
@@ -1429,6 +1553,11 @@ void RFdiffAbEngine::sample_trajectory(const float* xyz_true_bb,
                 xyz_t_ca[i * 3 + 1] = x_t[i * 9 + 4];
                 xyz_t_ca[i * 3 + 2] = x_t[i * 9 + 5];
             }
+        }
+        if (t < T) {
+            // Recompute omega/phi backbone torsions from current x_t (matches ab_util.py:569-575 per step)
+            compute_rfdiff_alpha_t_from_seq(x_t.data(), seq_init_onehot, L, alpha_t_cur);
+            CUDA_CHECK(cudaMemcpyAsync(d_alpha_t_, alpha_t_cur.data(), L * 30 * sizeof(float), cudaMemcpyHostToDevice, stream_));
         }
 
         // Upload per-step inputs (keep selfcond t2d, xyz_t_ca, msa_prev resident on GPU for t < T!)

@@ -34,7 +34,20 @@ python cudesign/mpnn/pack_weights.py --ckpt weights/rfantibody/ProteinMPNN_v48_n
 python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RF2_ab.pt --out weights/rfantibody/rf2_ab.cudw
 python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RFdiffusion_Ab.pt --out weights/rfantibody/rfdiffusion_ab.cudw
 
-# 3. Inspect GPUs & built binaries, or invoke engines via CLI
+# 3. Run the 100% standalone zero-Python 3-stage RFantibody pipeline directly from PDBs!
+#    (Native C++ AbPose -> RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab -> .qv, 0 intermediate PDBs)
+./build/cudesign-rfab run-all \
+  --rfdiff-weights weights/rfantibody/rfdiffusion_ab.cudw \
+  --mpnn-weights weights/rfantibody/proteinmpnn_v48_020.cudw \
+  --rf2-weights weights/rfantibody/rf2_ab.cudw \
+  --target third_party/RFantibody/scripts/examples/example_inputs/rsv_site3.pdb \
+  --framework third_party/RFantibody/scripts/examples/example_inputs/h-NbBCII10.pdb \
+  --design-loops "L1:8-13,L2:7,L3:9-11,H1:7,H2:6,H3:5-13" \
+  --hotspots "T305,T456" \
+  --num-designs 2 --seqs-per-design 2 --T 50 --recycles 10 \
+  --out-quiver designs.qv
+
+# 4. Or inspect GPUs & built binaries via the optional Python CLI wrapper
 python -m cudesign.cli info
 python -m cudesign.cli mpnn --help
 python -m cudesign.cli rfantibody run --help
