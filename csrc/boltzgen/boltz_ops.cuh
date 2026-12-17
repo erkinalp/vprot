@@ -1,0 +1,513 @@
+#pragma once
+
+#include "cuda_utils.cuh"
+
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdint>
+
+namespace cudesign {
+namespace boltzgen {
+
+static constexpr float kBoltzLnEps = 1e-5f;
+static constexpr float kBoltzBnEps = 1e-5f;
+
+// ============================================================================
+// Core Elementwise, Normalization, Linear, AdaLN, SwiGLU, Attention Ops (FP32)
+// ============================================================================
+
+inline void linear_f32(cublasHandle_t cublas, cudaStream_t stream,
+                       const float* X, const float* W, const float* bias,
+                       float* Y, int M, int N, int K,
+                       float beta = 0.0f);
+
+__global__ inline void add_bias_kernel(float* Y, const float* bias, size_t M, int N) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = M * static_cast<size_t>(N);
+    if (idx < total) {
+        Y[idx] += bias[idx % N];
+    }
+}
+
+__global__ inline void add_bias_relu_kernel(float* Y, const float* bias, size_t M, int N) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = M * static_cast<size_t>(N);
+    if (idx < total) {
+        float v = Y[idx] + (bias ? bias[idx % N] : 0.0f);
+        Y[idx] = v > 0.0f ? v : 0.0f;
+    }
+}
+
+__global__ inline void add_bias_gelu_kernel(float* Y, const float* bias, size_t M, int N) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = M * static_cast<size_t>(N);
+    if (idx < total) {
+        float x = Y[idx] + (bias ? bias[idx % N] : 0.0f);
+        // Exact PyTorch nn.GELU(approximate='none')
+        Y[idx] = 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
+    }
+}
+
+inline void linear_f32(cublasHandle_t cublas, cudaStream_t stream,
+                       const float* X, const float* W, const float* bias,
+                       float* Y, int M, int N, int K, float beta) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    float alpha = 1.0f;
+    // Row-major Y[M, N] = X[M, K] @ W[N, K]^T  <=>  Col-major Y^T[N, M] = W^T[N, K]^T @ X^T[K, M]
+    CUBLAS_CHECK(cublasSgemm(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K, &alpha, W, K, X, K, &beta, Y, N));
+    if (bias) {
+        size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+        add_bias_kernel<<<(total + 255) / 256, 256, 0, stream>>>(Y, bias, static_cast<size_t>(M), N);
+    }
+}
+
+inline void linear_relu_f32(cublasHandle_t cublas, cudaStream_t stream,
+                            const float* X, const float* W, const float* bias,
+                            float* Y, int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasSgemm(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K, &alpha, W, K, X, K, &beta, Y, N));
+    size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+    add_bias_relu_kernel<<<(total + 255) / 256, 256, 0, stream>>>(Y, bias, static_cast<size_t>(M), N);
+}
+
+inline void linear_gelu_f32(cublasHandle_t cublas, cudaStream_t stream,
+                            const float* X, const float* W, const float* bias,
+                            float* Y, int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasSgemm(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K, &alpha, W, K, X, K, &beta, Y, N));
+    size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+    add_bias_gelu_kernel<<<(total + 255) / 256, 256, 0, stream>>>(Y, bias, static_cast<size_t>(M), N);
+}
+
+// LayerNorm over last dim C (supports affine, weight-only, and non-affine modes)
+__global__ inline void boltz_layernorm_kernel(const float* __restrict__ X,
+                                              const float* __restrict__ W,
+                                              const float* __restrict__ B,
+                                              float* __restrict__ Y,
+                                              int rows, int C, float eps) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* xr = X + static_cast<size_t>(r) * C;
+    float* yr = Y + static_cast<size_t>(r) * C;
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) sum += xr[i];
+    // Warp + block reduction
+    __shared__ float smem[32];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+    if (lane == 0) smem[wid] = sum;
+    __syncthreads();
+    int nwarps = (blockDim.x + 31) >> 5;
+    if (wid == 0) {
+        sum = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+        if (lane == 0) smem[0] = sum / static_cast<float>(C);
+    }
+    __syncthreads();
+    float mean = smem[0];
+
+    float vsum = 0.0f;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        float d = xr[i] - mean;
+        vsum += d * d;
+    }
+    for (int off = 16; off > 0; off >>= 1) vsum += __shfl_down_sync(0xffffffff, vsum, off);
+    if (lane == 0) smem[wid] = vsum;
+    __syncthreads();
+    if (wid == 0) {
+        vsum = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) vsum += __shfl_down_sync(0xffffffff, vsum, off);
+        if (lane == 0) smem[0] = rsqrtf(vsum / static_cast<float>(C) + eps);
+    }
+    __syncthreads();
+    float inv_std = smem[0];
+
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        float v = (xr[i] - mean) * inv_std;
+        if (W) v *= W[i];
+        if (B) v += B[i];
+        yr[i] = v;
+    }
+}
+
+inline void launch_layernorm_f32(const float* X, const float* W, const float* B,
+                                 float* Y, int rows, int C, cudaStream_t stream,
+                                 float eps = kBoltzLnEps) {
+    if (rows <= 0) return;
+    int threads = (C <= 64) ? 64 : ((C <= 128) ? 128 : 256);
+    boltz_layernorm_kernel<<<rows, threads, 0, stream>>>(X, W, B, Y, rows, C, eps);
+}
+
+// Frozen eval BatchNorm1d + residual add: dst[r, c] += (x[r, c] - mean[c]) / sqrt(var[c] + eps) * w[c] + b[c]
+__global__ inline void batchnorm1d_eval_resadd_kernel(const float* __restrict__ X,
+                                                      const float* __restrict__ W,
+                                                      const float* __restrict__ B,
+                                                      const float* __restrict__ running_mean,
+                                                      const float* __restrict__ running_var,
+                                                      float* __restrict__ dst,
+                                                      size_t rows, int C, float eps) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = rows * static_cast<size_t>(C);
+    if (idx < total) {
+        int c = static_cast<int>(idx % C);
+        float inv_std = rsqrtf(running_var[c] + eps);
+        float y = (X[idx] - running_mean[c]) * inv_std * W[c] + B[c];
+        dst[idx] += y;
+    }
+}
+
+inline void launch_batchnorm1d_eval_resadd(const float* X, const float* W, const float* B,
+                                           const float* running_mean, const float* running_var,
+                                           float* dst, int rows, int C, cudaStream_t stream,
+                                           float eps = kBoltzBnEps) {
+    if (rows <= 0 || C <= 0) return;
+    size_t total = static_cast<size_t>(rows) * static_cast<size_t>(C);
+    batchnorm1d_eval_resadd_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        X, W, B, running_mean, running_var, dst, static_cast<size_t>(rows), C, eps);
+}
+
+__global__ inline void adaln_combine_kernel(const float* __restrict__ a_norm,
+                                            const float* __restrict__ scale_lin,
+                                            const float* __restrict__ bias_lin,
+                                            float* __restrict__ out,
+                                            size_t total) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        float sig = 1.0f / (1.0f + expf(-scale_lin[idx]));
+        out[idx] = sig * a_norm[idx] + bias_lin[idx];
+    }
+}
+
+__global__ inline void swiglu_mul_kernel(const float* __restrict__ sw_in, // [M, 2*H]
+                                         const float* __restrict__ ab_in, // [M, H]
+                                         float* __restrict__ out,         // [M, H]
+                                         size_t M, int H) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = M * static_cast<size_t>(H);
+    if (idx < total) {
+        size_t r = idx / H;
+        int c = static_cast<int>(idx % H);
+        // Exact match to boltzgen/model/modules/utils.py:SwiGLU:
+        //   x, gates = x.chunk(2, dim=-1); return F.silu(gates) * x
+        float x = sw_in[r * static_cast<size_t>(2 * H) + c];
+        float g = sw_in[r * static_cast<size_t>(2 * H) + H + c];
+        float silu_g = g / (1.0f + expf(-g));
+        out[idx] = (silu_g * x) * ab_in[idx];
+    }
+}
+
+__global__ inline void sigmoid_gate_resadd_kernel(float* __restrict__ a,
+                                                  const float* __restrict__ proj_s,
+                                                  const float* __restrict__ delta,
+                                                  size_t total) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        float g = 1.0f / (1.0f + expf(-proj_s[idx]));
+        a[idx] += g * delta[idx];
+    }
+}
+
+__global__ inline void sigmoid_mul_inplace_kernel(float* __restrict__ o,
+                                                  const float* __restrict__ g_lin,
+                                                  size_t total) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        float g = 1.0f / (1.0f + expf(-g_lin[idx]));
+        o[idx] *= g;
+    }
+}
+
+__global__ inline void add_inplace_kernel(float* __restrict__ dst,
+                                          const float* __restrict__ src,
+                                          size_t total) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total) dst[idx] += src[idx];
+}
+
+// ============================================================================
+// Exact FP32 Multi-Head Attention with Pair Bias (Windowed or Dense)
+//   Q: [B, Q_len, H, hd]
+//   K: [B, K_len, H, hd]
+//   V: [B, K_len, H, hd]
+//   bias: [B, Q_len, K_len, num_layers * H] (sliced at layer_idx * H)
+//   mask: [B, K_len] (1.0 = valid, 0.0 = masked -> -1e6)
+//   Out: [B, Q_len, H, hd]
+// ============================================================================
+__global__ inline void attn_pair_bias_f32_kernel(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    const float* __restrict__ bias,
+    const float* __restrict__ mask,
+    float* __restrict__ O,
+    int B, int Q_len, int K_len, int H, int hd,
+    int bias_stride_h, int bias_head_off, float inf_val) {
+    int q_global = blockIdx.x; // 0 .. B * Q_len - 1
+    int h = blockIdx.y;        // 0 .. H - 1
+    int b = q_global / Q_len;
+    if (b >= B || h >= H) return;
+
+    int D = H * hd;
+    const float* q_vec = Q + (static_cast<size_t>(q_global) * D) + h * hd;
+    const float* k_base = K + static_cast<size_t>(b) * K_len * D + h * hd;
+    const float* v_base = V + static_cast<size_t>(b) * K_len * D + h * hd;
+    const float* m_base = mask ? (mask + static_cast<size_t>(b) * K_len) : nullptr;
+    const float* bias_row = bias
+        ? (bias + (static_cast<size_t>(q_global) * K_len) * bias_stride_h + bias_head_off + h)
+        : nullptr;
+
+    float scale = rsqrtf(static_cast<float>(hd));
+
+    // Online softmax over K_len in FP32 (threads parallelize across hd!)
+    extern __shared__ float smem[];
+    float* s_q = smem;               // [hd]
+    float* s_acc = smem + hd;        // [hd]
+    float* s_red = smem + 2 * hd;    // [blockDim.x]
+
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        s_q[d] = q_vec[d];
+        s_acc[d] = 0.0f;
+    }
+    __syncthreads();
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    for (int kj = 0; kj < K_len; ++kj) {
+        const float* k_vec = k_base + static_cast<size_t>(kj) * D;
+        float dot = 0.0f;
+        for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+            dot += s_q[d] * k_vec[d];
+        }
+        s_red[threadIdx.x] = dot;
+        __syncthreads();
+        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride) s_red[threadIdx.x] += s_red[threadIdx.x + stride];
+            __syncthreads();
+        }
+        float score = s_red[0] * scale;
+        if (bias_row) score += bias_row[static_cast<size_t>(kj) * bias_stride_h];
+        if (m_base) score += (1.0f - m_base[kj]) * (-inf_val);
+
+        float m_new = fmaxf(m_max, score);
+        float alpha = (kj == 0) ? 0.0f : expf(m_max - m_new);
+        float p = expf(score - m_new);
+        l_sum = l_sum * alpha + p;
+        m_max = m_new;
+
+        const float* v_vec = v_base + static_cast<size_t>(kj) * D;
+        for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+            s_acc[d] = s_acc[d] * alpha + p * v_vec[d];
+        }
+        __syncthreads();
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    float* o_vec = O + (static_cast<size_t>(q_global) * D) + h * hd;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        o_vec[d] = s_acc[d] * inv_l;
+    }
+}
+
+inline void launch_attn_pair_bias_f32(
+    const float* Q, const float* K, const float* V,
+    const float* bias, const float* mask, float* O,
+    int B, int Q_len, int K_len, int H, int hd,
+    int bias_stride_h, int bias_head_off,
+    cudaStream_t stream, float inf_val = 1e6f) {
+    dim3 grid(B * Q_len, H);
+    int threads = (hd <= 32) ? 32 : 64; // power of 2 >= hd (hd is 24, 32, or 48)
+    size_t smem_bytes = static_cast<size_t>(2 * hd + threads) * sizeof(float);
+    attn_pair_bias_f32_kernel<<<grid, threads, smem_bytes, stream>>>(
+        Q, K, V, bias, mask, O, B, Q_len, K_len, H, hd, bias_stride_h, bias_head_off, inf_val);
+}
+
+// ============================================================================
+// Structured Weight Views for DiffusionTransformerLayer (reused by Atom & Token)
+// ============================================================================
+struct AdaLNWeights {
+    const float* s_norm_w = nullptr;   // [D_cond] (no bias!)
+    const float* s_scale_w = nullptr;  // [D, D_cond]
+    const float* s_scale_b = nullptr;  // [D]
+    const float* s_bias_w = nullptr;   // [D, D_cond] (no bias!)
+};
+
+struct ConditionedTransitionWeights {
+    AdaLNWeights adaln;
+    const float* swish_gate_w = nullptr; // [2 * H_inner, D]
+    const float* a_to_b_w = nullptr;     // [H_inner, D]
+    const float* b_to_a_w = nullptr;     // [D, H_inner]
+    const float* out_proj_w = nullptr;   // [D, D_cond]
+    const float* out_proj_b = nullptr;   // [D]
+};
+
+struct DiffTransformerLayerWeights {
+    AdaLNWeights adaln;
+    const float* proj_q_w = nullptr;   // [D, D]
+    const float* proj_q_b = nullptr;   // [D]
+    const float* proj_k_w = nullptr;   // [D, D]
+    const float* proj_v_w = nullptr;   // [D, D]
+    const float* proj_g_w = nullptr;   // [D, D]
+    const float* proj_o_w = nullptr;   // [D, D]
+    const float* out_proj_w = nullptr; // [D, D_cond]
+    const float* out_proj_b = nullptr; // [D]
+    ConditionedTransitionWeights transition;
+};
+
+inline void run_adaln_f32(cublasHandle_t cublas, cudaStream_t stream,
+                          const float* a, const float* s,
+                          const AdaLNWeights& w, float* out,
+                          int rows, int D, int D_cond, DeviceArena& scratch) {
+    ArenaScope scope(scratch);
+    float* a_norm = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+    float* s_norm = scratch.alloc<float>(static_cast<size_t>(rows) * D_cond);
+    float* s_scale = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+    float* s_bias = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+
+    launch_layernorm_f32(a, nullptr, nullptr, a_norm, rows, D, stream);
+    launch_layernorm_f32(s, w.s_norm_w, nullptr, s_norm, rows, D_cond, stream);
+    linear_f32(cublas, stream, s_norm, w.s_scale_w, w.s_scale_b, s_scale, rows, D, D_cond);
+    linear_f32(cublas, stream, s_norm, w.s_bias_w, nullptr, s_bias, rows, D, D_cond);
+
+    size_t total = static_cast<size_t>(rows) * static_cast<size_t>(D);
+    adaln_combine_kernel<<<(total + 255) / 256, 256, 0, stream>>>(a_norm, s_scale, s_bias, out, total);
+}
+
+inline void run_conditioned_transition_resadd_f32(
+    cublasHandle_t cublas, cudaStream_t stream,
+    float* a, const float* s,
+    const ConditionedTransitionWeights& w,
+    int rows, int D, int D_cond, int expansion_factor, DeviceArena& scratch) {
+    ArenaScope scope(scratch);
+    int H_inner = D * expansion_factor;
+    float* a_mod = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+    run_adaln_f32(cublas, stream, a, s, w.adaln, a_mod, rows, D, D_cond, scratch);
+
+    float* sw_lin = scratch.alloc<float>(static_cast<size_t>(rows) * (2 * H_inner));
+    float* ab_lin = scratch.alloc<float>(static_cast<size_t>(rows) * H_inner);
+    float* b_mid = scratch.alloc<float>(static_cast<size_t>(rows) * H_inner);
+    float* b_out = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+    float* gate_lin = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+
+    linear_f32(cublas, stream, a_mod, w.swish_gate_w, nullptr, sw_lin, rows, 2 * H_inner, D);
+    linear_f32(cublas, stream, a_mod, w.a_to_b_w, nullptr, ab_lin, rows, H_inner, D);
+    size_t total_h = static_cast<size_t>(rows) * static_cast<size_t>(H_inner);
+    swiglu_mul_kernel<<<(total_h + 255) / 256, 256, 0, stream>>>(sw_lin, ab_lin, b_mid, static_cast<size_t>(rows), H_inner);
+
+    linear_f32(cublas, stream, b_mid, w.b_to_a_w, nullptr, b_out, rows, D, H_inner);
+    linear_f32(cublas, stream, s, w.out_proj_w, w.out_proj_b, gate_lin, rows, D, D_cond);
+    size_t total_d = static_cast<size_t>(rows) * static_cast<size_t>(D);
+    sigmoid_gate_resadd_kernel<<<(total_d + 255) / 256, 256, 0, stream>>>(a, gate_lin, b_out, total_d);
+}
+
+// Gather windowed keys [K_win, 128, D] from flat [M, D] with exact src = 32*k - 48 + j
+__global__ inline void gather_atom_keys_kernel(const float* __restrict__ src_arr,
+                                               float* __restrict__ dst_arr,
+                                               int K_win, int M, int D) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(K_win) * 128 * D;
+    if (idx >= total) return;
+    int d = static_cast<int>(idx % D);
+    size_t tmp = idx / D;
+    int j = static_cast<int>(tmp % 128);
+    int k = static_cast<int>(tmp / 128);
+    int src = k * 32 - 48 + j;
+    dst_arr[idx] = (src >= 0 && src < M) ? src_arr[static_cast<size_t>(src) * D + d] : 0.0f;
+}
+
+inline void launch_gather_atom_keys(const float* src, float* dst, int K_win, int M, int D, cudaStream_t stream) {
+    size_t total = static_cast<size_t>(K_win) * 128 * D;
+    if (total == 0) return;
+    gather_atom_keys_kernel<<<(total + 255) / 256, 256, 0, stream>>>(src, dst, K_win, M, D);
+}
+
+inline void run_diff_transformer_layer_f32(
+    cublasHandle_t cublas, cudaStream_t stream,
+    float* a,              // [B_win * Q_len, D] (in/out)
+    const float* s,        // [B_win * Q_len, D_cond]
+    const float* bias,     // [B_win, Q_len, K_len, bias_stride_h]
+    const float* mask_k,   // [B_win, K_len] (already gathered if windowed!)
+    const DiffTransformerLayerWeights& w,
+    int B_win, int Q_len, int K_len, int D, int D_cond, int num_heads,
+    int bias_stride_h, int bias_head_off,
+    bool windowed_atom_keys, // if true: Q_len=32, K_len=128, gather k_in from flat [B_win*32, D]
+    DeviceArena& scratch) {
+    ArenaScope scope(scratch);
+    int rows_q = B_win * Q_len;
+    int rows_k = B_win * K_len;
+    int hd = D / num_heads;
+
+    float* b_mod = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
+    run_adaln_f32(cublas, stream, a, s, w.adaln, b_mod, rows_q, D, D_cond, scratch);
+
+    const float* k_in = b_mod;
+    if (windowed_atom_keys) {
+        float* k_gath = scratch.alloc<float>(static_cast<size_t>(rows_k) * D);
+        launch_gather_atom_keys(b_mod, k_gath, B_win, rows_q, D, stream);
+        k_in = k_gath;
+    }
+
+    float* Q = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
+    float* K = scratch.alloc<float>(static_cast<size_t>(rows_k) * D);
+    float* V = scratch.alloc<float>(static_cast<size_t>(rows_k) * D);
+    float* G = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
+    float* O = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
+    float* O_proj = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
+    float* out_gate = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
+
+    linear_f32(cublas, stream, b_mod, w.proj_q_w, w.proj_q_b, Q, rows_q, D, D);
+    linear_f32(cublas, stream, k_in, w.proj_k_w, nullptr, K, rows_k, D, D);
+    linear_f32(cublas, stream, k_in, w.proj_v_w, nullptr, V, rows_k, D, D);
+    linear_f32(cublas, stream, b_mod, w.proj_g_w, nullptr, G, rows_q, D, D);
+
+    launch_attn_pair_bias_f32(Q, K, V, bias, mask_k, O, B_win, Q_len, K_len, num_heads, hd,
+                              bias_stride_h, bias_head_off, stream);
+
+    size_t total_q = static_cast<size_t>(rows_q) * static_cast<size_t>(D);
+    sigmoid_mul_inplace_kernel<<<(total_q + 255) / 256, 256, 0, stream>>>(O, G, total_q);
+    linear_f32(cublas, stream, O, w.proj_o_w, nullptr, O_proj, rows_q, D, D);
+    linear_f32(cublas, stream, s, w.out_proj_w, w.out_proj_b, out_gate, rows_q, D, D_cond);
+    sigmoid_gate_resadd_kernel<<<(total_q + 255) / 256, 256, 0, stream>>>(a, out_gate, O_proj, total_q);
+
+    run_conditioned_transition_resadd_f32(cublas, stream, a, s, w.transition, rows_q, D, D_cond, 2, scratch);
+}
+
+inline DiffTransformerLayerWeights bind_diff_transformer_layer(const WeightSlab& slab, const std::string& pfx) {
+    DiffTransformerLayerWeights w;
+    w.adaln.s_norm_w = slab.f32(pfx + "adaln.s_norm.weight");
+    w.adaln.s_scale_w = slab.f32(pfx + "adaln.s_scale.weight");
+    w.adaln.s_scale_b = slab.f32(pfx + "adaln.s_scale.bias");
+    w.adaln.s_bias_w = slab.f32(pfx + "adaln.s_bias.weight");
+    w.proj_q_w = slab.f32(pfx + "pair_bias_attn.proj_q.weight");
+    w.proj_q_b = slab.f32(pfx + "pair_bias_attn.proj_q.bias");
+    w.proj_k_w = slab.f32(pfx + "pair_bias_attn.proj_k.weight");
+    w.proj_v_w = slab.f32(pfx + "pair_bias_attn.proj_v.weight");
+    w.proj_g_w = slab.f32(pfx + "pair_bias_attn.proj_g.weight");
+    w.proj_o_w = slab.f32(pfx + "pair_bias_attn.proj_o.weight");
+    w.out_proj_w = slab.f32(pfx + "output_projection_linear.weight");
+    w.out_proj_b = slab.f32(pfx + "output_projection_linear.bias");
+    w.transition.adaln.s_norm_w = slab.f32(pfx + "transition.adaln.s_norm.weight");
+    w.transition.adaln.s_scale_w = slab.f32(pfx + "transition.adaln.s_scale.weight");
+    w.transition.adaln.s_scale_b = slab.f32(pfx + "transition.adaln.s_scale.bias");
+    w.transition.adaln.s_bias_w = slab.f32(pfx + "transition.adaln.s_bias.weight");
+    w.transition.swish_gate_w = slab.f32(pfx + "transition.swish_gate.0.weight");
+    w.transition.a_to_b_w = slab.f32(pfx + "transition.a_to_b.weight");
+    w.transition.b_to_a_w = slab.f32(pfx + "transition.b_to_a.weight");
+    w.transition.out_proj_w = slab.f32(pfx + "transition.output_projection.0.weight");
+    w.transition.out_proj_b = slab.f32(pfx + "transition.output_projection.0.bias");
+    return w;
+}
+
+} // namespace boltzgen
+} // namespace cudesign

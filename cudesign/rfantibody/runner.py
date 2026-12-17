@@ -26,7 +26,15 @@ def find_native_binary(name: str) -> Path | None:
 
 
 def list_available_binaries() -> dict[str, Path | None]:
-    names = ("cudesign-mpnn", "cudesign-rfdiff", "cudesign-rf2", "cudesign-rfab", "cudesign-test-se3")
+    names = (
+        "cudesign-mpnn",
+        "cudesign-rfdiff",
+        "cudesign-rf2",
+        "cudesign-rfab",
+        "cudesign-test-se3",
+        "cudesign-boltzif",
+        "cudesign-boltzgen",
+    )
     return {n: find_native_binary(n) for n in names}
 
 

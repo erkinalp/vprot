@@ -9,8 +9,8 @@
 | Engine | Upstream Reference | Target Scope | Status |
 |---|---|---|---|
 | **`cudesign.rfantibody`** | [RosettaCommons/RFantibody](https://github.com/RosettaCommons/RFantibody) | Zero-DGL resident-weight 3-track SE(3) `RFdiffusion_Ab` + native CUDA `ProteinMPNN` + `RF2_Ab` validation with zero-disk-thrash `.qv` Quiver streaming | Phase 1 — Verified Lossless |
-| **`cudesign.mpnn`** | ProteinMPNN / SolubleMPNN / BoltzIF | Standalone fused C++/CUDA graph-message-passing inverse folding shared across all engines | Phase 1 — Verified Lossless (8.3×–9.2× speedup) |
-| **`cudesign.boltzgen`** | [HannesStark/boltzgen](https://github.com/HannesStark/boltzgen) | Recycled Pairformer trunk + all-atom EDM denoiser + `BoltzIF` inverse folding + resident `cf-af3 --model=boltz2` refolding (nanobody, antibody, protein, peptide & small-molecule binder protocols) | Phase 2 — Planned |
+| **`cudesign.mpnn`** | ProteinMPNN / SolubleMPNN / BoltzIF | Standalone fused C++/CUDA graph-message-passing inverse folding shared across all engines (`cudesign-mpnn` + `cudesign-boltzif`) | Phase 1 & 2A — Verified Lossless (8.3×–283×) |
+| **`cudesign.boltzgen`** | [HannesStark/boltzgen](https://github.com/HannesStark/boltzgen) | Recycled 64-block Pairformer trunk + 24-layer all-atom EDM denoiser (`cudesign-boltzgen`) + `BoltzIF` (`cudesign-boltzif`) + resident `cf-af3 --model=boltz2` refolding | Phase 2 — Verified Lossless |
 | **`cudesign.hallucination`** | ColabDesign / BindCraft2 | Unified CLI bridge to differentiable AF2/AF3 gradient design engines (`bindcraft2-cuda`, `colabfold-cuda/grad`) | Phase 3 — Planned |
 
 ## Architecture Principles
@@ -20,7 +20,7 @@
 3. **Strict oracle parity gates:** Every engine ships with deterministic PyTorch/JAX oracle fixtures (`tests/`) verifying Cα/all-atom RMSD, CDR loop geometry, sequence log-probabilities, and confidence metrics (`pLDDT`, `i_pAE`, `i_pTM`) before claiming speedups.
 4. **Zero-dependency native portability:** Pure C++/CUDA core (`csrc/`) with optional `nanobind` Python orchestration (`cudesign/`), supporting CUDA 12.x and 13.x on x86_64 data-center GPUs and aarch64 DGX Spark (`sm_121`).
 
-See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full phased implementation plan and [docs/RFANTIBODY_BENCHMARK.md](docs/RFANTIBODY_BENCHMARK.md) for Phase 1 lossless parity gates and paired L40S benchmarks.
+See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full phased implementation plan, [docs/RFANTIBODY_BENCHMARK.md](docs/RFANTIBODY_BENCHMARK.md) for Phase 1 (`RFantibody` + `ProteinMPNN`) benchmarks, and [docs/BOLTZGEN_BENCHMARK.md](docs/BOLTZGEN_BENCHMARK.md) + [docs/BOLTZGEN_ARCHITECTURE.md](docs/BOLTZGEN_ARCHITECTURE.md) for Phase 2 (`BoltzGen-1`, `BoltzIF`, `SolubleMPNN`, and `Boltz-2` refolding bridge) lossless parity gates and paired L40S benchmarks.
 
 ## Quick Start (Phase 1 — Zero-DGL `RFantibody` & `ProteinMPNN`)
 
@@ -51,6 +51,25 @@ python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RFdiffusion
 python -m cudesign.cli info
 python -m cudesign.cli mpnn --help
 python -m cudesign.cli rfantibody run --help
+python -m cudesign.cli boltzgen design --help
+python -m cudesign.cli boltzgen ifold --help
+python -m cudesign.cli boltzgen refold --help
+```
+
+## Quick Start (Phase 2 — Native CUDA `BoltzGen-1`, `BoltzIF` & `Boltz-2` Bridge)
+
+```bash
+# 1. Pack upstream BoltzGen / BoltzIF / SolubleMPNN checkpoints into 256B-aligned CUDW slabs
+python cudesign/boltzgen/pack_weights.py --ckpt weights/boltzgen/boltzgen1_ifold.ckpt --out weights/boltzgen/boltzgen1_ifold.cudw
+python cudesign/boltzgen/pack_weights.py --ckpt weights/boltzgen/boltzgen1_diverse.ckpt --out weights/boltzgen/boltzgen1_diverse.cudw
+python cudesign/mpnn/pack_weights.py --ckpt weights/boltzgen/solublempnn_v_48_020.pt --out weights/boltzgen/solublempnn_v48_020.cudw
+
+# 2. Build cf-af3 for resident Boltz-2 refolding (optional, sm_80/89 example)
+bash third_party/colabfold-cuda/build.sh af3 --archs="80 89"
+
+# 3. Run strict IEEE FP32 oracle verification & paired benchmarks
+python tests/boltzif_oracle.py --bench
+python tests/boltzgen_oracle.py --recycles 3 --sigma 16.0 --bench
 ```
 
 ## Repository Layout

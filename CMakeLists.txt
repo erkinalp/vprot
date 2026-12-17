@@ -92,4 +92,31 @@ if(CUDESIGN_BUILD_RFANTIBODY)
   endif()
 endif()
 
+if(CUDESIGN_BUILD_BOLTZGEN)
+  add_library(cudesign_boltzgen STATIC
+    csrc/boltzgen/boltz_embedder.cu
+    csrc/boltzgen/boltzif_engine.cu
+    csrc/boltzgen/boltzgen_trunk.cu
+    csrc/boltzgen/boltzgen_diffusion.cu
+  )
+  target_include_directories(cudesign_boltzgen PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/boltzgen"
+  )
+  target_link_libraries(cudesign_boltzgen PUBLIC cudesign_common)
+  target_compile_options(cudesign_boltzgen PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -O3>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  )
+
+  add_executable(cudesign-boltzif
+    csrc/boltzgen/boltzif_main.cu
+  )
+  target_link_libraries(cudesign-boltzif PRIVATE cudesign_boltzgen)
+
+  add_executable(cudesign-boltzgen
+    csrc/boltzgen/boltzgen_main.cu
+  )
+  target_link_libraries(cudesign-boltzgen PRIVATE cudesign_boltzgen)
+endif()
+
 message(STATUS "cuDesign configured for CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")

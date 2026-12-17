@@ -33,6 +33,8 @@ def test_native_binary_discovery() -> None:
         "cudesign-rf2",
         "cudesign-rfab",
         "cudesign-test-se3",
+        "cudesign-boltzif",
+        "cudesign-boltzgen",
     }
 
 
@@ -75,16 +77,118 @@ def test_cli_passthrough_preserves_help_flag(monkeypatch) -> None:
         return 0
 
     monkeypatch.setattr("cudesign.cli.run_native_binary", fake_run)
+    cf_seen = []
+
+    def fake_cf(args: list[str], check: bool = False) -> int:
+        cf_seen.append(args)
+        return 0
+
+    monkeypatch.setattr("cudesign.cli.run_cf_af3", fake_cf)
     assert main(["mpnn", "--help"]) == 0
     assert main(["rfantibody", "run", "--help"]) == 0
     assert main(["rfantibody", "rfdiff", "bench", "--cuda-graph"]) == 0
     assert main(["rfantibody", "rf2", "verify", "--L", "364"]) == 0
+    assert main(["boltzif", "--help"]) == 0
+    assert main(["boltzgen", "design", "bench", "--cuda-graph"]) == 0
+    assert main(["boltzgen", "ifold", "bench", "--batch", "64"]) == 0
+    assert main(["boltzgen", "refold", "--job=test.json", "--out=out.cif"]) == 0
     assert seen == [
         ("cudesign-mpnn", ["--help"]),
         ("cudesign-rfab", ["--help"]),
         ("cudesign-rfdiff", ["bench", "--cuda-graph"]),
         ("cudesign-rf2", ["verify", "--L", "364"]),
+        ("cudesign-boltzif", ["--help"]),
+        ("cudesign-boltzgen", ["bench", "--cuda-graph"]),
+        ("cudesign-boltzif", ["bench", "--batch", "64"]),
     ]
+    assert cf_seen == [["--model=boltz2", "--job=test.json", "--out=out.cif"]]
+
+
+def test_boltz2_refold_job_spec_and_discovery() -> None:
+    from cudesign.boltzgen import build_af3_job_spec, list_boltzgen_binaries
+
+    bins = list_boltzgen_binaries()
+    assert set(bins.keys()) >= {"cudesign-boltzif", "cudesign-boltzgen", "cudesign-mpnn", "cf-af3", "af3-featurise"}
+    spec = build_af3_job_spec(
+        name="binder_001",
+        chains=[
+            {"id": "A", "kind": "protein", "sequence": "MKTAYIAKQRQISFVK"},
+            {"id": "B", "kind": "ligand", "smiles": "CC(=O)Oc1ccccc1C(=O)O"},
+        ],
+        seeds=[42],
+    )
+    assert spec["name"] == "binder_001"
+    assert spec["dialect"] == "alphafold3"
+    assert spec["modelSeeds"] == [42]
+    assert spec["sequences"][0]["protein"]["sequence"] == "MKTAYIAKQRQISFVK"
+    assert spec["sequences"][1]["ligand"]["smiles"] == "CC(=O)Oc1ccccc1C(=O)O"
+
+
+def test_refold_bridge_protocol_and_validation(tmp_path: Path, monkeypatch) -> None:
+    from cudesign.boltzgen import Boltz2RefoldServer, build_af3_job_spec, refold_oneshot
+    from cudesign.boltzgen.refold_bridge import _load_summary_confidences
+
+    with pytest.raises(ValueError):
+        build_af3_job_spec("../escape", [{"id": "A", "kind": "protein", "sequence": "ACDE"}])
+
+    # Ensure `_load_summary_confidences` does NOT falsely load raw `_confidences.json`
+    out_cif = tmp_path / "fold.cif"
+    (tmp_path / "fold_confidences.json").write_text(json.dumps({"atom_plddts": [90.0]}))
+    assert _load_summary_confidences(out_cif) == {}
+    (tmp_path / "fold_summary_confidences.json").write_text(json.dumps({"iptm": 0.85, "ptm": 0.91}))
+    assert _load_summary_confidences(out_cif)["iptm"] == 0.85
+
+    # Verify oneshot uses `--weights-dir=` (not `--weights=`)
+    captured: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+    def fake_run(cmd, check=False, **kw):
+        captured.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr("cudesign.boltzgen.refold_bridge.find_colabfold_cuda_binary", lambda n: Path(f"/fake/{n}"))
+    monkeypatch.setattr("cudesign.boltzgen.refold_bridge.subprocess.run", fake_run)
+    spec = build_af3_job_spec("binder_1", [{"id": "A", "kind": "protein", "sequence": "ACDE"}])
+    refold_oneshot(spec, out_cif, weights_dir="/fake/weights", exact_fp32=True)
+    assert any(a == "--weights-dir=/fake/weights" for a in captured[0])
+    assert not any(a.startswith("--weights=") for a in captured[0])
+    assert "--model=boltz2" in captured[0]
+
+    # Verify Boltz2RefoldServer launches without leading "-" and uses `--weights-dir=`
+    srv_cmds: list[list[str]] = []
+
+    class _FakeStdout:
+        def fileno(self):
+            return 0
+        def readline(self):
+            return "af3: serving /tmp/s\n"
+        def read(self):
+            return ""
+        def close(self):
+            pass
+
+    class _FakePopen:
+        def __init__(self, cmd, **kw):
+            srv_cmds.append(list(cmd))
+            self.stdout = _FakeStdout()
+            self.returncode = 0
+        def poll(self):
+            return None
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr("cudesign.boltzgen.refold_bridge.subprocess.Popen", _FakePopen)
+    monkeypatch.setattr("cudesign.boltzgen.refold_bridge.select.select", lambda r, w, x, t: (r, [], []))
+    srv = Boltz2RefoldServer(tmp_path / "serve", weights_dir="/fake/w")
+    srv.start()
+    try:
+        assert srv_cmds[0][1] == "--model=boltz2"
+        assert "-" not in srv_cmds[0]
+        assert "--weights-dir=/fake/w" in srv_cmds[0]
+    finally:
+        srv.stop()
 
 
 def test_native_abpose_featurize_vhh_and_fab(tmp_path: Path) -> None:

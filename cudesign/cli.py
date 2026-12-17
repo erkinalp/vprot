@@ -5,6 +5,7 @@ import argparse
 import sys
 
 from cudesign import __version__
+from cudesign.boltzgen.runner import find_colabfold_cuda_binary, run_cf_af3
 from cudesign.rfantibody.runner import list_available_binaries, run_native_binary
 from cudesign.runtime import detect_gpus
 
@@ -14,6 +15,15 @@ def main(argv: list[str] | None = None) -> int:
     # Direct passthrough so `--help` and native flags reach CUDA executables unmodified
     if raw and raw[0] == "mpnn":
         return run_native_binary("cudesign-mpnn", raw[1:])
+    if raw and raw[0] == "boltzif":
+        return run_native_binary("cudesign-boltzif", raw[1:])
+    if raw and raw[0] == "boltzgen":
+        if len(raw) >= 2 and raw[1] == "ifold":
+            return run_native_binary("cudesign-boltzif", raw[2:])
+        if len(raw) >= 2 and raw[1] == "refold":
+            return run_cf_af3(["--model=boltz2", *raw[2:]])
+        if len(raw) >= 2 and raw[1] in ("design", "run"):
+            return run_native_binary("cudesign-boltzgen", raw[2:])
     if len(raw) >= 2 and raw[0] == "rfantibody" and raw[1] in ("run", "rfdiff", "rf2"):
         mapping = {
             "run": "cudesign-rfab",
@@ -44,6 +54,19 @@ def main(argv: list[str] | None = None) -> int:
         sp = rfab_sub.add_parser(sub_name, help=desc)
         sp.add_argument("extra", nargs=argparse.REMAINDER)
 
+    p_boltzif = sub.add_parser("boltzif", help="Run native CUDA BoltzIF all-atom inverse folding (cudesign-boltzif)")
+    p_boltzif.add_argument("extra", nargs=argparse.REMAINDER)
+
+    p_bgen = sub.add_parser("boltzgen", help="Run native CUDA BoltzGen-1, BoltzIF, and Boltz-2 refolding")
+    bgen_sub = p_bgen.add_subparsers(dest="bgen_cmd")
+    for sub_name, desc in (
+        ("design", "All-atom BoltzGen-1 diffusion generator (cudesign-boltzgen)"),
+        ("ifold", "All-atom BoltzIF inverse folding (cudesign-boltzif)"),
+        ("refold", "Boltz-2 structure refolding via cf-af3 --model=boltz2"),
+    ):
+        sp = bgen_sub.add_parser(sub_name, help=desc)
+        sp.add_argument("extra", nargs=argparse.REMAINDER)
+
     args = ap.parse_args(argv)
     if args.cmd == "info" or args.cmd is None:
         gpus = detect_gpus()
@@ -58,12 +81,28 @@ def main(argv: list[str] | None = None) -> int:
             print("  GPUs: none detected (CPU host)")
         bins = list_available_binaries()
         found = [k for k, v in bins.items() if v is not None]
+        cf_af3 = find_colabfold_cuda_binary("cf-af3")
+        if cf_af3 is not None:
+            found.append("cf-af3")
         print(f"  Native CUDA binaries: {', '.join(found) if found else 'none built yet'}")
-        print("  Engines: rfantibody (Phase 1 ready), mpnn (ready), boltzgen (Phase 2 planned)")
+        print("  Engines: rfantibody (Phase 1 ready), mpnn (ready), boltzgen (Phase 2 ready)")
         return 0
 
     if args.cmd == "mpnn":
         return run_native_binary("cudesign-mpnn", list(args.extra))
+
+    if args.cmd == "boltzif":
+        return run_native_binary("cudesign-boltzif", list(args.extra))
+
+    if args.cmd == "boltzgen":
+        if args.bgen_cmd == "design":
+            return run_native_binary("cudesign-boltzgen", list(args.extra))
+        if args.bgen_cmd == "ifold":
+            return run_native_binary("cudesign-boltzif", list(args.extra))
+        if args.bgen_cmd == "refold":
+            return run_cf_af3(["--model=boltz2", *list(args.extra)])
+        p_bgen.print_help()
+        return 1
 
     if args.cmd == "rfantibody":
         mapping = {
