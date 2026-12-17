@@ -76,9 +76,27 @@ def export_boltzgen_fixture(feats: dict[str, torch.Tensor], r_noisy: np.ndarray,
         feats["deletion_mean"][0].float().unsqueeze(-1),
     ], dim=-1).cpu().numpy().astype(np.float32)
 
-    t2bb4 = feats["token_to_bb4_atoms"][0].float().reshape(N * 4, M)
+    t2bb4_mat = feats["token_to_bb4_atoms"][0].float().reshape(N, 4, M)
     coords = feats["coords"][0].float().reshape(M, 3)
-    bb4 = (t2bb4 @ coords).reshape(N, 4, 3).cpu().numpy().astype(np.float32)
+    bb4 = (t2bb4_mat.reshape(N * 4, M) @ coords).reshape(N, 4, 3).cpu().numpy().astype(np.float32)
+    t2bb4_idx = torch.where(
+        t2bb4_mat.sum(dim=-1) > 0.5,
+        t2bb4_mat.argmax(dim=-1).to(torch.int32),
+        torch.full((N, 4), -1, dtype=torch.int32),
+    ).cpu().numpy()
+    mol_type_np = feats["mol_type"][0].to(torch.int32).cpu().numpy()
+    rep_key = "token_to_rep_atom" if "token_to_rep_atom" in feats else (
+        "token_to_center_atom" if "token_to_center_atom" in feats else None
+    )
+    if rep_key is not None:
+        t2c_mat = feats[rep_key][0].float()
+        t2c_idx = torch.where(
+            t2c_mat.sum(dim=-1) > 0.5,
+            t2c_mat.argmax(dim=-1).to(torch.int32),
+            torch.full((N,), -1, dtype=torch.int32),
+        ).cpu().numpy()
+    else:
+        t2c_idx = np.where(mol_type_np == 0, t2bb4_idx[:, 1], t2bb4_idx[:, 0]).astype(np.int32)
 
     msa_oh = torch.nn.functional.one_hot(feats["msa"][0].long(), num_classes=33).float()
     msa_feat = torch.cat([
@@ -115,6 +133,12 @@ def export_boltzgen_fixture(feats: dict[str, torch.Tensor], r_noisy: np.ndarray,
     feats["token_distance_mask"][0].float().cpu().numpy().astype(np.float32).tofile(out_dir / "token_distance_mask.f32")
     feats["center_coords"][0].float().cpu().numpy().astype(np.float32).tofile(out_dir / "center_coords.f32")
     bb4.tofile(out_dir / "bb4_coords.f32")
+    t2c_idx.tofile(out_dir / "token_to_rep_atom.i32")
+    t2bb4_idx.tofile(out_dir / "token_to_bb4_atoms.i32")
+    if "token_resolved_mask" in feats:
+        feats["token_resolved_mask"][0].bool().cpu().numpy().astype(np.uint8).tofile(out_dir / "token_resolved_mask.u8")
+    if "backbone_mask" in feats:
+        feats["backbone_mask"][0].bool().cpu().numpy().astype(np.uint8).tofile(out_dir / "backbone_mask.u8")
     msa_feat.tofile(out_dir / "msa_feat.f32")
     feats["msa_mask"][0].float().cpu().numpy().astype(np.float32).tofile(out_dir / "msa_mask.f32")
     r_noisy.astype(np.float32).tofile(out_dir / "r_noisy.f32")

@@ -136,6 +136,7 @@ __global__ void tri_bias_mask_softmax_kernel(
         __syncthreads();
     }
     float mx = s_red[0];
+    __syncthreads();
 
     float local_sum = 0.0f;
     for (int k = threadIdx.x; k < N; k += blockDim.x) {
@@ -230,6 +231,7 @@ __global__ void transpose_cnn_ln_to_bf16_kernel(
     }
     __syncthreads();
     float mean = smem[0];
+    __syncthreads();
 
     float vsum = 0.0f;
     for (int c = threadIdx.x; c < C; c += blockDim.x) {
@@ -1371,11 +1373,27 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
     alloc_design_buffers(M, N);
     h_atom_mask_ = in.atom_pad_mask;
 
-    // Upload atom_mask, atom_mask_k, tok_mask, atom_to_tok into persistent design buffers
+    // Upload atom_mask, atom_mask_k, tok_mask, atom_to_tok, and deterministic CSR token->atom lists
     CUDA_CHECK(cudaMemcpyAsync(d_atom_mask_, in.atom_pad_mask.data(), M * sizeof(float), cudaMemcpyHostToDevice, stream_));
     launch_gather_atom_keys(d_atom_mask_, d_atom_mask_k_, M / 32, M, 1, stream_);
     CUDA_CHECK(cudaMemcpyAsync(d_tok_mask_, in.token_pad_mask.data(), N * sizeof(float), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_atom_to_tok_, in.atom_to_tok_idx.data(), M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    {
+        std::vector<int32_t> tok_off(static_cast<size_t>(N) + 1, 0);
+        for (int m = 0; m < M; ++m) {
+            int t = in.atom_to_tok_idx[m];
+            if (t >= 0 && t < N) tok_off[t + 1]++;
+        }
+        for (int t = 0; t < N; ++t) tok_off[t + 1] += tok_off[t];
+        std::vector<int32_t> tok_idx(static_cast<size_t>(M), -1);
+        std::vector<int32_t> cur = tok_off;
+        for (int m = 0; m < M; ++m) {
+            int t = in.atom_to_tok_idx[m];
+            if (t >= 0 && t < N) tok_idx[cur[t]++] = m;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_atom_off_, tok_off.data(), (static_cast<size_t>(N) + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_atom_idx_, tok_idx.data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    }
 
     ArenaScope scope(scratch_);
 

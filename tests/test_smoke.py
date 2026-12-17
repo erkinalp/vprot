@@ -291,3 +291,122 @@ def test_bindcraft2_namespace_and_manifest_resolution(tmp_path: Path, monkeypatc
     monkeypatch.delenv("BC2_CF_AF2_BIN", raising=False)
     monkeypatch.setenv("CUDESIGN_COLABFOLD_CUDA_DIR", str(tmp_path))
     assert find_cf_af2_binary() == fake_cf
+
+
+def test_boltzgen_pipeline_chain_mapping_and_cli_help(capsys, tmp_path: Path, monkeypatch) -> None:
+    from cudesign.boltzgen import pipeline as bg_pipe
+    from cudesign.boltzgen.refold_bridge import RefoldResult
+
+    chains = bg_pipe.build_refold_chains_from_record(
+        {"1": "ACDEF", "0": "GHIKL", "2": "ACGU"},
+        {"1": "protein", "0": "protein", "2": "rna"},
+    )
+    assert chains == [
+        {"kind": "protein", "id": "A", "sequence": "GHIKL"},
+        {"kind": "protein", "id": "B", "sequence": "ACDEF"},
+        {"kind": "rna", "id": "C", "sequence": "ACGU"},
+    ]
+
+    with pytest.raises(SystemExit) as exc:
+        main(["boltzgen", "run-all", "--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "--batch-size" in out and "--seqs-per-design" in out and "--refold" in out
+
+    # Validate upfront argument checks and mocked Boltz2RefoldServer refold + ranking integration
+    fixture = tmp_path / "fix"
+    fixture.mkdir()
+    (fixture / "meta.json").write_text(json.dumps({"M": 64, "N": 8, "S_msa": 2}))
+    out_dir = tmp_path / "run_out"
+
+    with pytest.raises(ValueError, match="not both"):
+        bg_pipe.run_boltzgen_pipeline(
+            weights=tmp_path / "bg.cudw",
+            if_weights=tmp_path / "if.cudw",
+            out_dir=out_dir,
+            fixture_dir=fixture,
+            yaml_path=tmp_path / "x.yaml",
+        )
+    with pytest.raises(ValueError, match="multiple of 32"):
+        bg_pipe.run_boltzgen_pipeline(
+            weights=tmp_path / "bg.cudw",
+            if_weights=tmp_path / "if.cudw",
+            out_dir=out_dir,
+            fixture_dir=fixture,
+            M=50,
+            N=8,
+        )
+
+    captured_cmd: list[str] = []
+
+    def fake_run(cmd, check=False):
+        captured_cmd.extend(cmd)
+        (out_dir / "designs.json").write_text(
+            json.dumps(
+                {
+                    "mode": "fp32-exact",
+                    "timing_ms": {"load": 1.0, "trunk_cond": 2.0, "edm": 3.0, "boltzif": 4.0, "total": 10.0},
+                    "gpu_used_mib": 100.0,
+                    "designs": [
+                        {
+                            "design_idx": 0,
+                            "coords_file": "design_0000_coords.f32",
+                            "sequences": [
+                                {"seq_idx": 0, "chains": {"0": "ACDE", "1": "FGHI"}, "chain_kinds": {"0": "protein", "1": "protein"}},
+                                {"seq_idx": 1, "chains": {"0": "ACDF", "1": "FGHI"}, "chain_kinds": {"0": "protein", "1": "protein"}},
+                            ],
+                        }
+                    ],
+                }
+            )
+        )
+        return subprocess.CompletedProcess(cmd, 0)
+
+    class FakeServer:
+        def __init__(self, serve_dir, *, weights_dir=None, exact_fp32=False, **kwargs):
+            self.serve_dir = Path(serve_dir)
+            self.weights_dir = weights_dir
+            self.exact_fp32 = exact_fp32
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def refold_job_spec(self, job_spec, out_path, *, work_dir=None, **kwargs):
+            p = Path(out_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("data_mock\n")
+            score = 0.85 if job_spec["name"].endswith("s01") else 0.62
+            return RefoldResult(
+                design_id=job_spec["name"],
+                exit_code=0,
+                output_path=p,
+                confidences={"ranking_score": score, "iptm": score - 0.05, "ptm": score + 0.02},
+            )
+
+    monkeypatch.setattr(bg_pipe, "find_native_binary", lambda _n: tmp_path / "cudesign-boltzgen")
+    monkeypatch.setattr(bg_pipe.subprocess, "run", fake_run)
+    monkeypatch.setattr(bg_pipe, "Boltz2RefoldServer", FakeServer)
+
+    manifest = bg_pipe.run_boltzgen_pipeline(
+        weights=tmp_path / "bg.cudw",
+        if_weights=tmp_path / "if.cudw",
+        out_dir=out_dir,
+        fixture_dir=fixture,
+        S_msa=5,
+        steps=10,
+        num_designs=1,
+        batch_size=1,
+        seqs_per_design=2,
+        refold=True,
+        boltz2_weights=tmp_path / "b2_weights",
+        refold_seeds=[7],
+    )
+    # Explicit S_msa=5 must NOT be overwritten by meta.json's S_msa=2
+    assert captured_cmd[captured_cmd.index("--S") + 1] == "5"
+    assert len(manifest["candidates"]) == 2
+    assert manifest["candidates"][0]["design_id"] == "d0000_s01"
+    assert manifest["candidates"][0]["refold"]["ranking_score"] == 0.85
+    assert (out_dir / "ranked_designs.json").is_file()

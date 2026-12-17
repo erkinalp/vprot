@@ -62,29 +62,54 @@ __global__ void atom_pair_init_kernel(
     }
 }
 
-__global__ void atom_to_token_count_kernel(const int32_t* __restrict__ atom_to_tok,
-                                           float* __restrict__ tok_counts, int M, int N) {
-    int m = blockIdx.x * blockDim.x + threadIdx.x;
-    if (m < M) {
-        int t = atom_to_tok[m];
-        if (t >= 0 && t < N) atomicAdd(&tok_counts[t], 1.0f);
-    }
-}
+// Deterministic zero-atomicAdd atom->token mean pooling (1 block per token, ascending atom order)
+__global__ void atom_to_token_pool_det_kernel(const float* __restrict__ q_to_a,       // [M, D]
+                                              const int32_t* __restrict__ atom_to_tok,// [M]
+                                              float* __restrict__ a_out,              // [N, D]
+                                              int M, int N, int D) {
+    int t = blockIdx.x;
+    if (t >= N) return;
+    extern __shared__ float smem[];
+    float* s_acc = smem; // [D]
+    __shared__ int s_tok[256];
+    __shared__ int s_atoms[256];
+    __shared__ int s_n_hit;
+    __shared__ int s_total_cnt;
 
-__global__ void atom_to_token_pool_kernel(const float* __restrict__ q_to_a,       // [M, D]
-                                          const int32_t* __restrict__ atom_to_tok,// [M]
-                                          const float* __restrict__ tok_counts,   // [N]
-                                          float* __restrict__ a_out,              // [N, D]
-                                          int M, int N, int D) {
-    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t total = static_cast<size_t>(M) * D;
-    if (idx >= total) return;
-    int d = static_cast<int>(idx % D);
-    int m = static_cast<int>(idx / D);
-    int t = atom_to_tok[m];
-    if (t >= 0 && t < N) {
-        float w = 1.0f / (tok_counts[t] + 1e-6f);
-        atomicAdd(&a_out[static_cast<size_t>(t) * D + d], q_to_a[idx] * w);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) s_acc[d] = 0.0f;
+    if (threadIdx.x == 0) s_total_cnt = 0;
+    __syncthreads();
+
+    for (int m0 = 0; m0 < M; m0 += 256) {
+        int m = m0 + threadIdx.x;
+        s_tok[threadIdx.x] = (m < M) ? atom_to_tok[m] : -1;
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            int n_hit = 0;
+            int lim = (m0 + 256 <= M) ? 256 : (M - m0);
+            for (int i = 0; i < lim; ++i) {
+                if (s_tok[i] == t) s_atoms[n_hit++] = m0 + i;
+            }
+            s_n_hit = n_hit;
+            s_total_cnt += n_hit;
+        }
+        __syncthreads();
+
+        int n_hit = s_n_hit;
+        for (int k = 0; k < n_hit; ++k) {
+            const float* row = q_to_a + static_cast<size_t>(s_atoms[k]) * D;
+            for (int d = threadIdx.x; d < D; d += blockDim.x) {
+                s_acc[d] += row[d];
+            }
+        }
+        __syncthreads();
+    }
+
+    float inv = (s_total_cnt > 0) ? (1.0f / (static_cast<float>(s_total_cnt) + 1e-6f)) : 0.0f;
+    float* out_row = a_out + static_cast<size_t>(t) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        out_row[d] = s_acc[d] * inv;
     }
 }
 
@@ -254,18 +279,13 @@ void run_input_embedder_f32(cublasHandle_t cublas, cudaStream_t stream,
             n_bias_ch, l * cfg.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch);
     }
 
-    // 4. atom_to_token_trans (LinearNoBias(128->384) -> ReLU) + mean-pool to tokens
-    CUDA_CHECK(cudaMemsetAsync(d_s_out, 0, static_cast<size_t>(N) * D_t * sizeof(float), stream));
+    // 4. atom_to_token_trans (LinearNoBias(128->384) -> ReLU) + deterministic mean-pool to tokens
     {
         ArenaScope sp(scratch);
         float* d_q_to_a = scratch.alloc<float>(static_cast<size_t>(M) * D_t);
-        float* d_tok_cnt = scratch.alloc<float>(N);
-        CUDA_CHECK(cudaMemsetAsync(d_tok_cnt, 0, N * sizeof(float), stream));
         linear_relu_f32(cublas, stream, d_q, w.atom_to_token_w, nullptr, d_q_to_a, M, D_t, D_a);
-        atom_to_token_count_kernel<<<(M + 255) / 256, 256, 0, stream>>>(in.d_atom_to_tok_idx, d_tok_cnt, M, N);
-        size_t total_ma = static_cast<size_t>(M) * D_t;
-        atom_to_token_pool_kernel<<<(total_ma + 255) / 256, 256, 0, stream>>>(
-            d_q_to_a, in.d_atom_to_tok_idx, d_tok_cnt, d_s_out, M, N, D_t);
+        atom_to_token_pool_det_kernel<<<N, 256, static_cast<size_t>(D_t) * sizeof(float), stream>>>(
+            d_q_to_a, in.d_atom_to_tok_idx, d_s_out, M, N, D_t);
     }
 
     // 5. Add res_type_encoding + msa_profile_encoding + token conditioning embeddings

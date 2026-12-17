@@ -68,10 +68,11 @@ python cudesign/mpnn/pack_weights.py --ckpt weights/boltzgen/solublempnn_v_48_02
 # 2. Build cf-af3 for resident Boltz-2 refolding (optional, sm_80/89 example)
 bash third_party/colabfold-cuda/build.sh af3 --archs="80 89"
 
-# 3. Run strict IEEE FP32 oracle verification & paired benchmarks (or --fast BF16 Tensor Core mode: 5.4x faster EDM!)
+# 3. Run strict IEEE FP32 oracle verification, batched EDM benchmarks, or resident BoltzGen -> BoltzIF -> Boltz-2 pipeline!
 python tests/boltzif_oracle.py --bench
 python tests/boltzgen_oracle.py --recycles 3 --sigma 16.0 --bench
-./build/cudesign-boltzgen bench --weights weights/boltzgen/boltzgen1_diverse.cudw --fixture fixtures/boltzgen_3ivq --M 1600 --N 176 --recycles 3 --steps 50 --fast
+./build/cudesign-boltzgen bench --weights weights/boltzgen/boltzgen1_diverse.cudw --fixture fixtures/boltzgen_3ivq --M 1600 --N 176 --recycles 3 --steps 50 --batch-size 16 --fast
+cudesign boltzgen run-all --weights weights/boltzgen/boltzgen1_diverse.cudw --if-weights weights/boltzgen/boltzgen1_ifold.cudw --fixture fixtures/boltzgen_3ivq --out-dir out_bg --M 1600 --N 176 --num-designs 4 --batch-size 4 --seqs-per-design 4 --fast
 ```
 
 ## Quick Start (Phase 3A — Native CUDA `BindCraft2` Hallucination)

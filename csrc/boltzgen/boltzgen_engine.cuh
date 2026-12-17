@@ -282,9 +282,19 @@ public:
                       std::vector<float>& out_x_denoised,
                       std::vector<float>* out_r_update = nullptr);
 
+    // Batched EDM preconditioned denoising step for B_samp independent trajectories
+    // sharing the resident trunk & conditioning (h_r_noisy: [B_samp, M, 3])
+    void denoise_step_batched(int B_samp, const float* h_r_noisy, float sigma, bool use_cuda_graph,
+                              std::vector<float>& out_x_denoised,
+                              std::vector<float>* out_r_update = nullptr);
+
     // Full EDM reverse diffusion sampling trajectory (e.g. 500 dilated-Karras steps) -> [M, 3]
     void sample_trajectory(const BoltzGenSamplerParams& params, uint64_t seed,
                            bool use_cuda_graph, std::vector<float>& out_coords);
+
+    // Batched EDM reverse diffusion sampling for B_samp trajectories in parallel -> [B_samp, M, 3]
+    void sample_trajectories_batched(int B_samp, const BoltzGenSamplerParams& params, uint64_t seed,
+                                     bool use_cuda_graph, std::vector<float>& out_coords);
 
     static std::vector<float> build_sigma_schedule(const BoltzGenSamplerParams& params);
 
@@ -321,16 +331,20 @@ private:
     float* d_tok_mask_ = nullptr;        // [N]
     float* d_pair_mask_ = nullptr;       // [N, N]
     int32_t* d_atom_to_tok_ = nullptr;   // [M]
+    int32_t* d_tok_atom_off_ = nullptr;  // [N + 1] CSR offsets for deterministic atom->token pooling
+    int32_t* d_tok_atom_idx_ = nullptr;  // [M] CSR atom indices per token
 
-    // Graph-captured step I/O buffers
-    float* d_step_r_in_ = nullptr;       // [M, 3] (pre-scaled c_in * r_noisy)
+    // Graph-captured step I/O buffers (dynamically sized for B_samp >= 1)
+    float* d_step_r_in_ = nullptr;       // [step_batch_cap_, M, 3] (pre-scaled c_in * r_noisy)
     float* d_step_c_noise_ = nullptr;    // [1]
-    float* d_step_r_out_ = nullptr;      // [M, 3] (r_update)
+    float* d_step_r_out_ = nullptr;      // [step_batch_cap_, M, 3] (r_update)
+    int step_batch_cap_ = 0;
 
     cudaGraph_t diff_graph_ = nullptr;
     cudaGraphExec_t diff_graph_exec_ = nullptr;
     int graph_M_ = 0;
     int graph_N_ = 0;
+    int graph_B_ = 0;
 
     cudaGraph_t pf_graph_ = nullptr;
     cudaGraphExec_t pf_graph_exec_ = nullptr;
@@ -342,8 +356,9 @@ private:
     void destroy_diff_graph();
     void free_design_buffers();
     void alloc_design_buffers(int M, int N);
+    void ensure_step_buffers(int B_samp);
     void run_diffusion_conditioning_on_device(const BoltzGenHostInputs& in, BoltzGenDebugDump* dbg);
-    void run_score_model_on_device();
+    void run_score_model_on_device(int B_samp);
 };
 
 } // namespace boltzgen

@@ -26,19 +26,34 @@ __global__ void concat_last_dim_kernel(const float* __restrict__ A,
     else Out[idx] = B[static_cast<size_t>(r) * Db + (c - Da)];
 }
 
-__global__ void broadcast_tok_to_atom_add_kernel(float* __restrict__ atom_arr,          // [M, D]
-                                                 const float* __restrict__ tok_arr,     // [N, D]
-                                                 const int32_t* __restrict__ atom_to_tok,// [M]
-                                                 int M, int N, int D) {
+__global__ void broadcast_tok_to_atom_add_batched_kernel(float* __restrict__ atom_arr,          // [B_samp, M, D]
+                                                         const float* __restrict__ tok_arr,     // [B_samp, N, D]
+                                                         const int32_t* __restrict__ atom_to_tok,// [M]
+                                                         int B_samp, int M, int N, int D) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t total = static_cast<size_t>(M) * D;
+    size_t total = static_cast<size_t>(B_samp) * M * D;
     if (idx >= total) return;
     int d = static_cast<int>(idx % D);
-    int m = static_cast<int>(idx / D);
+    size_t tmp = idx / D;
+    int m = static_cast<int>(tmp % M);
+    int bs = static_cast<int>(tmp / M);
     int t = atom_to_tok[m];
     if (t >= 0 && t < N) {
-        atom_arr[idx] += tok_arr[static_cast<size_t>(t) * D + d];
+        atom_arr[idx] += tok_arr[(static_cast<size_t>(bs) * N + t) * D + d];
     }
+}
+
+__global__ void tile_f32_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                int B_samp, size_t stride) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(B_samp) * stride;
+    if (idx < total) dst[idx] = src[idx % stride];
+}
+
+__global__ void add_bcast_f32_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                     size_t total, size_t stride) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total) dst[idx] += src[idx % stride];
 }
 
 __global__ void relu_inplace_d_kernel(float* x, size_t total) {
@@ -136,29 +151,34 @@ __global__ void broadcast_add_vec_to_rows_kernel(const float* __restrict__ base,
     if (idx < total) out[idx] = base[idx] + vec[idx % D];
 }
 
-__global__ void dm_atom_to_tok_count_kernel(const int32_t* __restrict__ atom_to_tok,
-                                            float* __restrict__ tok_counts, int M, int N) {
-    int m = blockIdx.x * blockDim.x + threadIdx.x;
-    if (m < M) {
-        int t = atom_to_tok[m];
-        if (t >= 0 && t < N) atomicAdd(&tok_counts[t], 1.0f);
-    }
-}
-
-__global__ void dm_atom_to_tok_pool_kernel(const float* __restrict__ q_to_a,
-                                           const int32_t* __restrict__ atom_to_tok,
-                                           const float* __restrict__ tok_counts,
-                                           float* __restrict__ a_out,
-                                           int M, int N, int D) {
+// Deterministic, zero-atomicAdd batched atom->token mean pooling via CSR token->atom list
+__global__ void dm_atom_to_tok_pool_csr_kernel(const float* __restrict__ q_to_a,
+                                               const int32_t* __restrict__ tok_off,
+                                               const int32_t* __restrict__ tok_idx,
+                                               float* __restrict__ a_out,
+                                               int B_samp, int M, int N, int D) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t total = static_cast<size_t>(M) * D;
+    size_t total = static_cast<size_t>(B_samp) * N * D;
     if (idx >= total) return;
     int d = static_cast<int>(idx % D);
-    int m = static_cast<int>(idx / D);
-    int t = atom_to_tok[m];
-    if (t >= 0 && t < N) {
-        atomicAdd(&a_out[static_cast<size_t>(t) * D + d], q_to_a[idx] / (tok_counts[t] + 1e-6f));
+    size_t tmp = idx / D;
+    int t = static_cast<int>(tmp % N);
+    int bs = static_cast<int>(tmp / N);
+    int beg = tok_off[t];
+    int end = tok_off[t + 1];
+    int cnt = end - beg;
+    if (cnt <= 0) {
+        a_out[idx] = 0.0f;
+        return;
     }
+    float inv = 1.0f / (static_cast<float>(cnt) + 1e-6f);
+    float sum = 0.0f;
+    size_t base_b = static_cast<size_t>(bs) * M;
+    for (int p = beg; p < end; ++p) {
+        int m = tok_idx[p];
+        sum += q_to_a[(base_b + static_cast<size_t>(m)) * D + d];
+    }
+    a_out[idx] = sum * inv;
 }
 
 // 3x3 symmetric Jacobi eigendecomposition for host Kabsch alignment in reverse diffusion
@@ -201,8 +221,7 @@ void jacobi_sym3_bg(double A[3][3], double V[3][3], double d[3]) {
 }
 
 // Weighted Kabsch alignment: align mobile (x_noisy) onto target (x_denoised) over atom_mask
-void kabsch_align_host(std::vector<float>& mobile, const std::vector<float>& target,
-                       const std::vector<float>& mask, int M) {
+void kabsch_align_host(float* mobile, const float* target, const float* mask, int M) {
     double com_m[3] = {0, 0, 0}, com_t[3] = {0, 0, 0}, wsum = 0.0;
     for (int i = 0; i < M; ++i) {
         double w = mask[i];
@@ -351,6 +370,7 @@ void BoltzGenEngine::destroy_diff_graph() {
     if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
     graph_M_ = 0;
     graph_N_ = 0;
+    graph_B_ = 0;
     diff_graph_scratch_base_ = nullptr;
     if (pf_graph_exec_) { cudaGraphExecDestroy(pf_graph_exec_); pf_graph_exec_ = nullptr; }
     if (pf_graph_) { cudaGraphDestroy(pf_graph_); pf_graph_ = nullptr; }
@@ -376,9 +396,12 @@ void BoltzGenEngine::free_design_buffers() {
     freep(d_tok_mask_);
     freep(d_pair_mask_);
     freep(d_atom_to_tok_);
+    freep(d_tok_atom_off_);
+    freep(d_tok_atom_idx_);
     freep(d_step_r_in_);
     freep(d_step_c_noise_);
     freep(d_step_r_out_);
+    step_batch_cap_ = 0;
     cur_M_ = 0;
     cur_N_ = 0;
 }
@@ -406,12 +429,48 @@ void BoltzGenEngine::alloc_design_buffers(int M, int N) {
     CUDA_CHECK(cudaMalloc(&d_tok_mask_, N * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_pair_mask_, static_cast<size_t>(NN) * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_atom_to_tok_, M * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_tok_atom_off_, (static_cast<size_t>(N) + 1) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_tok_atom_idx_, M * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_step_r_in_, static_cast<size_t>(M) * 3 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_step_c_noise_, sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_step_r_out_, static_cast<size_t>(M) * 3 * sizeof(float)));
+    step_batch_cap_ = 1;
 
     cur_M_ = M;
     cur_N_ = N;
+}
+
+void BoltzGenEngine::ensure_step_buffers(int B_samp) {
+    if (B_samp <= 0) throw std::runtime_error("BoltzGenEngine: B_samp must be > 0");
+    if (B_samp > step_batch_cap_) {
+        if (diff_graph_exec_) { cudaGraphExecDestroy(diff_graph_exec_); diff_graph_exec_ = nullptr; }
+        if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
+        graph_M_ = 0; graph_N_ = 0; graph_B_ = 0;
+        diff_graph_scratch_base_ = nullptr;
+        if (d_step_r_in_) { cudaFree(d_step_r_in_); d_step_r_in_ = nullptr; }
+        if (d_step_r_out_) { cudaFree(d_step_r_out_); d_step_r_out_ = nullptr; }
+        size_t bytes = static_cast<size_t>(B_samp) * cur_M_ * 3 * sizeof(float);
+        CUDA_CHECK(cudaMalloc(&d_step_r_in_, bytes));
+        CUDA_CHECK(cudaMalloc(&d_step_r_out_, bytes));
+        step_batch_cap_ = B_samp;
+    }
+    // Ensure scratch arena can hold peak batched diffusion activations without mid-capture reallocation
+    size_t Bz = static_cast<size_t>(B_samp);
+    size_t Mz = static_cast<size_t>(cur_M_);
+    size_t Nz = static_cast<size_t>(cur_N_);
+    size_t peak_atom = Bz * Mz * (24ULL * cfg_.atom_s + static_cast<size_t>(cfg_.tfmr_s)) * sizeof(float);
+    size_t peak_tok = (Bz * Mz * static_cast<size_t>(cfg_.atom_s)
+                     + Nz * static_cast<size_t>(cfg_.tfmr_s)
+                     + Bz * (Nz * 16ULL * cfg_.tfmr_s
+                             + Nz * Nz * (static_cast<size_t>(cfg_.token_transformer_heads) * 2ULL))) * sizeof(float);
+    size_t need = std::max(peak_atom, peak_tok) + 64ULL * 1024 * 1024;
+    if (need > scratch_.capacity()) {
+        const void* old_base = scratch_.base();
+        scratch_.reserve(need);
+        if (scratch_.base() != old_base) {
+            destroy_diff_graph();
+        }
+    }
 }
 
 // ============================================================================
@@ -473,8 +532,8 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
         launch_layernorm_f32(d_s_trunk_, w_.dc_ae_s2c_ln_w, w_.dc_ae_s2c_ln_b, d_s_ln, N, cfg_.token_s, stream_);
         linear_f32(cublas_, stream_, d_s_ln, w_.dc_ae_s2c_lin_w, nullptr, d_s2c, N, cfg_.atom_s, cfg_.token_s);
         size_t tot_ma = static_cast<size_t>(M) * cfg_.atom_s;
-        broadcast_tok_to_atom_add_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(
-            d_dc_c_, d_s2c, d_atom_to_tok_, M, N, cfg_.atom_s);
+        broadcast_tok_to_atom_add_batched_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(
+            d_dc_c_, d_s2c, d_atom_to_tok_, 1, M, N, cfg_.atom_s);
 
         // z_to_p_trans(z_cond) -> [N, N, 16]
         float* d_z_ln = scratch_.alloc<float>(static_cast<size_t>(NN) * cfg_.token_z);
@@ -580,20 +639,22 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
 }
 
 // ============================================================================
-// Graph-Capture-Safe DiffusionModule (score_model) Forward Step
-// Reads d_step_r_in_ [M, 3] and d_step_c_noise_ [1], writes d_step_r_out_ [M, 3]
+// Graph-Capture-Safe DiffusionModule (score_model) Forward Step (Batched B >= 1)
+// Reads d_step_r_in_ [B_samp, M, 3] and d_step_c_noise_ [1], writes d_step_r_out_ [B_samp, M, 3]
 // ============================================================================
 
-void BoltzGenEngine::run_score_model_on_device() {
+void BoltzGenEngine::run_score_model_on_device(int B_samp) {
     scratch_.reset();
     ArenaScope scope(scratch_);
     int M = cur_M_;
     int N = cur_N_;
+    int BM = B_samp * M;
+    int BN = B_samp * N;
     int K_win = M / 32;
     int D_a = cfg_.atom_s;
     int D_t = cfg_.tfmr_s;
 
-    // 1. SingleConditioning(c_noise, s_base) -> d_s [N, 768]
+    // 1. SingleConditioning(c_noise, s_base) -> d_s [N, 768] (shared across all B_samp!)
     float* d_s = scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
     {
         ArenaScope fs(scratch_);
@@ -624,10 +685,16 @@ void BoltzGenEngine::run_score_model_on_device() {
         launch_cast_f32_to_bf16(d_s, d_s_bf16, static_cast<size_t>(N) * D_t, stream_);
     }
 
-    // 2. AtomAttentionEncoder(structure_prediction=True): q = dc_q + r_to_q(r_in) -> 3x AtomTransformer -> pool to a [N, 768]
-    float* d_q = scratch_.alloc<float>(static_cast<size_t>(M) * D_a);
-    CUDA_CHECK(cudaMemcpyAsync(d_q, d_dc_q_, static_cast<size_t>(M) * D_a * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-    linear_f32(cublas_, stream_, d_step_r_in_, w_.dm_r_to_q_w, nullptr, d_q, M, D_a, 3, /*beta=*/1.0f);
+    // 2. AtomAttentionEncoder(structure_prediction=True): q = tile(dc_q) + r_to_q(r_in) -> 3x AtomTransformer -> pool to a [B*N, 768]
+    float* d_q = scratch_.alloc<float>(static_cast<size_t>(BM) * D_a);
+    if (B_samp == 1) {
+        CUDA_CHECK(cudaMemcpyAsync(d_q, d_dc_q_, static_cast<size_t>(M) * D_a * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+    } else {
+        size_t stride_q = static_cast<size_t>(M) * D_a;
+        size_t tot_q = static_cast<size_t>(B_samp) * stride_q;
+        tile_f32_kernel<<<(tot_q + 255) / 256, 256, 0, stream_>>>(d_dc_q_, d_q, B_samp, stride_q);
+    }
+    linear_f32(cublas_, stream_, d_step_r_in_, w_.dm_r_to_q_w, nullptr, d_q, BM, D_a, 3, /*beta=*/1.0f);
 
     int tot_enc_h = cfg_.atom_encoder_depth * cfg_.atom_encoder_heads;
     for (int l = 0; l < cfg_.atom_encoder_depth; ++l) {
@@ -635,42 +702,46 @@ void BoltzGenEngine::run_score_model_on_device() {
             run_diff_transformer_layer_bf16(
                 cublas_, stream_, d_q, d_dc_c_, d_dc_c_bf16, d_atom_enc_bias_, d_atom_mask_k_,
                 w_.dm_atom_enc_layers[l], shadow_, K_win, 32, 128, D_a, D_a, cfg_.atom_encoder_heads,
-                tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_);
+                tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_, B_samp);
         } else {
             run_diff_transformer_layer_f32(
                 cublas_, stream_, d_q, d_dc_c_, d_atom_enc_bias_, d_atom_mask_k_, w_.dm_atom_enc_layers[l],
                 K_win, 32, 128, D_a, D_a, cfg_.atom_encoder_heads,
-                tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_);
+                tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_, B_samp);
         }
     }
 
-    float* d_a = scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
-    CUDA_CHECK(cudaMemsetAsync(d_a, 0, static_cast<size_t>(N) * D_t * sizeof(float), stream_));
+    float* d_a = scratch_.alloc<float>(static_cast<size_t>(BN) * D_t);
     {
         ArenaScope ps(scratch_);
-        float* d_q2a = scratch_.alloc<float>(static_cast<size_t>(M) * D_t);
-        float* d_cnt = scratch_.alloc<float>(N);
-        CUDA_CHECK(cudaMemsetAsync(d_cnt, 0, N * sizeof(float), stream_));
+        float* d_q2a = scratch_.alloc<float>(static_cast<size_t>(BM) * D_t);
         if (fast_mode_) {
-            linear_f32in_bf16tc_f32out(cublas_, stream_, d_q, shadow_.map(w_.dm_atom_to_tok_w), nullptr, d_q2a, M, D_t, D_a, scratch_);
-            size_t tot_ma = static_cast<size_t>(M) * D_t;
-            add_bias_relu_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(d_q2a, nullptr, static_cast<size_t>(M), D_t);
+            linear_f32in_bf16tc_f32out(cublas_, stream_, d_q, shadow_.map(w_.dm_atom_to_tok_w), nullptr, d_q2a, BM, D_t, D_a, scratch_);
+            size_t tot_ma = static_cast<size_t>(BM) * D_t;
+            add_bias_relu_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(d_q2a, nullptr, static_cast<size_t>(BM), D_t);
         } else {
-            linear_relu_f32(cublas_, stream_, d_q, w_.dm_atom_to_tok_w, nullptr, d_q2a, M, D_t, D_a);
+            linear_relu_f32(cublas_, stream_, d_q, w_.dm_atom_to_tok_w, nullptr, d_q2a, BM, D_t, D_a);
         }
-        dm_atom_to_tok_count_kernel<<<(M + 255) / 256, 256, 0, stream_>>>(d_atom_to_tok_, d_cnt, M, N);
-        size_t tot_ma = static_cast<size_t>(M) * D_t;
-        dm_atom_to_tok_pool_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(d_q2a, d_atom_to_tok_, d_cnt, d_a, M, N, D_t);
+        size_t tot_na = static_cast<size_t>(BN) * D_t;
+        dm_atom_to_tok_pool_csr_kernel<<<(tot_na + 255) / 256, 256, 0, stream_>>>(
+            d_q2a, d_tok_atom_off_, d_tok_atom_idx_, d_a, B_samp, M, N, D_t);
 
-        // a += s_to_a_linear(s)
+        // a += broadcast(s_to_a_linear(s)) (s_to_a computed once on [N, 768])
+        float* d_s2a = (B_samp == 1) ? d_a : scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
+        float s2a_beta = (B_samp == 1) ? 1.0f : 0.0f;
         if (fast_mode_) {
             __nv_bfloat16* d_s_ln = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(N) * D_t);
             launch_layernorm_to_bf16(d_s, w_.dm_s_to_a_ln_w, w_.dm_s_to_a_ln_b, d_s_ln, N, D_t, kBoltzLnEps, stream_);
-            linear_bf16_f32out(cublas_, stream_, d_s_ln, shadow_.map(w_.dm_s_to_a_lin_w), nullptr, d_a, N, D_t, D_t, /*beta=*/1.0f);
+            linear_bf16_f32out(cublas_, stream_, d_s_ln, shadow_.map(w_.dm_s_to_a_lin_w), nullptr, d_s2a, N, D_t, D_t, s2a_beta);
         } else {
             float* d_s_ln = scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
             launch_layernorm_f32(d_s, w_.dm_s_to_a_ln_w, w_.dm_s_to_a_ln_b, d_s_ln, N, D_t, stream_);
-            linear_f32(cublas_, stream_, d_s_ln, w_.dm_s_to_a_lin_w, nullptr, d_a, N, D_t, D_t, /*beta=*/1.0f);
+            linear_f32(cublas_, stream_, d_s_ln, w_.dm_s_to_a_lin_w, nullptr, d_s2a, N, D_t, D_t, s2a_beta);
+        }
+        if (B_samp > 1) {
+            size_t tot_a = static_cast<size_t>(BN) * D_t;
+            size_t stride_a = static_cast<size_t>(N) * D_t;
+            add_bcast_f32_kernel<<<(tot_a + 255) / 256, 256, 0, stream_>>>(d_a, d_s2a, tot_a, stride_a);
         }
     }
 
@@ -681,31 +752,31 @@ void BoltzGenEngine::run_score_model_on_device() {
             run_diff_transformer_layer_bf16(
                 cublas_, stream_, d_a, d_s, d_s_bf16, d_tok_trans_bias_, d_tok_mask_,
                 w_.dm_token_layers[l], shadow_, 1, N, N, D_t, D_t, cfg_.token_transformer_heads,
-                tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_);
+                tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_, B_samp);
         } else {
             run_diff_transformer_layer_f32(
                 cublas_, stream_, d_a, d_s, d_tok_trans_bias_, d_tok_mask_, w_.dm_token_layers[l],
                 1, N, N, D_t, D_t, cfg_.token_transformer_heads,
-                tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_);
+                tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_, B_samp);
         }
     }
 
     // 4. a_norm -> AtomAttentionDecoder: q += broadcast(a_to_q(a_norm)) -> 3x AtomTransformer -> LN -> Linear(128->3)
     {
         ArenaScope ds(scratch_);
-        float* d_a2q = scratch_.alloc<float>(static_cast<size_t>(N) * D_a);
+        float* d_a2q = scratch_.alloc<float>(static_cast<size_t>(BN) * D_a);
         if (fast_mode_) {
-            __nv_bfloat16* d_a_ln = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(N) * D_t);
-            launch_layernorm_to_bf16(d_a, w_.dm_a_norm_w, w_.dm_a_norm_b, d_a_ln, N, D_t, kBoltzLnEps, stream_);
-            linear_bf16_f32out(cublas_, stream_, d_a_ln, shadow_.map(w_.dm_a_to_q_w), nullptr, d_a2q, N, D_a, D_t);
+            __nv_bfloat16* d_a_ln = scratch_.alloc<__nv_bfloat16>(static_cast<size_t>(BN) * D_t);
+            launch_layernorm_to_bf16(d_a, w_.dm_a_norm_w, w_.dm_a_norm_b, d_a_ln, BN, D_t, kBoltzLnEps, stream_);
+            linear_bf16_f32out(cublas_, stream_, d_a_ln, shadow_.map(w_.dm_a_to_q_w), nullptr, d_a2q, BN, D_a, D_t);
         } else {
-            float* d_a_ln = scratch_.alloc<float>(static_cast<size_t>(N) * D_t);
-            launch_layernorm_f32(d_a, w_.dm_a_norm_w, w_.dm_a_norm_b, d_a_ln, N, D_t, stream_);
-            linear_f32(cublas_, stream_, d_a_ln, w_.dm_a_to_q_w, nullptr, d_a2q, N, D_a, D_t);
+            float* d_a_ln = scratch_.alloc<float>(static_cast<size_t>(BN) * D_t);
+            launch_layernorm_f32(d_a, w_.dm_a_norm_w, w_.dm_a_norm_b, d_a_ln, BN, D_t, stream_);
+            linear_f32(cublas_, stream_, d_a_ln, w_.dm_a_to_q_w, nullptr, d_a2q, BN, D_a, D_t);
         }
-        size_t tot_ma = static_cast<size_t>(M) * D_a;
-        broadcast_tok_to_atom_add_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(
-            d_q, d_a2q, d_atom_to_tok_, M, N, D_a);
+        size_t tot_ma = static_cast<size_t>(BM) * D_a;
+        broadcast_tok_to_atom_add_batched_kernel<<<(tot_ma + 255) / 256, 256, 0, stream_>>>(
+            d_q, d_a2q, d_atom_to_tok_, B_samp, M, N, D_a);
     }
 
     int tot_dec_h = cfg_.atom_decoder_depth * cfg_.atom_decoder_heads;
@@ -714,25 +785,33 @@ void BoltzGenEngine::run_score_model_on_device() {
             run_diff_transformer_layer_bf16(
                 cublas_, stream_, d_q, d_dc_c_, d_dc_c_bf16, d_atom_dec_bias_, d_atom_mask_k_,
                 w_.dm_atom_dec_layers[l], shadow_, K_win, 32, 128, D_a, D_a, cfg_.atom_decoder_heads,
-                tot_dec_h, l * cfg_.atom_decoder_heads, /*windowed_atom_keys=*/true, scratch_);
+                tot_dec_h, l * cfg_.atom_decoder_heads, /*windowed_atom_keys=*/true, scratch_, B_samp);
         } else {
             run_diff_transformer_layer_f32(
                 cublas_, stream_, d_q, d_dc_c_, d_atom_dec_bias_, d_atom_mask_k_, w_.dm_atom_dec_layers[l],
                 K_win, 32, 128, D_a, D_a, cfg_.atom_decoder_heads,
-                tot_dec_h, l * cfg_.atom_decoder_heads, /*windowed_atom_keys=*/true, scratch_);
+                tot_dec_h, l * cfg_.atom_decoder_heads, /*windowed_atom_keys=*/true, scratch_, B_samp);
         }
     }
 
-    float* d_q_ln = scratch_.alloc<float>(static_cast<size_t>(M) * D_a);
-    launch_layernorm_f32(d_q, w_.dm_pos_ln_w, w_.dm_pos_ln_b, d_q_ln, M, D_a, stream_);
-    linear_f32(cublas_, stream_, d_q_ln, w_.dm_pos_lin_w, nullptr, d_step_r_out_, M, 3, D_a);
+    float* d_q_ln = scratch_.alloc<float>(static_cast<size_t>(BM) * D_a);
+    launch_layernorm_f32(d_q, w_.dm_pos_ln_w, w_.dm_pos_ln_b, d_q_ln, BM, D_a, stream_);
+    linear_f32(cublas_, stream_, d_q_ln, w_.dm_pos_lin_w, nullptr, d_step_r_out_, BM, 3, D_a);
 }
 
 void BoltzGenEngine::denoise_step(const float* h_r_noisy, float sigma, bool use_cuda_graph,
                                   std::vector<float>& out_x_denoised,
                                   std::vector<float>* out_r_update) {
-    if (cur_M_ <= 0) throw std::runtime_error("BoltzGenEngine::denoise_step: call prepare_design() first");
+    denoise_step_batched(1, h_r_noisy, sigma, use_cuda_graph, out_x_denoised, out_r_update);
+}
+
+void BoltzGenEngine::denoise_step_batched(int B_samp, const float* h_r_noisy, float sigma, bool use_cuda_graph,
+                                          std::vector<float>& out_x_denoised,
+                                          std::vector<float>* out_r_update) {
+    if (cur_M_ <= 0) throw std::runtime_error("BoltzGenEngine::denoise_step_batched: call prepare_design() first");
+    ensure_step_buffers(B_samp);
     int M = cur_M_;
+    size_t n_floats = static_cast<size_t>(B_samp) * M * 3;
     double sd = cfg_.sigma_data;
     double sig = sigma;
     double denom = sig * sig + sd * sd;
@@ -741,40 +820,41 @@ void BoltzGenEngine::denoise_step(const float* h_r_noisy, float sigma, bool use_
     float c_in = static_cast<float>(1.0 / std::sqrt(denom));
     float c_noise = static_cast<float>(0.25 * std::log(sig / sd));
 
-    std::vector<float> r_scaled(static_cast<size_t>(M) * 3);
-    for (size_t i = 0; i < r_scaled.size(); ++i) r_scaled[i] = h_r_noisy[i] * c_in;
+    std::vector<float> r_scaled(n_floats);
+    for (size_t i = 0; i < n_floats; ++i) r_scaled[i] = h_r_noisy[i] * c_in;
 
-    CUDA_CHECK(cudaMemcpyAsync(d_step_r_in_, r_scaled.data(), r_scaled.size() * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(d_step_r_in_, r_scaled.data(), n_floats * sizeof(float), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_step_c_noise_, &c_noise, sizeof(float), cudaMemcpyHostToDevice, stream_));
 
     if (use_cuda_graph) {
-        if (!diff_graph_exec_ || graph_M_ != M || graph_N_ != cur_N_ ||
+        if (!diff_graph_exec_ || graph_M_ != M || graph_N_ != cur_N_ || graph_B_ != B_samp ||
             diff_graph_scratch_base_ != scratch_.base()) {
             if (diff_graph_exec_) { cudaGraphExecDestroy(diff_graph_exec_); diff_graph_exec_ = nullptr; }
             if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
-            run_score_model_on_device();
+            run_score_model_on_device(B_samp);
             CUDA_CHECK(cudaStreamSynchronize(stream_));
             {
                 StreamCaptureGuard guard(stream_);
-                run_score_model_on_device();
+                run_score_model_on_device(B_samp);
                 guard.end(&diff_graph_);
             }
             CUDA_CHECK(cudaGraphInstantiate(&diff_graph_exec_, diff_graph_, nullptr, nullptr, 0));
             graph_M_ = M;
             graph_N_ = cur_N_;
+            graph_B_ = B_samp;
             diff_graph_scratch_base_ = scratch_.base();
         }
         CUDA_CHECK(cudaGraphLaunch(diff_graph_exec_, stream_));
     } else {
-        run_score_model_on_device();
+        run_score_model_on_device(B_samp);
     }
 
-    std::vector<float> r_upd(static_cast<size_t>(M) * 3);
-    CUDA_CHECK(cudaMemcpyAsync(r_upd.data(), d_step_r_out_, r_upd.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+    std::vector<float> r_upd(n_floats);
+    CUDA_CHECK(cudaMemcpyAsync(r_upd.data(), d_step_r_out_, n_floats * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-    out_x_denoised.resize(static_cast<size_t>(M) * 3);
-    for (size_t i = 0; i < r_upd.size(); ++i) {
+    out_x_denoised.resize(n_floats);
+    for (size_t i = 0; i < n_floats; ++i) {
         out_x_denoised[i] = c_skip * h_r_noisy[i] + c_out * r_upd[i];
     }
     if (out_r_update) *out_r_update = std::move(r_upd);
@@ -786,71 +866,96 @@ std::vector<float> BoltzGenEngine::build_sigma_schedule(const BoltzGenSamplerPar
 
 void BoltzGenEngine::sample_trajectory(const BoltzGenSamplerParams& params, uint64_t seed,
                                        bool use_cuda_graph, std::vector<float>& out_coords) {
-    if (cur_M_ <= 0) throw std::runtime_error("BoltzGenEngine::sample_trajectory: call prepare_design() first");
+    sample_trajectories_batched(1, params, seed, use_cuda_graph, out_coords);
+}
+
+void BoltzGenEngine::sample_trajectories_batched(int B_samp, const BoltzGenSamplerParams& params, uint64_t seed,
+                                                 bool use_cuda_graph, std::vector<float>& out_coords) {
+    if (cur_M_ <= 0) throw std::runtime_error("BoltzGenEngine::sample_trajectories_batched: call prepare_design() first");
+    if (B_samp <= 0) throw std::runtime_error("BoltzGenEngine::sample_trajectories_batched: B_samp must be > 0");
+    ensure_step_buffers(B_samp);
     int M = cur_M_;
+    size_t stride = static_cast<size_t>(M) * 3;
     auto sigmas = build_sigma_schedule(params);
     int n_steps = params.num_sampling_steps;
 
-    std::mt19937_64 rng(seed);
-    std::normal_distribution<double> norm01(0.0, 1.0);
+    // Independent per-sample RNG + normal_distribution states (sample 0 uses exact `seed`
+    // and never shares Box-Muller spare variates across samples, so B=1 and sample 0 of B>1 match!)
+    std::vector<std::mt19937_64> rngs(static_cast<size_t>(B_samp));
+    std::vector<std::normal_distribution<double>> norms(static_cast<size_t>(B_samp));
+    for (int bs = 0; bs < B_samp; ++bs) {
+        rngs[bs].seed(seed + static_cast<uint64_t>(bs) * 0x9E3779B97F4A7C15ULL);
+    }
 
-    std::vector<float> x(static_cast<size_t>(M) * 3);
-    for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(sigmas[0] * norm01(rng));
+    std::vector<float> x(static_cast<size_t>(B_samp) * stride);
+    for (int bs = 0; bs < B_samp; ++bs) {
+        float* xb = x.data() + static_cast<size_t>(bs) * stride;
+        for (size_t i = 0; i < stride; ++i) xb[i] = static_cast<float>(sigmas[0] * norms[bs](rngs[bs]));
+    }
 
     std::vector<float> x_denoised;
     for (int step = 0; step < n_steps; ++step) {
         float sigma_tm = sigmas[step];
         float sigma_t = sigmas[step + 1];
 
-        // Center x on atom_mask
-        double mean[3] = {0, 0, 0}, wsum = 0.0;
-        for (int i = 0; i < M; ++i) {
-            if (h_atom_mask_[i] > 0.5f) {
-                wsum += 1.0;
-                for (int c = 0; c < 3; ++c) mean[c] += x[i * 3 + c];
-            }
-        }
-        if (wsum > 0.0) {
-            for (int c = 0; c < 3; ++c) mean[c] /= wsum;
-            for (int i = 0; i < M; ++i)
-                for (int c = 0; c < 3; ++c)
-                    x[i * 3 + c] -= static_cast<float>(mean[c]);
-        }
-
-        // Random SO(3) rotation + N(0, 1) translation (coordinate_augmentation)
-        if (params.coordinate_augmentation) {
-            double q[4] = {norm01(rng), norm01(rng), norm01(rng), norm01(rng)};
-            double qn = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) + 1e-12;
-            for (int k = 0; k < 4; ++k) q[k] /= qn;
-            double r = q[0], a = q[1], b = q[2], c = q[3];
-            double R[3][3] = {
-                {1 - 2 * (b * b + c * c), 2 * (a * b - c * r),     2 * (a * c + b * r)},
-                {2 * (a * b + c * r),     1 - 2 * (a * a + c * c), 2 * (b * c - a * r)},
-                {2 * (a * c - b * r),     2 * (b * c + a * r),     1 - 2 * (a * a + b * b)},
-            };
-            double tr[3] = {norm01(rng), norm01(rng), norm01(rng)};
-            for (int i = 0; i < M; ++i) {
-                double px = x[i * 3 + 0], py = x[i * 3 + 1], pz = x[i * 3 + 2];
-                x[i * 3 + 0] = static_cast<float>(R[0][0] * px + R[0][1] * py + R[0][2] * pz + tr[0]);
-                x[i * 3 + 1] = static_cast<float>(R[1][0] * px + R[1][1] * py + R[1][2] * pz + tr[1]);
-                x[i * 3 + 2] = static_cast<float>(R[2][0] * px + R[2][1] * py + R[2][2] * pz + tr[2]);
-            }
-        }
-
-        // Churn / noise injection (exact BoltzGen double-noise_scale formula, diffusion.py:688-690)
+        // Per-sample centering, random SO(3) augmentation, and churn/noise injection
         float gamma = (sigma_t > params.gamma_min) ? params.gamma_0 : 0.0f;
         float t_hat = sigma_tm * (1.0f + gamma);
         double ns = static_cast<double>(params.noise_scale);
         double noise_var = ns * ns * std::max(0.0, static_cast<double>(t_hat) * t_hat - static_cast<double>(sigma_tm) * sigma_tm);
         double noise_std = ns * std::sqrt(noise_var);
-        for (size_t i = 0; i < x.size(); ++i) {
-            x[i] += static_cast<float>(noise_std * norm01(rng));
+
+        for (int bs = 0; bs < B_samp; ++bs) {
+            float* xb = x.data() + static_cast<size_t>(bs) * stride;
+            auto& rng = rngs[bs];
+            auto& norm01 = norms[bs];
+
+            double mean[3] = {0, 0, 0}, wsum = 0.0;
+            for (int i = 0; i < M; ++i) {
+                if (h_atom_mask_[i] > 0.5f) {
+                    wsum += 1.0;
+                    for (int c = 0; c < 3; ++c) mean[c] += xb[i * 3 + c];
+                }
+            }
+            if (wsum > 0.0) {
+                for (int c = 0; c < 3; ++c) mean[c] /= wsum;
+                for (int i = 0; i < M; ++i)
+                    for (int c = 0; c < 3; ++c)
+                        xb[i * 3 + c] -= static_cast<float>(mean[c]);
+            }
+
+            if (params.coordinate_augmentation) {
+                double q[4] = {norm01(rng), norm01(rng), norm01(rng), norm01(rng)};
+                double qn = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) + 1e-12;
+                for (int k = 0; k < 4; ++k) q[k] /= qn;
+                double r = q[0], a = q[1], b = q[2], c = q[3];
+                double R[3][3] = {
+                    {1 - 2 * (b * b + c * c), 2 * (a * b - c * r),     2 * (a * c + b * r)},
+                    {2 * (a * b + c * r),     1 - 2 * (a * a + c * c), 2 * (b * c - a * r)},
+                    {2 * (a * c - b * r),     2 * (b * c + a * r),     1 - 2 * (a * a + b * b)},
+                };
+                double tr[3] = {norm01(rng), norm01(rng), norm01(rng)};
+                for (int i = 0; i < M; ++i) {
+                    double px = xb[i * 3 + 0], py = xb[i * 3 + 1], pz = xb[i * 3 + 2];
+                    xb[i * 3 + 0] = static_cast<float>(R[0][0] * px + R[0][1] * py + R[0][2] * pz + tr[0]);
+                    xb[i * 3 + 1] = static_cast<float>(R[1][0] * px + R[1][1] * py + R[1][2] * pz + tr[1]);
+                    xb[i * 3 + 2] = static_cast<float>(R[2][0] * px + R[2][1] * py + R[2][2] * pz + tr[2]);
+                }
+            }
+
+            for (size_t i = 0; i < stride; ++i) {
+                xb[i] += static_cast<float>(noise_std * norm01(rng));
+            }
         }
 
-        denoise_step(x.data(), t_hat, use_cuda_graph, x_denoised);
+        denoise_step_batched(B_samp, x.data(), t_hat, use_cuda_graph, x_denoised);
 
         if (params.alignment_reverse_diff) {
-            kabsch_align_host(x, x_denoised, h_atom_mask_, M);
+            for (int bs = 0; bs < B_samp; ++bs) {
+                kabsch_align_host(x.data() + static_cast<size_t>(bs) * stride,
+                                  x_denoised.data() + static_cast<size_t>(bs) * stride,
+                                  h_atom_mask_.data(), M);
+            }
         }
 
         // Euler step: x_next = x + step_scale * (sigma_t - t_hat) * (x - x_denoised) / t_hat

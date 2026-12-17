@@ -22,6 +22,10 @@ def main(argv: list[str] | None = None) -> int:
             return run_native_binary("cudesign-boltzif", raw[2:])
         if len(raw) >= 2 and raw[1] == "refold":
             return run_cf_af3(["--model=boltz2", *raw[2:]])
+        if len(raw) >= 2 and raw[1] == "run-all":
+            from cudesign.boltzgen.pipeline import main as boltzgen_run_all_main
+
+            return boltzgen_run_all_main(raw[2:])
         if len(raw) >= 2 and raw[1] in ("design", "run"):
             return run_native_binary("cudesign-boltzgen", raw[2:])
     if len(raw) >= 2 and raw[0] == "rfantibody" and raw[1] in ("run", "rfdiff", "rf2"):
@@ -75,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         ("design", "All-atom BoltzGen-1 diffusion generator (cudesign-boltzgen)"),
         ("ifold", "All-atom BoltzIF inverse folding (cudesign-boltzif)"),
         ("refold", "Boltz-2 structure refolding via cf-af3 --model=boltz2"),
+        ("run-all", "Resident end-to-end BoltzGen-1 -> BoltzIF -> optional Boltz-2 refolding pipeline"),
     ):
         sp = bgen_sub.add_parser(sub_name, help=desc)
         sp.add_argument("extra", nargs=argparse.REMAINDER)
@@ -119,6 +124,10 @@ def main(argv: list[str] | None = None) -> int:
             return run_native_binary("cudesign-boltzif", list(args.extra))
         if args.bgen_cmd == "refold":
             return run_cf_af3(["--model=boltz2", *list(args.extra)])
+        if args.bgen_cmd == "run-all":
+            from cudesign.boltzgen.pipeline import main as boltzgen_run_all_main
+
+            return boltzgen_run_all_main(list(args.extra))
         p_bgen.print_help()
         return 1
 

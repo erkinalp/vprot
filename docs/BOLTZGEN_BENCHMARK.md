@@ -84,6 +84,23 @@ Because upstream `BoltzGen-1` runs in BF16-mixed precision (`torch.autocast("cud
 - `s_trunk`: `cos = 0.999972` | `z_trunk`: `cos = 0.999257` | `dc_c`: `cos = 1.000000`
 - `r_update`: `cos = 0.999616`, **`0.0557 Å` RMSD** | `x_denoised` (`c_out = 11.31` at `sigma = 16`): `cos = 0.999442`, `0.6305 Å` RMSD.
 
+#### Batched EDM Throughput Scaling & Resident `BoltzGen-1 → BoltzIF` (`RTX PRO 6000 Blackwell` + `L40S`)
+
+Because the 64-block Pairformer trunk + `DiffusionConditioning` (`s_base`, `dc_q`, `dc_c`, attention pair biases) and AdaLN/gate conditioning projections are identical across trajectories sharing a design specification, `BoltzGenEngine::sample_trajectories_batched(B)` shares all conditioning GEMMs across `B` trajectories and captures the entire `B`-batched denoising step in one CUDA Graph (with zero-`atomicAdd` CSR atom→token pooling for **`0.000e+00`** graph-vs-eager and multi-step run-to-run bit-exact determinism).
+
+| Mode & Batch Size (`3ivq.yaml`, `M=1600`, `N=176`, `50` EDM Steps, RTX PRO 6000) | `ms/step` | `ms/design` | Throughput (`designs/min`) | Speedup vs `B=1` | GPU Memory |
+|---|---:|---:|---:|---:|---:|
+| `--exact` FP32 (`B=1`) | `21.42 ms` | `1,071.0 ms` | `56.0` | `1.00×` | `3,110 MiB` |
+| `--exact` FP32 (`B=4`) | `39.35 ms` | `491.9 ms` | `122.0` | `2.18×` | `3,110 MiB` |
+| `--exact` FP32 (`B=8`) | `61.57 ms` | `384.8 ms` | `155.9` | `2.78×` | `3,110 MiB` |
+| `--fast` BF16 TC + Graph (`B=1`) | `4.04 ms` | `202.2 ms` | `296.8` | `1.00×` (`5.30×` vs FP32) | `4,082 MiB` |
+| `--fast` BF16 TC + Graph (`B=4`) | `6.77 ms` | `84.7 ms` | `708.5` | `2.39×` (`12.6×` vs FP32) | `4,082 MiB` |
+| `--fast` BF16 TC + Graph (`B=8`) | `10.89 ms` | `68.0 ms` | `881.9` | `2.97×` (`15.7×` vs FP32) | `4,082 MiB` |
+| **`--fast` BF16 TC + Graph (`B=16`)** | **`15.81 ms`** | **`49.4 ms`** | **`1,214.3`** | **`4.09×` (`21.7×` vs FP32)** | **`4,084 MiB`** |
+
+- **Batched parity & bit-exact determinism (`L40S`, `--exact` FP32):** `batch_vs_single_max_diff = 8.09e-5` (`B=4`), `graph_vs_eager = 0.000e+00`, `batch_graph_vs_eager = 0.000e+00`, 10-step `B=1` & `B=2` run-to-run `max_abs = 0.000e+00 Å`.
+- **Resident 2-stage `cudesign boltzgen run-all --fast` (4 designs × 4 seqs = 16 candidates, `B=4`, `50` steps, `atom14 → backbone_only` compaction):** **`1.55 s`** total on RTX PRO 6000 (`541 ms` load + `598 ms` trunk + `355 ms` batched EDM + `56.7 ms` BoltzIF, `4,364 MiB` VRAM) and **`2.25 s`** total on L40S (`4,280 MiB` VRAM).
+
 ---
 
 ## 3. `Boltz-2` Refolding Bridge (`cf-af3 --model=boltz2`)

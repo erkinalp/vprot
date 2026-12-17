@@ -118,6 +118,7 @@ __global__ inline void layernorm_f32_to_bf16_kernel(const float* __restrict__ X,
     }
     __syncthreads();
     float mean = smem[0];
+    __syncthreads();
 
     float vsum = 0.0f;
     for (int i = threadIdx.x; i < C; i += blockDim.x) {
@@ -181,16 +182,18 @@ __global__ inline void swiglu_mul_to_bf16_kernel(const float* __restrict__ sw_in
     }
 }
 
-// Fused AdaLN combine -> BF16
+// Fused AdaLN combine -> BF16 (optional broadcast over cond_stride > 0 for batched EDM)
 __global__ inline void adaln_combine_to_bf16_kernel(const float* __restrict__ a_norm,
                                                     const float* __restrict__ scale_lin,
                                                     const float* __restrict__ bias_lin,
                                                     __nv_bfloat16* __restrict__ out,
-                                                    size_t total) {
+                                                    size_t total,
+                                                    size_t cond_stride = 0) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < total) {
-        float sig = 1.0f / (1.0f + expf(-scale_lin[idx]));
-        out[idx] = __float2bfloat16_rn(sig * a_norm[idx] + bias_lin[idx]);
+        size_t ci = (cond_stride > 0) ? (idx % cond_stride) : idx;
+        float sig = 1.0f / (1.0f + expf(-scale_lin[ci]));
+        out[idx] = __float2bfloat16_rn(sig * a_norm[idx] + bias_lin[ci]);
     }
 }
 
@@ -234,6 +237,7 @@ __global__ inline void layernorm_relu_to_bf16_kernel(const float* __restrict__ X
     }
     __syncthreads();
     float mean = smem[0];
+    __syncthreads();
 
     float vsum = 0.0f;
     for (int i = threadIdx.x; i < C; i += blockDim.x) {
