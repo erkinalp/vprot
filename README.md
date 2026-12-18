@@ -39,7 +39,11 @@ pip install -e ".[cuda12]"    # or ".[cuda13]" on CUDA 13 / DGX Spark
 # 2. Fetch SHA-256-verified prebuilt native binaries for ALL engines (or compile locally if unavailable)
 cudesign fetch --all          # or: bash scripts/build_ext.sh --all
 
-# 3. Verify GPU, native binaries, and registered engines
+# 3. Download & pack model weights for any engine (or --engine all)
+cudesign weights status
+cudesign weights setup --engine germinal   # or rfantibody, boltzgen, bindcraft2, all
+
+# 4. Verify GPU, native binaries, and registered engines
 cudesign info
 cudesign engines
 ```

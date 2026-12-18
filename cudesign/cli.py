@@ -344,6 +344,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_relax_cli(raw[1:])
     if raw and raw[0] == "fetch":
         return _run_fetch_cli(raw[1:])
+    if raw and raw[0] == "weights":
+        from cudesign.weights import weights_cli_main
+
+        return weights_cli_main(raw[1:])
 
     # Direct passthrough so `--help` and native flags reach CUDA executables unmodified
     if raw and raw[0] == "mpnn":
@@ -397,6 +401,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rel.add_argument("extra", nargs=argparse.REMAINDER)
     p_fetch = sub.add_parser("fetch", help="Download SHA-256-verified prebuilt native CUDA binaries from GitHub Releases")
     p_fetch.add_argument("extra", nargs=argparse.REMAINDER)
+    p_weights = sub.add_parser("weights", help="Inspect, download, and pack model weights for all cuDesign engines")
+    p_weights.add_argument("extra", nargs=argparse.REMAINDER)
 
     p_mpnn = sub.add_parser("mpnn", help="Run native CUDA ProteinMPNN (cudesign-mpnn)")
     p_mpnn.add_argument("extra", nargs=argparse.REMAINDER)

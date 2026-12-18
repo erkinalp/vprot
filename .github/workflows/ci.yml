@@ -32,7 +32,7 @@ jobs:
         env:
           JAX_PLATFORMS: cpu
         run: |
-          pytest -v tests/test_smoke.py tests/test_hub.py tests/test_germinal.py \
+          pytest -v tests/test_smoke.py tests/test_hub.py tests/test_germinal.py tests/test_weights.py \
             bindcraft2/tests/test_prebuilt_fetch.py \
             bindcraft2/tests/test_weight_mapping.py \
             bindcraft2/tests/test_benchmark_metadata.py
@@ -42,5 +42,7 @@ jobs:
           cudesign --version
           cudesign info
           cudesign engines --json
+          cudesign weights status
+          cudesign weights setup --engine all --dry-run
           python3 scripts/source_hash.py
           python3 scripts/fetch_prebuilt.py --all --dry-run --cuda cuda12 --arch x86_64
