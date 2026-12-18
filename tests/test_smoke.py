@@ -21,9 +21,10 @@ def test_version_and_cli_info(capsys) -> None:
     out = capsys.readouterr().out
     assert "cuDesign" in out
     assert "rfantibody" in out
-    assert "mpnn" in out
     assert "boltzgen" in out
     assert "bindcraft2" in out
+    assert "germinal" in out
+    assert "germinal-multi" in out
 
 
 def test_native_binary_discovery() -> None:

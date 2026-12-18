@@ -1,6 +1,7 @@
 """CPU unit tests verifying DeepMind AF2 .npz -> grad::af2 parameter mapping for all 10 checkpoints."""
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import pytest
 
@@ -64,6 +65,7 @@ def test_checkpoint_mapping_completeness(model_name: str) -> None:
         assert ckpt.tmpl_row_features == (34 if is_multimer else 57)
 
 
+@pytest.mark.skipif(importlib.util.find_spec("bindcraft") is None, reason="bindcraft not installed")
 def test_residue_geometry_tables() -> None:
     t = residue_geometry_tables()
     assert t["default_frames"].shape == (21, 8, 4, 4)
