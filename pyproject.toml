@@ -3,16 +3,18 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cudesign"
+name = "vprot"
 version = "0.1.0"
-description = "Native C++/CUDA engines for biomolecular and antibody binder design (RFantibody, BoltzGen, BindCraft2, Germinal, Germinal-multi, ProteinMPNN, Amber99SB relax)"
+description = "A high-throughput, memory-efficient GPU inference and design engine for protein foundation models (RFantibody, BoltzGen, BindCraft2, Germinal, ProteinMPNN, AlphaFold2, Boltz-2)"
 readme = "README.md"
 license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
-authors = [{ name = "Sanjyot Shenoy" }]
+authors = [{ name = "vBio Project Contributors" }]
 requires-python = ">=3.12"
 keywords = [
     "protein-design",
+    "structural-biology",
     "antibody-design",
+    "inference-engine",
     "cuda",
     "alphafold",
     "boltzgen",
@@ -20,10 +22,12 @@ keywords = [
     "bindcraft",
     "germinal",
     "proteinmpnn",
+    "vbio",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
@@ -34,9 +38,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/sanjyotshenoy/cuDesign"
-Repository = "https://github.com/sanjyotshenoy/cuDesign"
-Issues = "https://github.com/sanjyotshenoy/cuDesign/issues"
+Homepage = "https://github.com/vbio-project/vprot"
+Repository = "https://github.com/vbio-project/vprot"
+Issues = "https://github.com/vbio-project/vprot/issues"
 
 [project.optional-dependencies]
 cuda12 = [
@@ -65,12 +69,13 @@ dev = [
 ]
 
 [project.scripts]
+vprot = "vprot.cli:main"
 cudesign = "cudesign.cli:main"
 bc2-cuda = "bc2_cuda.cli:main"
 
 [tool.setuptools.packages.find]
 where = [".", "bindcraft2"]
-include = ["cudesign*", "bc2_cuda*"]
+include = ["vprot*", "cudesign*", "bc2_cuda*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

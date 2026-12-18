@@ -27,7 +27,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 
 from source_hash import compute_source_hash  # noqa: E402
 
-DEFAULT_REPO = "sanjyotshenoy/cuDesign"
+DEFAULT_REPO = "vbio-project/vprot"
 
 # Explicit allowlist of relative destinations permitted inside `cudesign-bins-*.tar.gz`
 CUDESIGN_BUNDLE_FILES: frozenset[str] = frozenset(
@@ -158,9 +158,15 @@ def extract_verified_bundle(tar_path: Path, repo_root: Path = REPO_ROOT) -> list
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Fetch verified prebuilt native binaries for cuDesign.")
-    ap.add_argument("--repo", default=os.environ.get("CUDESIGN_PREBUILT_REPO", os.environ.get("BC2_PREBUILT_REPO", DEFAULT_REPO)))
-    ap.add_argument("--cuda", default=os.environ.get("CUDESIGN_PREBUILT_CUDA", os.environ.get("BC2_PREBUILT_CUDA")))
+    ap = argparse.ArgumentParser(description="Fetch verified prebuilt native binaries for vProt (cuDesign).")
+    ap.add_argument(
+        "--repo",
+        default=os.environ.get("VPROT_PREBUILT_REPO", os.environ.get("CUDESIGN_PREBUILT_REPO", os.environ.get("BC2_PREBUILT_REPO", DEFAULT_REPO))),
+    )
+    ap.add_argument(
+        "--cuda",
+        default=os.environ.get("VPROT_PREBUILT_CUDA", os.environ.get("CUDESIGN_PREBUILT_CUDA", os.environ.get("BC2_PREBUILT_CUDA"))),
+    )
     ap.add_argument("--arch", default=None)
     ap.add_argument("--with-cf-af2", action="store_true", help="Also fetch resident cf-af2 binary")
     ap.add_argument(

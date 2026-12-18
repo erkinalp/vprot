@@ -1,12 +1,14 @@
-# cuDesign
+# vProt
 
-**Native C++/CUDA engines for biomolecular and antibody binder design** — in the spirit of [ColabDesign](https://github.com/sokrypton/ColabDesign), [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda), and [bindcraft2-cuda](https://github.com/sanjyotshenoy/bindcraft2-cuda).
+**A high-throughput, memory-efficient GPU inference and design engine for protein foundation models** — part of the **[vBio Project](https://github.com/vbio-project)** *(formerly `cuDesign`; inspired by [vLLM](https://github.com/vllm-project/vllm), [ColabDesign](https://github.com/sokrypton/ColabDesign), [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda), and [bindcraft2-cuda](https://github.com/sanjyotshenoy/bindcraft2-cuda))*.
 
-`cuDesign` replaces Python/PyTorch/JAX kernel launch bottlenecks with resident-weight C++/CUDA engines, CUDA Graphs, zero-copy memory arenas, and fused Tensor Core kernels — targeting multi-× speedups and dramatic VRAM reductions with **strict numerical parity** against upstream PyTorch/JAX oracles across Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_120`), and DGX Spark (`sm_121`).
+`vProt` replaces fragile Python/PyTorch/JAX/DGL/PyRosetta stacks with resident-weight native C++/CUDA engines, whole-step CUDA Graphs, shared Tensor Core micro-kernels, and zero-copy memory arenas — delivering multi-× speedups and major VRAM reductions with **strict numerical parity** against upstream PyTorch/JAX oracles across Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_120`), and DGX Spark (`sm_121`).
+
+> **Note:** Both the `vprot` CLI (`import vprot`) and legacy `cudesign` CLI (`import cudesign`) aliases are supported seamlessly. See [ROADMAP.md](ROADMAP.md) for the upcoming `v0.2` resident serving daemon (`vprot serve`), CUDA VMM memory pool, target prefix caching, and protein language model support, and [CONTRIBUTING.md](CONTRIBUTING.md) to get involved.
 
 ## Supported Engines (`v0.1.0`)
 
-Every engine below is **GPU-verified, audited, Hub-integrated (`cudesign run`), and shipping in the `v0.1.0` prebuilt release** with default `--fast` (Tensor Core) and opt-in `--exact` (strict IEEE FP32 lossless) modes:
+Every engine below is **GPU-verified, audited, Hub-integrated (`vprot run`), and shipping in the `v0.1.0` prebuilt release** with default `--fast` (Tensor Core) and opt-in `--exact` (strict IEEE FP32 lossless) modes:
 
 | Engine | Upstream Reference | Scope | Status & Verified Highlights |
 |---|---|---|---|
@@ -32,58 +34,58 @@ Prebuilt `manylinux_2_28` binaries (static `libcudart`, SHA-256 verified) are pu
 
 ```bash
 # 1. Clone with submodules and install Python package (Python 3.12+)
-git clone --recursive https://github.com/sanjyotshenoy/cuDesign.git
-cd cuDesign
+git clone --recursive https://github.com/vbio-project/vprot.git
+cd vprot
 pip install -e ".[cuda12]"    # or ".[cuda13]" on CUDA 13 / DGX Spark
 
 # 2. Fetch SHA-256-verified prebuilt native binaries for ALL engines (or compile locally if unavailable)
-cudesign fetch --all          # or: bash scripts/build_ext.sh --all
+vprot fetch --all             # or: bash scripts/build_ext.sh --all
 
 # 3. Download & pack model weights for any engine (or --engine all)
-cudesign weights status
-cudesign weights setup --engine germinal   # or rfantibody, boltzgen, bindcraft2, all
+vprot weights status
+vprot weights setup --engine germinal   # or rfantibody, boltzgen, bindcraft2, all
 
 # 4. Verify GPU, native binaries, and registered engines
-cudesign info
-cudesign engines
+vprot info
+vprot engines
 ```
 
-## Unified Hub (`cudesign run` & Python API)
+## Unified Hub (`vprot run` & Python API)
 
 Run any native engine (`rfantibody`, `boltzgen`, `bindcraft2`, `germinal`, `germinal-multi`) from a single CLI or Python API with automatic weight discovery, `--fast` default / `--exact` opt-in precision, `--dry-run`, JSON/YAML job configs, and normalized `cudesign_run.json` output summaries:
 
 ```bash
 # Inspect registered engines and binary/weight readiness
-cudesign engines
+vprot engines
 
 # RFantibody (auto-discovers weights under weights/rfantibody/)
-cudesign run --engine rfantibody \
+vprot run --engine rfantibody \
   --target third_party/RFantibody/scripts/examples/example_inputs/rsv_site3.pdb \
   --framework third_party/RFantibody/scripts/examples/example_inputs/h-NbBCII10.pdb \
   --design-loops "H1:7,H2:6,H3:5-13" --hotspots "T305,T456" \
   --num-designs 4 --seqs-per-design 2 --out-dir out_rfab
 
 # BoltzGen-1 -> BoltzIF -> optional Boltz-2 refolding
-cudesign run --engine boltzgen --fixture fixtures/boltzgen_3ivq \
+vprot run --engine boltzgen --fixture fixtures/boltzgen_3ivq \
   --num-designs 4 --batch-size 4 --seqs-per-design 4 --out-dir out_bg
 
 # BindCraft2 differentiable AF2 hallucination
-cudesign run --engine bindcraft2 --settings third_party/BindCraft2/examples/pdl1_denovo.json --out-dir out_bc2
+vprot run --engine bindcraft2 --settings third_party/BindCraft2/examples/pdl1_denovo.json --out-dir out_bc2
 
 # Germinal (single-target VHH/scFv) & Germinal-multi (simultaneous K-target co-optimization, 100% PyRosetta-free)
-cudesign run --engine germinal --target third_party/germinal/pdbs/pdl1.pdb \
+vprot run --engine germinal --target third_party/germinal/pdbs/pdl1.pdb \
   --framework third_party/germinal/pdbs/nb.pdb --hotspots A56 --preset vhh --out-dir out_germ
 
-cudesign run --engine germinal-multi \
+vprot run --engine germinal-multi \
   --targets third_party/germinal-multi/pdbs/egfr_diii.pdb third_party/germinal-multi/pdbs/egfr_diii_challenge.pdb \
   --framework third_party/germinal-multi/pdbs/scfv.pdb --hotspots A43,A98,A133 --preset scfv --out-dir out_gmulti
 
 # Standalone native CUDA Amber99SB GPU relaxation + PyRosetta-free interface scoring
-cudesign relax --pdb complex.pdb --out complex_relaxed.pdb --score --amber-de
+vprot relax --pdb complex.pdb --out complex_relaxed.pdb --score --amber-de
 
 # Or from Python:
-#   import cudesign
-#   res = cudesign.run("germinal-multi", out_dir="out_gmulti", targets=[...], framework=..., hotspots="A43,A98,A133")
+#   import vprot
+#   res = vprot.run("germinal-multi", out_dir="out_gmulti", targets=[...], framework=..., hotspots="A43,A98,A133")
 ```
 
 ## Quick Start — Zero-DGL `RFantibody` & `ProteinMPNN`
@@ -201,4 +203,4 @@ cuDesign/
 
 ## License
 
-`cuDesign` original code is released under the **Coffee-Ware License** ([LICENSE](LICENSE)). `bindcraft2/bc2_cuda/async_stage.py` is adapted from BindCraft2 and remains governed by the **AriaxBio Source-Available License 1.0** ([LICENSES/AriaxBio-SAL-1.0.txt](LICENSES/AriaxBio-SAL-1.0.txt)). Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`, `BindCraft2`, `colabfold-cuda`, `germinal`, `germinal-multi`) remain under their own original licenses ([NOTICE](NOTICE)).
+`vProt` original code is released under the **Apache License 2.0** ([LICENSE](LICENSE)). `bindcraft2/bc2_cuda/async_stage.py` is adapted from BindCraft2 and remains governed by the **AriaxBio Source-Available License 1.0** ([LICENSES/AriaxBio-SAL-1.0.txt](LICENSES/AriaxBio-SAL-1.0.txt)). Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`, `BindCraft2`, `colabfold-cuda`, `germinal`, `germinal-multi`) remain under their own original licenses ([NOTICE](NOTICE)).

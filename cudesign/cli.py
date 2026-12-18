@@ -386,10 +386,10 @@ def main(argv: list[str] | None = None) -> int:
         return int(bc2_cli.main(raw[1:]) or 0)
 
     ap = argparse.ArgumentParser(
-        prog="cudesign",
-        description="Native C++/CUDA engines for biomolecular and antibody binder design.",
+        prog="vprot",
+        description="vProt (cuDesign): High-throughput native C++/CUDA engines for protein foundation models.",
     )
-    ap.add_argument("--version", action="version", version=f"cuDesign {__version__}")
+    ap.add_argument("--version", action="version", version=f"vProt {__version__}")
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("info", help="Print detected GPUs and available native CUDA binaries")
@@ -437,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "info" or args.cmd is None:
         gpus = detect_gpus()
-        print(f"cuDesign {__version__}")
+        print(f"vProt {__version__} (cuDesign native CUDA engine)")
         if gpus:
             for idx, g in enumerate(gpus):
                 print(

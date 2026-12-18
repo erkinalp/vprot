@@ -1,11 +1,10 @@
-cuDesign — Native C++/CUDA Engines for Biomolecular & Antibody Binder Design
-============================================================================
+vProt (formerly cuDesign) — High-Throughput GPU Inference & Design Engine for Protein Foundation Models
+========================================================================================================
 
-Original code in `csrc/`, `cudesign/`, `bindcraft2/` (except where noted below),
-`scripts/`, `benchmarks/`, and `tests/` is licensed under "THE COFFEE-WARE
-LICENSE" (Revision 42) (see `LICENSE`). Upstream models, submodules, optional
-runtime libraries, and model parameters remain governed by their original
-licenses:
+Original code in `csrc/`, `vprot/`, `cudesign/`, `bindcraft2/` (except where noted below),
+`scripts/`, `benchmarks/`, and `tests/` is licensed under the Apache License, Version 2.0
+(see `LICENSE`). Upstream models, submodules, optional runtime libraries, and model
+parameters remain governed by their original licenses:
 
 1. RFantibody (RosettaCommons)
    - Repository: https://github.com/RosettaCommons/RFantibody

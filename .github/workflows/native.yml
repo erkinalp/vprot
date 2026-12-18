@@ -215,6 +215,6 @@ jobs:
             gh release create "${tag}" -R "${GITHUB_REPOSITORY}" \
               --prerelease \
               --target "${GITHUB_SHA}" \
-              --title "cuDesign Native Binaries ${hash}" \
-              --notes "Prebuilt manylinux_2_28 native binaries for all cuDesign engines (\`_core\`, \`cf-af2\`, \`cudesign-bins\` including RFantibody, BoltzGen, MPNN/AbMPNN, cudesign-relax, cf-af3, af3-featurise) for source hash \`${hash}\` (CUDA 12.9 & 13.0, x86_64 & aarch64). Install with \`cudesign fetch --all\`."
+              --title "vProt Native Binaries ${hash}" \
+              --notes "Prebuilt manylinux_2_28 native binaries for all vProt (cuDesign) engines (\`_core\`, \`cf-af2\`, \`cudesign-bins\` including RFantibody, BoltzGen, MPNN/AbMPNN, cudesign-relax, cf-af3, af3-featurise) for source hash \`${hash}\` (CUDA 12.9 & 13.0, x86_64 & aarch64). Install with \`vprot fetch --all\`."
           gh release upload "${tag}" out/* -R "${GITHUB_REPOSITORY}" --clobber
