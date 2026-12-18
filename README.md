@@ -9,9 +9,10 @@
 | Engine | Upstream Reference | Target Scope | Status |
 |---|---|---|---|
 | **`cudesign.rfantibody`** | [RosettaCommons/RFantibody](https://github.com/RosettaCommons/RFantibody) | Zero-DGL resident-weight 3-track SE(3) `RFdiffusion_Ab` + native CUDA `ProteinMPNN` + `RF2_Ab` validation with zero-disk-thrash `.qv` Quiver streaming | Phase 1 — Verified Lossless |
-| **`cudesign.mpnn`** | ProteinMPNN / SolubleMPNN / BoltzIF | Standalone fused C++/CUDA graph-message-passing inverse folding shared across all engines (`cudesign-mpnn` + `cudesign-boltzif`) | Phase 1 & 2A — Verified Lossless (8.3×–283×) |
+| **`cudesign.mpnn`** | ProteinMPNN / SolubleMPNN / AbMPNN / BoltzIF | Standalone fused C++/CUDA single- and multi-state (`tied_sample`) inverse folding shared across all engines (`cudesign-mpnn` + `cudesign-boltzif`) | Phase 1, 2A & 3B — Verified Lossless (8.3×–283×) |
 | **`cudesign.boltzgen`** | [HannesStark/boltzgen](https://github.com/HannesStark/boltzgen) | Recycled 64-block Pairformer trunk + 24-layer all-atom EDM denoiser (`cudesign-boltzgen`) + `BoltzIF` (`cudesign-boltzif`) + resident `cf-af3 --model=boltz2` refolding | Phase 2 — Verified Lossless (`--fast` 5.4× EDM) |
 | **`cudesign.bindcraft2`** | [PacesaLab/BindCraft2](https://github.com/PacesaLab/BindCraft2) | Differentiable AF2 multimer/ptm hallucination (`bc2_cuda._core` nanobind + XLA FFI + whole-step CUDA Graphs + optional cuEquivariance) + resident `cf-af2` refolding (`v0.3.0`) | Phase 3A — Integrated & Verified |
+| **`cudesign.germinal`** & **`germinal-multi`** | [SantiagoMille/germinal](https://github.com/SantiagoMille/germinal) & [twidatalla/germinal-multi](https://github.com/twidatalla/germinal-multi) | PyRosetta-free single- & multi-target antibody hallucination (`bc2_cuda._core` + AbLM + PCGrad/MGDA) → native CUDA multi-state `AbMPNN` → blind `af2`/`boltz2` co-folding + native CUDA Amber99SB `cudesign-relax` + biophysical filtering | Phase 3B — Integrated & Verified (`3.81×` BF16 grad) |
 
 ## Architecture Principles
 
@@ -20,7 +21,63 @@
 3. **Strict oracle parity gates:** Every engine ships with deterministic PyTorch/JAX oracle fixtures (`tests/`) verifying Cα/all-atom RMSD, CDR loop geometry, sequence log-probabilities, and confidence metrics (`pLDDT`, `i_pAE`, `i_pTM`) before claiming speedups.
 4. **Zero-dependency native portability:** Pure C++/CUDA core (`csrc/`) with optional `nanobind` Python orchestration (`cudesign/`), supporting CUDA 12.x and 13.x on x86_64 data-center GPUs and aarch64 DGX Spark (`sm_121`).
 
-See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full phased implementation plan, [docs/RFANTIBODY_BENCHMARK.md](docs/RFANTIBODY_BENCHMARK.md) for Phase 1 (`RFantibody` + `ProteinMPNN`) benchmarks, and [docs/BOLTZGEN_BENCHMARK.md](docs/BOLTZGEN_BENCHMARK.md) + [docs/BOLTZGEN_ARCHITECTURE.md](docs/BOLTZGEN_ARCHITECTURE.md) for Phase 2 (`BoltzGen-1`, `BoltzIF`, `SolubleMPNN`, and `Boltz-2` refolding bridge) lossless parity gates and paired L40S benchmarks.
+See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full phased implementation plan, [docs/RFANTIBODY_BENCHMARK.md](docs/RFANTIBODY_BENCHMARK.md) for Phase 1 (`RFantibody` + `ProteinMPNN`), [docs/BOLTZGEN_BENCHMARK.md](docs/BOLTZGEN_BENCHMARK.md) + [docs/BOLTZGEN_ARCHITECTURE.md](docs/BOLTZGEN_ARCHITECTURE.md) for Phase 2 (`BoltzGen-1`, `BoltzIF`, `SolubleMPNN`, `Boltz-2`), and [docs/GERMINAL_BENCHMARK.md](docs/GERMINAL_BENCHMARK.md) for PyRosetta-free `Germinal`, `Germinal-multi`, multi-state `AbMPNN`, and `cudesign-relax`.
+
+## Installation (Prebuilt Native Binaries — No Local `nvcc` Required)
+
+Prebuilt `manylinux_2_28` binaries (static `libcudart`, SHA-256 verified) are published automatically on GitHub Releases (`native-<hash>`) for `x86_64` & `aarch64` (DGX Spark `sm_121`) across CUDA 12 & 13:
+
+```bash
+# 1. Clone with submodules and install Python package (Python 3.12+)
+git clone --recursive https://github.com/sanjyotshenoy/cuDesign.git
+cd cuDesign
+pip install -e ".[cuda12]"    # or ".[cuda13]" on CUDA 13 / DGX Spark
+
+# 2. Fetch SHA-256-verified prebuilt native binaries for ALL engines (or compile locally if unavailable)
+cudesign fetch --all          # or: bash scripts/build_ext.sh --all
+
+# 3. Verify GPU, native binaries, and registered engines
+cudesign info
+cudesign engines
+```
+
+## Unified Hub (`cudesign run` & Python API)
+
+Run any native engine (`rfantibody`, `boltzgen`, `bindcraft2`, `germinal`, `germinal-multi`) from a single CLI or Python API with automatic weight discovery, `--fast` default / `--exact` opt-in precision, `--dry-run`, JSON/YAML job configs, and normalized `cudesign_run.json` output summaries:
+
+```bash
+# Inspect registered engines and binary/weight readiness
+cudesign engines
+
+# RFantibody (auto-discovers weights under weights/rfantibody/)
+cudesign run --engine rfantibody \
+  --target third_party/RFantibody/scripts/examples/example_inputs/rsv_site3.pdb \
+  --framework third_party/RFantibody/scripts/examples/example_inputs/h-NbBCII10.pdb \
+  --design-loops "H1:7,H2:6,H3:5-13" --hotspots "T305,T456" \
+  --num-designs 4 --seqs-per-design 2 --out-dir out_rfab
+
+# BoltzGen-1 -> BoltzIF -> optional Boltz-2 refolding
+cudesign run --engine boltzgen --fixture fixtures/boltzgen_3ivq \
+  --num-designs 4 --batch-size 4 --seqs-per-design 4 --out-dir out_bg
+
+# BindCraft2 differentiable AF2 hallucination
+cudesign run --engine bindcraft2 --settings third_party/BindCraft2/examples/pdl1_denovo.json --out-dir out_bc2
+
+# Germinal (single-target VHH/scFv) & Germinal-multi (simultaneous K-target co-optimization, 100% PyRosetta-free)
+cudesign run --engine germinal --target third_party/germinal/pdbs/pdl1.pdb \
+  --framework third_party/germinal/pdbs/nb.pdb --hotspots A56 --preset vhh --out-dir out_germ
+
+cudesign run --engine germinal-multi \
+  --targets third_party/germinal-multi/pdbs/egfr_diii.pdb third_party/germinal-multi/pdbs/egfr_diii_challenge.pdb \
+  --framework third_party/germinal-multi/pdbs/scfv.pdb --hotspots A43,A98,A133 --preset scfv --out-dir out_gmulti
+
+# Standalone native CUDA Amber99SB GPU relaxation + PyRosetta-free interface scoring
+cudesign relax --pdb complex.pdb --out complex_relaxed.pdb --score --amber-de
+
+# Or from Python:
+#   import cudesign
+#   res = cudesign.run("germinal-multi", out_dir="out_gmulti", targets=[...], framework=..., hotspots="A43,A98,A133")
+```
 
 ## Quick Start (Phase 1 — Zero-DGL `RFantibody` & `ProteinMPNN`)
 
@@ -36,7 +93,7 @@ python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RFdiffusion
 
 # 3. Run the 100% standalone zero-Python 3-stage RFantibody pipeline directly from PDBs!
 #    (Native C++ AbPose -> RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab -> .qv, 0 intermediate PDBs)
-#    Default is strict lossless IEEE FP32 (--exact); pass --fast for BF16 Tensor Core + FP32 SE3 acceleration!
+#    Default is --fast (Tensor Core micro-kernels + FP32 accumulation/SE3); pass --exact for strict lossless IEEE FP32!
 ./build/cudesign-rfab run-all \
   --rfdiff-weights weights/rfantibody/rfdiffusion_ab.cudw \
   --mpnn-weights weights/rfantibody/proteinmpnn_v48_020.cudw \
@@ -46,7 +103,7 @@ python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RFdiffusion
   --design-loops "L1:8-13,L2:7,L3:9-11,H1:7,H2:6,H3:5-13" \
   --hotspots "T305,T456" \
   --num-designs 2 --seqs-per-design 2 --T 50 --recycles 10 \
-  --out-quiver designs.qv --fast
+  --out-quiver designs.qv
 
 # 4. Or inspect GPUs & built binaries via the optional Python CLI wrapper
 python -m cudesign.cli info
@@ -71,8 +128,8 @@ bash third_party/colabfold-cuda/build.sh af3 --archs="80 89"
 # 3. Run strict IEEE FP32 oracle verification, batched EDM benchmarks, or resident BoltzGen -> BoltzIF -> Boltz-2 pipeline!
 python tests/boltzif_oracle.py --bench
 python tests/boltzgen_oracle.py --recycles 3 --sigma 16.0 --bench
-./build/cudesign-boltzgen bench --weights weights/boltzgen/boltzgen1_diverse.cudw --fixture fixtures/boltzgen_3ivq --M 1600 --N 176 --recycles 3 --steps 50 --batch-size 16 --fast
-cudesign boltzgen run-all --weights weights/boltzgen/boltzgen1_diverse.cudw --if-weights weights/boltzgen/boltzgen1_ifold.cudw --fixture fixtures/boltzgen_3ivq --out-dir out_bg --M 1600 --N 176 --num-designs 4 --batch-size 4 --seqs-per-design 4 --fast
+./build/cudesign-boltzgen bench --weights weights/boltzgen/boltzgen1_diverse.cudw --fixture fixtures/boltzgen_3ivq --M 1600 --N 176 --recycles 3 --steps 50 --batch-size 16
+cudesign boltzgen run-all --weights weights/boltzgen/boltzgen1_diverse.cudw --if-weights weights/boltzgen/boltzgen1_ifold.cudw --fixture fixtures/boltzgen_3ivq --out-dir out_bg --M 1600 --N 176 --num-designs 4 --batch-size 4 --seqs-per-design 4
 ```
 
 ## Quick Start (Phase 3A — Native CUDA `BindCraft2` Hallucination)
@@ -101,9 +158,9 @@ cuDesign/
 │   ├── mpnn/         # Native CUDA ProteinMPNN / SolubleMPNN / BoltzIF
 │   ├── boltzgen/     # Native CUDA BoltzGen (Pairformer + EDM denoiser + Boltz-2 refold bridge)
 │   └── rfantibody/   # Native CUDA RFdiffusion_Ab + RF2_Ab (3-track 1D/2D/SE(3) kernels)
-├── cudesign/         # Unified Python CLI, orchestration, oracle parity harnesses & refold bridges
+├── cudesign/         # Unified Hub CLI, germinal/germinal-multi, native relax/biophysics, refold bridges
 ├── bindcraft2/       # Integrated bindcraft2-cuda v0.3.0 (bc2_cuda, nanobind csrc, tests, benchmarks)
-├── third_party/      # Upstream submodules (RFantibody, boltzgen, BindCraft2, colabfold-cuda)
+├── third_party/      # Upstream submodules (RFantibody, boltzgen, BindCraft2, colabfold-cuda, germinal, germinal-multi)
 ├── scripts/          # Build, DGX Spark setup, source hashing, and verified prebuilt fetch helpers
 ├── tests/            # Top-level smoke & deterministic oracle parity test suites
 ├── benchmarks/       # Paired upstream-vs-cuDesign throughput, latency & NVML VRAM harnesses
@@ -113,4 +170,4 @@ cuDesign/
 
 ## License
 
-`cuDesign` original code is released under the **Coffee-Ware License** ([LICENSE](LICENSE)). `bindcraft2/bc2_cuda/async_stage.py` is adapted from BindCraft2 and remains governed by the **AriaxBio Source-Available License 1.0** ([LICENSES/AriaxBio-SAL-1.0.txt](LICENSES/AriaxBio-SAL-1.0.txt)). Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`, `BindCraft2`, `colabfold-cuda`) remain under their own original licenses ([NOTICE](NOTICE)).
+`cuDesign` original code is released under the **Coffee-Ware License** ([LICENSE](LICENSE)). `bindcraft2/bc2_cuda/async_stage.py` is adapted from BindCraft2 and remains governed by the **AriaxBio Source-Available License 1.0** ([LICENSES/AriaxBio-SAL-1.0.txt](LICENSES/AriaxBio-SAL-1.0.txt)). Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`, `BindCraft2`, `colabfold-cuda`, `germinal`, `germinal-multi`) remain under their own original licenses ([NOTICE](NOTICE)).

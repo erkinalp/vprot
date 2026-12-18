@@ -860,10 +860,41 @@ void RFdiffAbEngine::destroy_graph() {
     graph_scratch_base_ = nullptr;
 }
 
+void RFdiffAbEngine::ensure_fused_caches() {
+    if ((!trans_cache_.empty() && !axial_cache_.empty()) || w_.main_blocks.empty()) return;
+    auto reg_ff = [&](const FFNWeights& ff, int C, int I) {
+        trans_cache_.add_relu(ff.l1_w, ff.l1_b, ff.l2_w, ff.l2_b, C, I, stream_);
+    };
+    auto reg_ax = [&](const BiasedAxialAttnWeights& ax, int HD, int d_pair) {
+        axial_cache_.add(ax.to_q_w, ax.to_k_w, ax.to_v_w, ax.to_g_w, HD, d_pair, stream_);
+    };
+    int hd_tmpl = cfg_.n_head_templ * cfg_.d_hidden_templ;
+    int hd_pair = cfg_.n_head_pair * cfg_.d_hidden;
+    for (int b = 0; b < 2; ++b) {
+        reg_ax(w_.tmpl_blocks[b].row_attn, hd_tmpl, cfg_.d_templ);
+        reg_ax(w_.tmpl_blocks[b].col_attn, hd_tmpl, cfg_.d_templ);
+        reg_ff(w_.tmpl_blocks[b].ff, cfg_.d_templ, 2 * cfg_.d_templ);
+    }
+    for (const auto& eb : w_.extra_blocks) {
+        reg_ax(eb.p2p.row_attn, hd_pair, cfg_.d_pair);
+        reg_ax(eb.p2p.col_attn, hd_pair, cfg_.d_pair);
+        reg_ff(eb.p2p.ff, cfg_.d_pair, 2 * cfg_.d_pair);
+    }
+    for (const auto& mb : w_.main_blocks) {
+        reg_ax(mb.p2p.row_attn, hd_pair, cfg_.d_pair);
+        reg_ax(mb.p2p.col_attn, hd_pair, cfg_.d_pair);
+        reg_ff(mb.p2p.ff, cfg_.d_pair, 2 * cfg_.d_pair);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
 void RFdiffAbEngine::set_fast_mode(bool enabled) {
     if (enabled && !slab_.has_bf16()) {
         slab_.build_bf16_shadow(stream_);
         shadow_ = BF16Shadow{slab_.raw_f32_base(), slab_.raw_f32_count(), slab_.raw_bf16_base()};
+    }
+    if (enabled) {
+        ensure_fused_caches();
     }
     if (fast_mode_ != enabled) {
         destroy_graph();
@@ -874,6 +905,8 @@ void RFdiffAbEngine::set_fast_mode(bool enabled) {
 
 void RFdiffAbEngine::load_weights(const std::string& cudw_path, const RFdiffConfig& cfg, bool fast_mode) {
     destroy_graph();
+    trans_cache_.clear();
+    axial_cache_.clear();
     ws_L_ = 0;
     cfg_ = cfg;
     slab_.load(cudw_path, stream_);
@@ -951,6 +984,9 @@ void RFdiffAbEngine::load_weights(const std::string& cudw_path, const RFdiffConf
     w_.aa_proj_b = slab_.f32("aa_pred.proj.bias");
     w_.lddt_proj_w = slab_.f32("lddt_pred.proj.weight");
     w_.lddt_proj_b = slab_.f32("lddt_pred.proj.bias");
+    if (fast_mode_) {
+        ensure_fused_caches();
+    }
 }
 
 void RFdiffAbEngine::ensure_workspace(int L) {
@@ -1018,15 +1054,15 @@ void RFdiffAbEngine::run_pair_str_to_pair(float* d_pair, const float* d_rbf,
         ArenaScope s1(scratch);
         run_biased_axial_attn_add_f32(cublas_, stream_, d_pair, rbf_proj, w.row_attn,
                                       L, C_pair, C_pair, n_head, C_hidden, true, scratch,
-                                      /*sqrt_l_norm=*/true, /*transpose_out_ni=*/true, bf16);
+                                      /*sqrt_l_norm=*/true, /*transpose_out_ni=*/true, bf16, opt_axial_cache());
     }
     {
         ArenaScope s2(scratch);
         run_biased_axial_attn_add_f32(cublas_, stream_, d_pair, rbf_proj, w.col_attn,
                                       L, C_pair, C_pair, n_head, C_hidden, false, scratch,
-                                      /*sqrt_l_norm=*/true, /*transpose_out_ni=*/true, bf16);
+                                      /*sqrt_l_norm=*/true, /*transpose_out_ni=*/true, bf16, opt_axial_cache());
     }
-    run_ffn_add_arena(cublas_, stream_, d_pair, w.ff, LL, C_pair, 2 * C_pair, scratch, bf16);
+    run_ffn_add_arena(cublas_, stream_, d_pair, w.ff, LL, C_pair, 2 * C_pair, scratch, bf16, opt_trans_cache());
 }
 
 void RFdiffAbEngine::run_str2str(const float* d_msa, const float* d_pair,
@@ -1126,8 +1162,10 @@ void RFdiffAbEngine::run_str2str(const float* d_msa, const float* d_pair,
     }
 
     int32_t* d_dst_off = scratch.alloc<int32_t>(L + 1);
-    int32_t* d_dst_eid = scratch.alloc<int32_t>(E);
-    {
+    int32_t* d_dst_eid = scratch.alloc<int32_t>(std::max(E, 1));
+    if (top_k <= 0 || top_k >= L - 1) {
+        build_full_graph_dst_csr(L, d_dst_off, d_dst_eid, stream_);
+    } else {
         ArenaScope csr_s(scratch);
         build_dst_csr(d_dst, L, E, d_dst_off, d_dst_eid, scratch, stream_);
     }

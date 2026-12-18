@@ -265,21 +265,24 @@ __global__ void embed_seq_kernel(const int32_t* __restrict__ S,
                                  const float* __restrict__ W_s,
                                  float* __restrict__ h_S,
                                  int B, int L, int H) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * L * H) return;
-    int c = idx % H;
-    int bi = idx / H;
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(B) * L * H;
+    if (idx >= total) return;
+    int c = static_cast<int>(idx % H);
+    size_t bi = idx / H;
     int aa = S[bi];
-    h_S[idx] = W_s[aa * H + c];
+    if (aa < 0 || aa >= 21) aa = 20;
+    h_S[idx] = W_s[static_cast<size_t>(aa) * H + c];
 }
 
 // Broadcast encoder h_V_enc [L, H] to [B, L, H]
 __global__ void broadcast_hV_kernel(const float* __restrict__ h_V_enc,
                                     float* __restrict__ h_V_batched,
                                     int B, int L, int H) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * L * H) return;
-    int rem = idx % (L * H);
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(B) * L * H;
+    if (idx >= total) return;
+    size_t rem = idx % (static_cast<size_t>(L) * H);
     h_V_batched[idx] = h_V_enc[rem];
 }
 
@@ -287,8 +290,8 @@ __global__ void broadcast_hV_kernel(const float* __restrict__ h_V_enc,
 __global__ void broadcast_mask_kernel(const float* __restrict__ mask,
                                       float* __restrict__ mask_batched,
                                       int B, int L) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * L) return;
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<size_t>(B) * L) return;
     mask_batched[idx] = mask[idx % L];
 }
 
@@ -307,27 +310,27 @@ __global__ void gather_dec_parallel_hEV_kernel(
     const int32_t* __restrict__ rank,    // [B, L]
     float* __restrict__ h_EV,            // [B*L*K, 4*H]
     int B, int L, int K, int H) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = B * L * K * H;
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(B) * L * K * H;
     if (idx >= total) return;
-    int c = idx % H;
-    int blk = idx / H;
-    int k = blk % K;
-    int bi = blk / K;
-    int i = bi % L;
-    int b = bi / L;
+    int c = static_cast<int>(idx % H);
+    size_t blk = idx / H;
+    int k = static_cast<int>(blk % K);
+    size_t bi = blk / K;
+    int i = static_cast<int>(bi % L);
+    size_t b = bi / L;
 
-    int edge = i * K + k;
+    size_t edge = static_cast<size_t>(i) * K + k;
     int j = E_idx[edge];
     float mi = mask[i];
     float mbw = (rank[b * L + j] < rank[b * L + i]) ? mi : 0.0f;
     float mfw = mi - mbw;
 
-    float* dst = h_EV + static_cast<size_t>(blk) * (4 * H);
+    float* dst = h_EV + blk * (4 * H);
     dst[c] = h_V[(b * L + i) * H + c];
     dst[H + c] = mi * h_E[edge * H + c];
     dst[2 * H + c] = mbw * h_S[(b * L + j) * H + c];
-    dst[3 * H + c] = mbw * h_V[(b * L + j) * H + c] + mfw * h_V_enc[j * H + c];
+    dst[3 * H + c] = mbw * h_V[(b * L + j) * H + c] + mfw * h_V_enc[static_cast<size_t>(j) * H + c];
 }
 
 // Log-softmax over last dim V=21
@@ -485,6 +488,107 @@ __global__ void sample_step_kernel(
     for (int c = 0; c < H; ++c) {
         hs_dst[c] = ws_row[c];
     }
+}
+
+// Initialize fixed positions across all B batch elements: S_out[b, i] = S_true[i], h_S[b, i, :] = W_s[S_true[i], :].
+__global__ void init_fixed_state_kernel(const int32_t* __restrict__ S_true_1d,
+                                        const uint8_t* __restrict__ is_fixed,
+                                        const float* __restrict__ W_s,
+                                        int32_t* __restrict__ S_out,
+                                        float* __restrict__ h_S,
+                                        int B, int L, int H) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(B) * L * H;
+    if (idx >= total) return;
+    int c = static_cast<int>(idx % H);
+    size_t bl = idx / H;
+    int pos = static_cast<int>(bl % L);
+    if (!is_fixed[pos]) return;
+    int aa = S_true_1d[pos];
+    if (aa < 0 || aa >= 21) aa = 20;
+    if (c == 0) S_out[bl] = aa;
+    h_S[idx] = W_s[static_cast<size_t>(aa) * H + c];
+}
+
+// Accumulate state s weighted logits: logits_accum[b, v] += scale * logits_s[b, v]
+__global__ void accum_weighted_logits_kernel(const float* __restrict__ logits_s,
+                                             float* __restrict__ logits_accum,
+                                             float scale, int B) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * 21) return;
+    logits_accum[idx] += scale * logits_s[idx];
+}
+
+// Sample shared token for tied group g across B sequences from combined temperature-scaled logits_accum.
+__global__ void multistate_choose_token_kernel(const float* __restrict__ logits_accum, // [B, 21]
+                                               const float* __restrict__ omit_AAs,     // [21]
+                                               const float* __restrict__ bias_AAs,     // [21]
+                                               const float* __restrict__ uniforms,     // [B, G] or nullptr
+                                               int32_t* __restrict__ out_chosen,       // [B]
+                                               int32_t* __restrict__ out_group_tokens, // [B, G]
+                                               float* __restrict__ out_group_probs,    // [B, G, 21]
+                                               float inv_temp, bool greedy, int g, int B, int G) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    const float* lg = logits_accum + b * 21;
+    float scaled[21];
+    float max_v = -FLT_MAX;
+    int argmax_v = 0;
+    #pragma unroll
+    for (int v = 0; v < 21; ++v) {
+        float val = lg[v] - omit_AAs[v] * 1e8f + bias_AAs[v] * inv_temp;
+        scaled[v] = val;
+        if (val > max_v) {
+            max_v = val;
+            argmax_v = v;
+        }
+    }
+    float probs[21];
+    float sum_p = 0.0f;
+    #pragma unroll
+    for (int v = 0; v < 21; ++v) {
+        probs[v] = expf(scaled[v] - max_v);
+        sum_p += probs[v];
+    }
+    float inv_s = 1.0f / sum_p;
+    #pragma unroll
+    for (int v = 0; v < 21; ++v) probs[v] *= inv_s;
+
+    int chosen = argmax_v;
+    if (!greedy && uniforms != nullptr) {
+        float u = uniforms[b * G + g];
+        float cdf = 0.0f;
+        chosen = 20;
+        for (int v = 0; v < 21; ++v) {
+            cdf += probs[v];
+            if (u < cdf) {
+                chosen = v;
+                break;
+            }
+        }
+    }
+    out_chosen[b] = chosen;
+    out_group_tokens[b * G + g] = chosen;
+    float* p_dst = out_group_probs + (b * G + g) * 21;
+    #pragma unroll
+    for (int v = 0; v < 21; ++v) p_dst[v] = probs[v];
+}
+
+// Scatter shared chosen token & W_s embedding into state s at decoding_order[b, t_].
+__global__ void scatter_chosen_token_kernel(const int32_t* __restrict__ chosen,
+                                            const int32_t* __restrict__ decoding_order,
+                                            const float* __restrict__ W_s,
+                                            int32_t* __restrict__ S_out,
+                                            float* __restrict__ h_S,
+                                            int t_, int B, int L, int H) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * H) return;
+    int b = idx / H;
+    int c = idx % H;
+    int pos = decoding_order[b * L + t_];
+    int aa = chosen[b];
+    if (c == 0) S_out[b * L + pos] = aa;
+    h_S[(b * L + pos) * H + c] = W_s[aa * H + c];
 }
 
 void run_linear_f32(cublasHandle_t cublas, cudaStream_t stream,
@@ -919,6 +1023,366 @@ void ProteinMPNNEngine::sample_batched(int B,
         CUDA_CHECK(cudaMemcpyAsync(out_logits_host, d_all_logits, BL * 21 * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+MultistateResult ProteinMPNNEngine::sample_multistate(
+    int B,
+    const std::vector<MultistateBackbone>& states,
+    const std::vector<std::vector<int32_t>>& tied_groups,
+    const MpnnSampleOptions& opts,
+    const int32_t* group_order_host,
+    const float* uniforms_host) {
+    int num_states = static_cast<int>(states.size());
+    int G = static_cast<int>(tied_groups.size());
+    int H = cfg_.hidden_dim;
+    int n_dec = cfg_.num_decoder_layers;
+    if (B <= 0 || num_states <= 0) {
+        throw std::invalid_argument("sample_multistate requires B > 0 and num_states > 0");
+    }
+    for (int g = 0; g < G; ++g) {
+        if (static_cast<int>(tied_groups[g].size()) != num_states) {
+            throw std::invalid_argument("Each tied_group must have length == states.size()");
+        }
+        for (int s = 0; s < num_states; ++s) {
+            int pos = tied_groups[g][s];
+            if (pos < 0 || pos >= states[s].L) {
+                throw std::out_of_range("tied_groups position out of bounds for state " + std::to_string(s));
+            }
+        }
+    }
+    for (int s = 0; s < num_states; ++s) {
+        if (states[s].L <= 0) throw std::invalid_argument("State length L must be > 0");
+        for (int i = 0; i < states[s].L; ++i) {
+            if (states[s].S_true[i] < 0 || states[s].S_true[i] >= 21) {
+                throw std::out_of_range("S_true value out of [0, 20] in state " + std::to_string(s));
+            }
+        }
+    }
+    if (group_order_host && G > 0) {
+        std::vector<uint8_t> seen(G);
+        for (int b = 0; b < B; ++b) {
+            std::fill(seen.begin(), seen.end(), 0);
+            for (int g = 0; g < G; ++g) {
+                int gid = group_order_host[static_cast<size_t>(b) * G + g];
+                if (gid < 0 || gid >= G || seen[gid]) {
+                    throw std::invalid_argument("group_order_host must be a valid permutation of [0, G-1]");
+                }
+                seen[gid] = 1;
+            }
+        }
+    }
+
+    // Filter out any tied group where any state has missing backbone coordinates (mask == 0),
+    // treating those positions as fixed (S_true) matching upstream tied_sample chain_mask *= mask!
+    std::vector<int> active_orig_gids;
+    std::vector<std::vector<int32_t>> active_groups;
+    std::vector<uint8_t> is_active_gid(G, 0);
+    active_orig_gids.reserve(G);
+    active_groups.reserve(G);
+    for (int g = 0; g < G; ++g) {
+        bool all_valid = true;
+        for (int s = 0; s < num_states; ++s) {
+            if (states[s].mask[tied_groups[g][s]] <= 0.5f) {
+                all_valid = false;
+                break;
+            }
+        }
+        if (all_valid) {
+            is_active_gid[g] = 1;
+            active_orig_gids.push_back(g);
+            active_groups.push_back(tied_groups[g]);
+        }
+    }
+    int G_act = static_cast<int>(active_groups.size());
+    // Map original group_order -> compacted active group order [B * G_act]
+    std::vector<int32_t> orig_to_act(G, -1);
+    for (int ag = 0; ag < G_act; ++ag) orig_to_act[active_orig_gids[ag]] = ag;
+    std::vector<int32_t> act_order(static_cast<size_t>(B) * std::max(G_act, 1), 0);
+    std::vector<float> act_uniforms;
+    if (uniforms_host && G_act > 0) act_uniforms.resize(static_cast<size_t>(B) * G_act);
+    for (int b = 0; b < B; ++b) {
+        int dst_i = 0;
+        for (int g = 0; g < G; ++g) {
+            int gid = group_order_host ? group_order_host[static_cast<size_t>(b) * G + g] : g;
+            if (!is_active_gid[gid]) continue;
+            act_order[static_cast<size_t>(b) * G_act + dst_i] = orig_to_act[gid];
+            if (uniforms_host) act_uniforms[static_cast<size_t>(b) * G_act + dst_i] = uniforms_host[static_cast<size_t>(b) * G + g];
+            ++dst_i;
+        }
+    }
+
+    struct OwnedState {
+        int L = 0, K = 0, n_fixed = 0;
+        float weight = 1.0f;
+        float* d_hV_enc = nullptr;
+        float* d_hE_enc = nullptr;
+        int32_t* d_E_idx = nullptr;
+        float* d_mask = nullptr;
+        int32_t* d_S_true = nullptr;
+        uint8_t* d_is_fixed = nullptr;
+        int32_t* d_S_out = nullptr;
+        int32_t* d_order = nullptr;
+        int32_t* d_rank = nullptr;
+        float* d_hS = nullptr;
+        std::vector<float*> d_hV_stack;
+        std::vector<int32_t> h_order; // [B * L]
+        ~OwnedState() {
+            if (d_hV_enc) cudaFree(d_hV_enc);
+            if (d_hE_enc) cudaFree(d_hE_enc);
+            if (d_E_idx) cudaFree(d_E_idx);
+            if (d_mask) cudaFree(d_mask);
+            if (d_S_true) cudaFree(d_S_true);
+            if (d_is_fixed) cudaFree(d_is_fixed);
+            if (d_S_out) cudaFree(d_S_out);
+            if (d_order) cudaFree(d_order);
+            if (d_rank) cudaFree(d_rank);
+            if (d_hS) cudaFree(d_hS);
+            for (float* p : d_hV_stack) if (p) cudaFree(p);
+        }
+    };
+
+    std::vector<OwnedState> owned(num_states);
+    int max_K = 0;
+    for (int s = 0; s < num_states; ++s) {
+        const auto& st = states[s];
+        if (st.L <= 0) throw std::invalid_argument("State length L must be > 0");
+        encode_backbone(st.L, st.X, st.mask, st.residue_idx, st.chain_labels);
+
+        auto& os = owned[s];
+        os.L = st.L;
+        os.K = enc_state_.K;
+        os.weight = st.weight;
+        max_K = std::max(max_K, os.K);
+        size_t L = static_cast<size_t>(os.L);
+        size_t BL = static_cast<size_t>(B) * L;
+
+        CUDA_CHECK(cudaMalloc(&os.d_hV_enc, L * H * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&os.d_hE_enc, L * os.K * H * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&os.d_E_idx, L * os.K * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&os.d_mask, L * sizeof(float)));
+        CUDA_CHECK(cudaMemcpyAsync(os.d_hV_enc, d_enc_h_V_, L * H * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(os.d_hE_enc, d_enc_h_E_, L * os.K * H * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(os.d_E_idx, d_enc_E_idx_, L * os.K * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(os.d_mask, d_enc_mask_, L * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+
+        std::vector<uint8_t> h_is_fixed(os.L, 1);
+        for (int ag = 0; ag < G_act; ++ag) {
+            int pos = active_groups[ag][s];
+            if (h_is_fixed[pos] == 0) {
+                throw std::invalid_argument("Duplicate residue in tied_groups for state " + std::to_string(s));
+            }
+            h_is_fixed[pos] = 0;
+        }
+        std::vector<int32_t> fixed_positions;
+        fixed_positions.reserve(os.L);
+        for (int i = 0; i < os.L; ++i) {
+            if (h_is_fixed[i]) fixed_positions.push_back(i);
+        }
+        os.n_fixed = static_cast<int>(fixed_positions.size());
+
+        // Build per-batch decoding order: [fixed_positions..., active_groups[act_order[b, 0..G_act-1]][s]]
+        os.h_order.resize(BL);
+        for (int b = 0; b < B; ++b) {
+            int32_t* dst = os.h_order.data() + static_cast<size_t>(b) * os.L;
+            for (int i = 0; i < os.n_fixed; ++i) dst[i] = fixed_positions[i];
+            for (int ag = 0; ag < G_act; ++ag) {
+                int aid = act_order[static_cast<size_t>(b) * G_act + ag];
+                dst[os.n_fixed + ag] = active_groups[aid][s];
+            }
+        }
+
+        CUDA_CHECK(cudaMalloc(&os.d_S_true, L * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&os.d_is_fixed, L * sizeof(uint8_t)));
+        CUDA_CHECK(cudaMalloc(&os.d_S_out, BL * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&os.d_order, BL * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&os.d_rank, BL * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&os.d_hS, BL * H * sizeof(float)));
+        os.d_hV_stack.resize(n_dec + 1, nullptr);
+        for (int l = 0; l <= n_dec; ++l) {
+            CUDA_CHECK(cudaMalloc(&os.d_hV_stack[l], BL * H * sizeof(float)));
+        }
+
+        CUDA_CHECK(cudaMemcpyAsync(os.d_S_true, st.S_true, L * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(os.d_is_fixed, h_is_fixed.data(), L * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(os.d_order, os.h_order.data(), BL * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemsetAsync(os.d_S_out, 0, BL * sizeof(int32_t), stream_));
+        CUDA_CHECK(cudaMemsetAsync(os.d_hS, 0, BL * H * sizeof(float), stream_));
+
+        compute_rank_kernel<<<(BL + 255) / 256, 256, 0, stream_>>>(os.d_order, os.d_rank, B, os.L);
+        broadcast_hV_kernel<<<(BL * H + 255) / 256, 256, 0, stream_>>>(os.d_hV_enc, os.d_hV_stack[0], B, os.L, H);
+        for (int l = 1; l <= n_dec; ++l) {
+            CUDA_CHECK(cudaMemsetAsync(os.d_hV_stack[l], 0, BL * H * sizeof(float), stream_));
+        }
+        init_fixed_state_kernel<<<(BL * H + 255) / 256, 256, 0, stream_>>>(
+            os.d_S_true, os.d_is_fixed, w_.W_s_w, os.d_S_out, os.d_hS, B, os.L, H);
+    }
+
+    // Shared step scratch in dec_arena_
+    int max_L = 1;
+    for (int s = 0; s < num_states; ++s) max_L = std::max(max_L, owned[s].L);
+    ensure_dec_capacity(B, max_L, std::max(max_K, 1));
+    dec_arena_.reset();
+
+    int max_BK = B * std::max(max_K, 1);
+    float* d_hEV_t = dec_arena_.alloc<float>(static_cast<size_t>(max_BK) * 4 * H);
+    float* d_msg1 = dec_arena_.alloc<float>(static_cast<size_t>(max_BK) * H);
+    float* d_msg2 = dec_arena_.alloc<float>(static_cast<size_t>(max_BK) * H);
+    float* d_hV_t = dec_arena_.alloc<float>(static_cast<size_t>(B) * H);
+    float* d_hV_tmp = dec_arena_.alloc<float>(static_cast<size_t>(B) * H);
+    float* d_hV_new = dec_arena_.alloc<float>(static_cast<size_t>(B) * H);
+    float* d_dh = dec_arena_.alloc<float>(static_cast<size_t>(B) * H);
+    float* d_ff = dec_arena_.alloc<float>(static_cast<size_t>(B) * 4 * H);
+    float* d_mask_t = dec_arena_.alloc<float>(B);
+    float* d_logits_s = dec_arena_.alloc<float>(static_cast<size_t>(B) * 21);
+    float* d_logits_acc = dec_arena_.alloc<float>(static_cast<size_t>(B) * 21);
+    float* d_omit = dec_arena_.alloc<float>(21);
+    float* d_bias = dec_arena_.alloc<float>(21);
+    int32_t* d_chosen = dec_arena_.alloc<int32_t>(B);
+    size_t BG_act = static_cast<size_t>(B) * std::max(G_act, 1);
+    int32_t* d_group_tokens = dec_arena_.alloc<int32_t>(BG_act);
+    float* d_group_probs = dec_arena_.alloc<float>(BG_act * 21);
+    float* d_uniforms = (!act_uniforms.empty()) ? dec_arena_.alloc<float>(BG_act) : nullptr;
+
+    CUDA_CHECK(cudaMemcpyAsync(d_omit, opts.omit_AAs, 21 * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(d_bias, opts.bias_AAs, 21 * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    if (d_uniforms) {
+        CUDA_CHECK(cudaMemcpyAsync(d_uniforms, act_uniforms.data(), static_cast<size_t>(B) * G_act * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    }
+
+    float inv_scale = 1.0f / cfg_.scale;
+    float inv_temp = 1.0f / std::max(opts.temperature, 1e-8f);
+    bool use_greedy = opts.greedy || (uniforms_host == nullptr);
+
+    for (int ag = 0; ag < G_act; ++ag) {
+        CUDA_CHECK(cudaMemsetAsync(d_logits_acc, 0, static_cast<size_t>(B) * 21 * sizeof(float), stream_));
+        for (int s = 0; s < num_states; ++s) {
+            auto& os = owned[s];
+            int t_ = os.n_fixed + ag;
+            int BK = B * os.K;
+            for (int l = 0; l < n_dec; ++l) {
+                const auto& d = w_.dec[l];
+                gather_dec_step_hEV_kernel<<<(BK * H + 255) / 256, 256, 0, stream_>>>(
+                    os.d_hV_stack[l], os.d_hV_enc, os.d_hE_enc, os.d_hS, os.d_E_idx, os.d_mask,
+                    os.d_order, os.d_rank, d_hEV_t, d_hV_t, d_mask_t, t_, B, os.L, os.K, H);
+
+                run_linear_f32(cublas_, stream_, d_hEV_t, d.W1_w, d.W1_b, d_msg1, BK, H, 4 * H, true);
+                run_linear_f32(cublas_, stream_, d_msg1, d.W2_w, d.W2_b, d_msg2, BK, H, H, true);
+                run_linear_f32(cublas_, stream_, d_msg2, d.W3_w, d.W3_b, d_msg1, BK, H, H, false);
+
+                sum_messages_kernel<<<(B * H + 255) / 256, 256, 0, stream_>>>(
+                    d_msg1, nullptr, d_dh, B, os.K, H, inv_scale);
+                launch_residual_layernorm_f32(d_hV_t, d_dh, d.norm1_w, d.norm1_b, nullptr, d_hV_tmp, B, H, kLnEps, stream_);
+
+                run_ffn_residual_ln_f32(cublas_, stream_, d_hV_tmp,
+                                        d.dense_in_w, d.dense_in_b, d.dense_out_w, d.dense_out_b,
+                                        d.norm2_w, d.norm2_b, d_mask_t,
+                                        d_ff, d_dh, d_hV_new, B, H);
+
+                scatter_hV_step_kernel<<<(B * H + 255) / 256, 256, 0, stream_>>>(
+                    d_hV_new, os.d_order, os.d_hV_stack[l + 1], t_, B, os.L, H);
+            }
+
+            run_linear_f32(cublas_, stream_, d_hV_new, w_.W_out_w, w_.W_out_b, d_logits_s, B, 21, H, false);
+            float state_scale = (os.weight * inv_temp) / static_cast<float>(num_states);
+            accum_weighted_logits_kernel<<<(B * 21 + 255) / 256, 256, 0, stream_>>>(
+                d_logits_s, d_logits_acc, state_scale, B);
+        }
+
+        multistate_choose_token_kernel<<<(B + 255) / 256, 256, 0, stream_>>>(
+            d_logits_acc, d_omit, d_bias, d_uniforms,
+            d_chosen, d_group_tokens, d_group_probs,
+            inv_temp, use_greedy, ag, B, G_act);
+
+        for (int s = 0; s < num_states; ++s) {
+            auto& os = owned[s];
+            int t_ = os.n_fixed + ag;
+            scatter_chosen_token_kernel<<<(B * H + 255) / 256, 256, 0, stream_>>>(
+                d_chosen, os.d_order, w_.W_s_w, os.d_S_out, os.d_hS, t_, B, os.L, H);
+        }
+    }
+
+    MultistateResult res;
+    res.B = B;
+    res.G = G;
+    res.num_states = num_states;
+    res.group_tokens.assign(static_cast<size_t>(B) * G, 0);
+    res.group_probs.assign(static_cast<size_t>(B) * G * 21, 0.0f);
+    res.state_S.resize(num_states);
+    res.state_scores.assign(num_states, std::vector<float>(B, 0.0f));
+    res.combined_scores.assign(B, 0.0f);
+
+    std::vector<int32_t> h_act_tokens(static_cast<size_t>(B) * G_act);
+    std::vector<float> h_act_probs(static_cast<size_t>(B) * G_act * 21);
+    if (G_act > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(h_act_tokens.data(), d_group_tokens, h_act_tokens.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(h_act_probs.data(), d_group_probs, h_act_probs.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+    }
+    for (int s = 0; s < num_states; ++s) {
+        size_t BL = static_cast<size_t>(B) * owned[s].L;
+        res.state_S[s].resize(BL);
+        CUDA_CHECK(cudaMemcpyAsync(res.state_S[s].data(), owned[s].d_S_out, BL * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    // Unpack active-group outputs back to original G order (fixed/masked groups retain S_true)
+    for (int b = 0; b < B; ++b) {
+        int act_step = 0;
+        for (int g = 0; g < G; ++g) {
+            int gid = group_order_host ? group_order_host[static_cast<size_t>(b) * G + g] : g;
+            if (!is_active_gid[gid]) {
+                res.group_tokens[static_cast<size_t>(b) * G + g] = states[0].S_true[tied_groups[gid][0]];
+            } else {
+                res.group_tokens[static_cast<size_t>(b) * G + g] = h_act_tokens[static_cast<size_t>(b) * G_act + act_step];
+                const float* psrc = h_act_probs.data() + (static_cast<size_t>(b) * G_act + act_step) * 21;
+                float* pdst = res.group_probs.data() + (static_cast<size_t>(b) * G + g) * 21;
+                for (int v = 0; v < 21; ++v) pdst[v] = psrc[v];
+                ++act_step;
+            }
+        }
+    }
+
+    // Score each sampled sequence on every state using parallel forward_log_probs (exact Kuhlman-Lab NLL)
+    float sum_w = 0.0f;
+    for (int s = 0; s < num_states; ++s) sum_w += owned[s].weight;
+    if (sum_w <= 0.0f) sum_w = static_cast<float>(num_states);
+
+    for (int s = 0; s < num_states; ++s) {
+        const auto& st = states[s];
+        auto& os = owned[s];
+        // Re-populate engine's active encoded buffers from owned[s] (zero re-encode!)
+        ensure_enc_capacity(os.L, os.K);
+        size_t L = static_cast<size_t>(os.L);
+        CUDA_CHECK(cudaMemcpyAsync(d_enc_h_V_, os.d_hV_enc, L * H * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_enc_h_E_, os.d_hE_enc, L * os.K * H * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_enc_E_idx_, os.d_E_idx, L * os.K * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_enc_mask_, os.d_mask, L * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+        enc_state_.L = os.L;
+        enc_state_.K = os.K;
+        enc_state_.d_h_V = d_enc_h_V_;
+        enc_state_.d_h_E = d_enc_h_E_;
+        enc_state_.d_E_idx = d_enc_E_idx_;
+        enc_state_.d_mask = d_enc_mask_;
+
+        std::vector<float> lp(static_cast<size_t>(B) * os.L * 21);
+        forward_log_probs(B, res.state_S[s].data(), os.h_order.data(), lp.data());
+
+        for (int b = 0; b < B; ++b) {
+            double nll_sum = 0.0;
+            int cnt = 0;
+            for (int g = 0; g < G; ++g) {
+                int pos = tied_groups[g][s];
+                if (st.mask[pos] > 0.5f) {
+                    int aa = res.state_S[s][static_cast<size_t>(b) * os.L + pos];
+                    nll_sum -= static_cast<double>(lp[(static_cast<size_t>(b) * os.L + pos) * 21 + aa]);
+                    ++cnt;
+                }
+            }
+            float sc = cnt > 0 ? static_cast<float>(nll_sum / cnt) : 0.0f;
+            res.state_scores[s][b] = sc;
+            res.combined_scores[b] += (os.weight / sum_w) * sc;
+        }
+    }
+    return res;
 }
 
 } // namespace mpnn

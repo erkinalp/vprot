@@ -278,6 +278,7 @@ def main():
             "--M", str(M), "--N", str(N), "--S", str(S_msa),
             "--recycles", str(args.recycles),
             "--sigma", str(args.sigma),
+            "--exact",
         ],
         check=True, capture_output=True, text=True,
     )
@@ -354,6 +355,7 @@ def main():
                 "--fixture", str(work_dir),
                 "--M", str(M), "--N", str(N), "--S", str(S_msa),
                 "--recycles", str(args.recycles), "--steps", "50",
+                "--exact",
             ],
             check=True, capture_output=True, text=True,
         )

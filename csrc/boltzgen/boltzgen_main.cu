@@ -254,7 +254,7 @@ int run_verify(int argc, char** argv) {
     int M = 0, N = 0, S_msa = 1, recycles = 3, batch_verify = 0;
     float sigma = 16.0f;
     bool test_graph = true;
-    bool fast_mode = false;
+    bool fast_mode = true;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--weights") weights = require_arg(i, argc, argv, a);
@@ -366,7 +366,7 @@ int run_bench(int argc, char** argv) {
     std::string weights, fixture_dir;
     int M = 0, N = 0, S_msa = 1, recycles = 3, steps = 50, batch_size = 1;
     bool use_graph = true;
-    bool fast_mode = false;
+    bool fast_mode = true;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--weights") weights = require_arg(i, argc, argv, a);
@@ -430,7 +430,7 @@ int run_sample(int argc, char** argv) {
     int M = 0, N = 0, S_msa = 1, recycles = 3, steps = 500, num_designs = 4, batch_size = 4;
     uint64_t seed = 42;
     bool use_graph = true;
-    bool fast_mode = false;
+    bool fast_mode = true;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--weights") weights = require_arg(i, argc, argv, a);
@@ -505,7 +505,7 @@ int run_all(int argc, char** argv) {
     bool greedy = false;
     uint64_t seed = 42;
     bool use_graph = true;
-    bool fast_mode = false;
+    bool fast_mode = true;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -713,7 +713,7 @@ int main(int argc, char** argv) {
         fprintf(stderr,
                 "cudesign-boltzgen: Native C++/CUDA BoltzGen-1 all-atom Pairformer + EDM + BoltzIF engine\n"
                 "Subcommands:\n"
-                "  verify   Verify stage-by-stage strict FP32 parity (+ optional --batch-verify B)\n"
+                "  verify   Verify stage-by-stage parity (default: --fast; pass --exact for strict FP32)\n"
                 "  bench    Benchmark trunk + batched CUDA-Graphed EDM sampling latency & VRAM\n"
                 "  sample   Generate batched all-atom coordinate trajectories on resident trunk\n"
                 "  run-all  Resident 2-stage BoltzGen-1 (batched EDM) -> BoltzIF inverse folding pipeline\n");

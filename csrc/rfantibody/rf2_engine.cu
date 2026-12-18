@@ -1,4 +1,5 @@
 #include "rf2_engine.cuh"
+#include "op_profiler.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -528,10 +529,54 @@ void RF2AbEngine::destroy_graph() {
     graph_scratch_base_ = nullptr;
 }
 
+void RF2AbEngine::ensure_fused_caches() {
+    if ((!trimul_cache_.empty() && !trans_cache_.empty() && !axial_cache_.empty()) || w_.main_blocks.empty()) return;
+    auto reg_tm = [&](const TriMulWeights& tm, int C_in, int C_hid) {
+        trimul_cache_.add_rf(tm.left_proj_w, tm.right_proj_w, tm.left_gate_w, tm.right_gate_w,
+                             tm.gate_w, tm.out_proj_w,
+                             tm.left_proj_b, tm.right_proj_b, tm.left_gate_b, tm.right_gate_b,
+                             tm.gate_b, tm.out_proj_b, C_in, C_hid, stream_);
+    };
+    auto reg_ff = [&](const FFNWeights& ff, int C, int I) {
+        trans_cache_.add_relu(ff.l1_w, ff.l1_b, ff.l2_w, ff.l2_b, C, I, stream_);
+    };
+    auto reg_ax = [&](const BiasedAxialAttnWeights& ax, int HD, int d_pair) {
+        axial_cache_.add(ax.to_q_w, ax.to_k_w, ax.to_v_w, ax.to_g_w, HD, d_pair, stream_);
+    };
+    int hd_tmpl = cfg_.n_head_templ * cfg_.d_hidden_templ;
+    int hd_pair = cfg_.n_head_pair * cfg_.d_hidden;
+    for (int b = 0; b < 2; ++b) {
+        reg_tm(w_.tmpl_blocks[b].tri_out, cfg_.d_templ, cfg_.d_hidden_templ);
+        reg_tm(w_.tmpl_blocks[b].tri_in, cfg_.d_templ, cfg_.d_hidden_templ);
+        reg_ax(w_.tmpl_blocks[b].row_attn, hd_tmpl, cfg_.d_templ);
+        reg_ax(w_.tmpl_blocks[b].col_attn, hd_tmpl, cfg_.d_templ);
+        reg_ff(w_.tmpl_blocks[b].ff, cfg_.d_templ, 2 * cfg_.d_templ);
+    }
+    for (const auto& eb : w_.extra_blocks) {
+        reg_tm(eb.p2p.tri_out, cfg_.d_pair, cfg_.d_hidden);
+        reg_tm(eb.p2p.tri_in, cfg_.d_pair, cfg_.d_hidden);
+        reg_ax(eb.p2p.row_attn, hd_pair, cfg_.d_pair);
+        reg_ax(eb.p2p.col_attn, hd_pair, cfg_.d_pair);
+        reg_ff(eb.p2p.ff, cfg_.d_pair, 2 * cfg_.d_pair);
+    }
+    for (const auto& mb : w_.main_blocks) {
+        reg_tm(mb.p2p.tri_out, cfg_.d_pair, cfg_.d_hidden);
+        reg_tm(mb.p2p.tri_in, cfg_.d_pair, cfg_.d_hidden);
+        reg_ax(mb.p2p.row_attn, hd_pair, cfg_.d_pair);
+        reg_ax(mb.p2p.col_attn, hd_pair, cfg_.d_pair);
+        reg_ff(mb.p2p.ff, cfg_.d_pair, 2 * cfg_.d_pair);
+    }
+    reg_ff(w_.str_refiner.ff_edge, cfg_.se3_topk.edge_dim, 2 * cfg_.se3_topk.edge_dim);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
 void RF2AbEngine::set_fast_mode(bool enabled) {
     if (enabled && !slab_.has_bf16()) {
         slab_.build_bf16_shadow(stream_);
         shadow_ = BF16Shadow{slab_.raw_f32_base(), slab_.raw_f32_count(), slab_.raw_bf16_base()};
+    }
+    if (enabled) {
+        ensure_fused_caches();
     }
     if (fast_mode_ != enabled) {
         destroy_graph();
@@ -542,6 +587,9 @@ void RF2AbEngine::set_fast_mode(bool enabled) {
 
 void RF2AbEngine::load_weights(const std::string& cudw_path, const RF2Config& cfg, bool fast_mode) {
     destroy_graph();
+    trimul_cache_.clear();
+    trans_cache_.clear();
+    axial_cache_.clear();
     ws_L_ = 0;
     cfg_ = cfg;
     slab_.load(cudw_path, stream_);
@@ -628,6 +676,9 @@ void RF2AbEngine::load_weights(const std::string& cudw_path, const RF2Config& cf
     w_.lddt_l2_b = slab_.f32("lddt_pred.linear_2.bias");
     w_.lddt_proj_w = slab_.f32("lddt_pred.proj.weight");
     w_.lddt_proj_b = slab_.f32("lddt_pred.proj.bias");
+    if (fast_mode_) {
+        ensure_fused_caches();
+    }
 }
 
 void RF2AbEngine::ensure_workspace(int L) {
@@ -723,26 +774,33 @@ void RF2AbEngine::run_pair_str_to_pair(float* d_pair, const float* d_rbf, const 
 
     // Triangle mults (out, in)
     {
+        CUDESIGN_PROF_SCOPE("rf2.p2p.trimul_out", stream_);
         ArenaScope s1(scratch);
-        run_trimul_add_f32(cublas_, stream_, d_pair, w.tri_out, L, C_pair, C_hidden, true, scratch, bf16);
+        run_trimul_add_f32(cublas_, stream_, d_pair, w.tri_out, L, C_pair, C_hidden, true, scratch, bf16, opt_trimul_cache());
     }
     {
+        CUDESIGN_PROF_SCOPE("rf2.p2p.trimul_in", stream_);
         ArenaScope s2(scratch);
-        run_trimul_add_f32(cublas_, stream_, d_pair, w.tri_in, L, C_pair, C_hidden, false, scratch, bf16);
+        run_trimul_add_f32(cublas_, stream_, d_pair, w.tri_in, L, C_pair, C_hidden, false, scratch, bf16, opt_trimul_cache());
     }
     // Biased axial attention (row, col)
     {
+        CUDESIGN_PROF_SCOPE("rf2.p2p.axial_row", stream_);
         ArenaScope s3(scratch);
         run_biased_axial_attn_add_f32(cublas_, stream_, d_pair, rbf_proj, w.row_attn,
-                                      L, C_pair, C_pair, n_head, C_hidden, true, scratch, false, false, bf16);
+                                      L, C_pair, C_pair, n_head, C_hidden, true, scratch, false, false, bf16, opt_axial_cache());
     }
     {
+        CUDESIGN_PROF_SCOPE("rf2.p2p.axial_col", stream_);
         ArenaScope s4(scratch);
         run_biased_axial_attn_add_f32(cublas_, stream_, d_pair, rbf_proj, w.col_attn,
-                                      L, C_pair, C_pair, n_head, C_hidden, false, scratch, false, false, bf16);
+                                      L, C_pair, C_pair, n_head, C_hidden, false, scratch, false, false, bf16, opt_axial_cache());
     }
     // FFN (r_ff = 2)
-    run_ffn_add_arena(cublas_, stream_, d_pair, w.ff, LL, C_pair, 2 * C_pair, scratch, bf16);
+    {
+        CUDESIGN_PROF_SCOPE("rf2.p2p.ff", stream_);
+        run_ffn_add_arena(cublas_, stream_, d_pair, w.ff, LL, C_pair, 2 * C_pair, scratch, bf16, opt_trans_cache());
+    }
 }
 
 void RF2AbEngine::run_str2str(const float* d_msa, const float* d_pair,
@@ -800,7 +858,7 @@ void RF2AbEngine::run_str2str(const float* d_msa, const float* d_pair,
             linear_f32(cublas_, stream_, rbf_seq, w.embed_edge2_w, w.embed_edge2_b, edge_tmp, LL, n_edge, cfg_.d_rbf + 1);
         }
         add_inplace_kernel<<<(LL * n_edge + 255) / 256, 256, 0, stream_>>>(edge, edge_tmp, LL * n_edge);
-        run_ffn_add_arena(cublas_, stream_, edge, w.ff_edge, LL, n_edge, 2 * n_edge, scratch, bf16);
+        run_ffn_add_arena(cublas_, stream_, edge, w.ff_edge, LL, n_edge, 2 * n_edge, scratch, bf16, opt_trans_cache());
         launch_layernorm_f32(edge, w.norm_edge_w, w.norm_edge_b, edge_ln, LL, n_edge, kRfLnEps, stream_);
     }
 
@@ -811,12 +869,14 @@ void RF2AbEngine::run_str2str(const float* d_msa, const float* d_pair,
 
     if (top_k <= 0 || top_k >= L - 1) {
         E = L * (L - 1);
-        d_src = scratch.alloc<int32_t>(E);
-        d_dst = scratch.alloc<int32_t>(E);
-        d_rel_pos = scratch.alloc<float>(static_cast<size_t>(E) * 3);
-        d_edge_feats = scratch.alloc<float>(static_cast<size_t>(E) * n_edge);
-        build_full_graph_edges_kernel<<<(E + 255) / 256, 256, 0, stream_>>>(
-            d_xyz, edge_ln, d_src, d_dst, d_rel_pos, d_edge_feats, L, 3, 1, n_edge);
+        d_src = scratch.alloc<int32_t>(std::max(E, 1));
+        d_dst = scratch.alloc<int32_t>(std::max(E, 1));
+        d_rel_pos = scratch.alloc<float>(static_cast<size_t>(std::max(E, 1)) * 3);
+        d_edge_feats = scratch.alloc<float>(static_cast<size_t>(std::max(E, 1)) * n_edge);
+        if (E > 0) {
+            build_full_graph_edges_kernel<<<(E + 255) / 256, 256, 0, stream_>>>(
+                d_xyz, edge_ln, d_src, d_dst, d_rel_pos, d_edge_feats, L, 3, 1, n_edge);
+        }
     } else {
         float* d_D = scratch.alloc<float>(LL);
         uint8_t* d_adj = scratch.alloc<uint8_t>(LL);
@@ -842,8 +902,10 @@ void RF2AbEngine::run_str2str(const float* d_msa, const float* d_pair,
     }
 
     int32_t* d_dst_off = scratch.alloc<int32_t>(L + 1);
-    int32_t* d_dst_eid = scratch.alloc<int32_t>(E);
-    {
+    int32_t* d_dst_eid = scratch.alloc<int32_t>(std::max(E, 1));
+    if (top_k <= 0 || top_k >= L - 1) {
+        build_full_graph_dst_csr(L, d_dst_off, d_dst_eid, stream_);
+    } else {
         ArenaScope csr_s(scratch);
         build_dst_csr(d_dst, L, E, d_dst_off, d_dst_eid, scratch, stream_);
     }
@@ -856,6 +918,7 @@ void RF2AbEngine::run_str2str(const float* d_msa, const float* d_pair,
 
     SE3Graph graph{L, E, d_src, d_dst, d_rel_pos, d_dst_off, d_dst_eid};
     {
+        CUDESIGN_PROF_SCOPE("rf2.s2s.se3", stream_);
         ArenaScope se3_s(scratch);
         se3_transformer_forward_f32(cublas_, stream_, se3_cfg, w.se3, graph,
                                     node_ln, d_l1, d_edge_feats, d_shift0, d_shift1, scratch, bf16);
@@ -894,6 +957,7 @@ void RF2AbEngine::run_iter_block(float* d_msa, float* d_pair,
     // 2. msa2msa (MSAPairStr2MSA)
     const BF16Shadow* bf16 = opt_bf16();
     {
+        CUDESIGN_PROF_SCOPE("rf2.m2m", stream_);
         ArenaScope m2m_s(scratch);
         float* pair_rbf = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
         float* rbf_emb = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
@@ -922,6 +986,7 @@ void RF2AbEngine::run_iter_block(float* d_msa, float* d_pair,
 
     // 3. msa2pair
     {
+        CUDESIGN_PROF_SCOPE("rf2.m2p", stream_);
         ArenaScope m2p_s(scratch);
         run_msa2pair_n1_add_f32(cublas_, stream_, d_msa, d_pair, w.m2p,
                                 L, C_msa, C_pair, cfg_.d_hidden / 2, scratch, bf16);
@@ -932,8 +997,11 @@ void RF2AbEngine::run_iter_block(float* d_msa, float* d_pair,
                          L, C_pair, cfg_.n_head_pair, cfg_.d_hidden, C_state, scratch);
 
     // 5. str2str (full graph: top_k = -1, no sc_pred needed for intermediate blocks!)
-    run_str2str(d_msa, d_pair, d_R, d_T, d_xyz, d_state, nullptr, d_idx,
-                w.s2s, cfg_.se3_full, L, C_msa, C_pair, C_state, -1, false, scratch);
+    {
+        CUDESIGN_PROF_SCOPE("rf2.s2s.total", stream_);
+        run_str2str(d_msa, d_pair, d_R, d_T, d_xyz, d_state, nullptr, d_idx,
+                    w.s2s, cfg_.se3_full, L, C_msa, C_pair, C_state, -1, false, scratch);
+    }
 }
 
 void RF2AbEngine::run_cycle_trunk_on_device(int L, bool apply_mask_recycle, const RF2DebugDump* debug) {

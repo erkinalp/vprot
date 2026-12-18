@@ -80,6 +80,9 @@ void build_dst_csr(const int32_t* d_dst, int N, int E,
                    int32_t* d_dst_offsets, int32_t* d_dst_edge_ids,
                    DeviceArena& scratch, cudaStream_t stream);
 
+// Deterministic zero-atomicAdd closed-form CSR builder for full off-diagonal graphs (E = N*(N-1)).
+void build_full_graph_dst_csr(int N, int32_t* d_dst_offsets, int32_t* d_dst_edge_ids, cudaStream_t stream);
+
 // Compute exact e3nn-compatible equivariant bases for max_degree=1:
 //   basis_in0  [E, 1, 2, 4] (optional, pass nullptr to skip)
 //   basis_in1  [E, 3, 4, 4] (optional)

@@ -65,41 +65,34 @@ Verified across all 12 stages (4 recycling passes × 64 Pairformer blocks + 4 MS
 | 50-Step EDM Denoiser (CUDA Graph) | `1,014.6 ms` (`20.29 ms/step`) | **`794.3 ms` (`15.89 ms/step`)** | **`1.28×`** |
 | Standalone Total GPU Memory (weights + scratch + CUDA ctx) | `2,244 MiB` (PyTorch alloc only) | **`2,994.2 MiB` (full process)** | — |
 
-### Opt-In `--fast` Mode (BF16 Tensor Cores + Fused Epilogues + Persistent Pairformer & Diffusion CUDA Graphs)
+### Default `--fast` Mode (Hand-Tuned Tensor-Core Micro-Kernels + Persistent Pairformer & Diffusion CUDA Graphs)
 
-Because upstream `BoltzGen-1` runs in BF16-mixed precision (`torch.autocast("cuda", dtype=torch.bfloat16)`) by default, `cudesign-boltzgen` provides an opt-in `--fast` flag (while keeping strict lossless IEEE FP32 `--exact` as the default). `--fast` maintains a contiguous GPU BF16 shadow weight slab (`BF16Shadow`), keeps residuals, LayerNorms, softmax, and Tensor Core accumulation in FP32, uses L2-cache-resident in-place BF16 `TriAttn` (`chunk_i=32`), fuses `LN -> BF16`, `SwiGLU/SiLU -> BF16`, and warp-reduced `AttentionPairBias` TC kernels, and persists both the 64-block Pairformer and 24-layer Diffusion CUDA Graphs across calls.
+Because upstream `BoltzGen-1` runs in BF16-mixed precision (`torch.autocast("cuda", dtype=torch.bfloat16)`) by default, `cudesign-boltzgen` provides two precision modes: **`--fast`** (default: hand-tuned Tensor-Core micro-kernels with FP32 accumulation, FP32 residuals, FP32 LayerNorms, and FP32 softmax) and **`--exact`** (opt-in strict lossless IEEE FP32):
+- **`FusedTriMul` (`csrc/common/fused_trimul.cuh`):** Single-kernel `mma.sync.m16n8k16` / `cp.async` fused `LN → (proj, gate) → sigmoid*mask → transpose` input stage + BF16 batched contraction + persistent fused `transpose → LN → out_proj → sigmoid*gate → resadd` output stage (zero intermediate HBM buffers).
+- **`FlashAttnPairBias` (`csrc/common/flash_pair_attn.cuh`):** Zero-HBM-score FlashAttention-2 with pre-scaled `LOG2E` FP16 pair biases, `ex2.approx.f16x2` online softmax, fused `[4*D, C]` QKV+G GEMM, **zero-transpose `TriAttnEnd`** (`STRIDED=true`), batched DiT (`D=48, H=16`), and **on-the-fly windowed `AtomEnc/Dec` KV gather** (`D=32, Q=32, K=128`).
+- **`FusedTransition` (`csrc/common/fused_transition.cuh`):** Single-kernel `x += SwiGLU(LN(x) W1) W2` keeping the entire `4C` hidden state in registers.
+- **Merged 3-Way DiT `CondTrans` + Precomputed Step-Invariant `AtomCond` + GPU-Resident Kabsch/Philox EDM (`csrc/common/fp8_gemm.cuh`, `csrc/boltzgen/boltzgen_diffusion.cu`):** Merges `[swish_gate_w; a_to_b_w]` into 1 `[3H, D]` BF16 GEMM, precomputes all 36 step-invariant AtomEnc/Dec AdaLN/gate GEMMs once in `DiffusionConditioning`, eliminates 4× redundant atom K/V projections, and runs the entire EDM reverse trajectory (Philox4x32-10 RNG + FP64 3×3 Jacobi Kabsch + Euler update) on GPU with **zero host syncs** and **`0.000e+00`** determinism.
 
-#### Paired L40S Performance (`3ivq.yaml`, `M=1600`, `N=176`, `rec=3`, 50 EDM Steps)
+#### RTX PRO 6000 Blackwell Performance (`3ivq.yaml`, `M=1600`, `N=176`, `rec=3`, 50 EDM Steps)
+
+| Benchmark (`3ivq.yaml`, `M=1600`, `N=176`, `rec=3`) | `--exact` FP32 | **`--fast` (Default)** | Speedup vs `--exact` | Accuracy & Determinism (`--fast` vs `--exact`) | GPU Memory |
+|---|---:|---:|---:|---|---:|
+| **Trunk + `DiffusionConditioning`** | `974.5 ms` | **`197.8 ms`** (`186.6–198.6 ms`) | **`4.93×`** | `s_trunk cos=0.999972`, `z_trunk cos=0.999257` | `4,546.5 MiB` |
+| **50-Step EDM (`B=1`, CUDA Graph)** | `1,071.0 ms` (`21.42 ms/step`) | **`158.7 ms` (`3.17 ms/step`, `378/min`)** | **`6.75×`** | **`r_update = 0.03446 Å`** (`cos=0.999863`), `graph_vs_eager=0.000e+00` | `4,546.5 MiB` |
+| **50-Step EDM (`B=16` `sample`, CUDA Graph)** | — | **`524.3 ms` (`32.8 ms/design`, `1,831/min`)** | **`32.7×`** (vs `B=1` FP32) | `batch_graph_vs_eager=0.000e+00`, `B=4` 10-step `runA vs runB = 0.000e+00` | `4,546.5 MiB` |
+| **Resident 2-Stage `run-all` (`4×4=16` candidates)** | — | **`1,137.2 ms` (`1.14 s`)** | — | `edm=229.2 ms`, `boltzif=58.1 ms`, `atom14 → backbone_only` | `4,794.5 MiB` |
+
+#### Paired L40S Baseline vs Upstream PyTorch (`3ivq.yaml`, `M=1600`, `N=176`, `rec=3`, 50 EDM Steps)
 
 | Engine / Precision Mode | Trunk + Cond (`rec=3`) | 50-Step EDM (`ms/step`) | Projected 500-Step Design | End-to-End Speedup vs PyTorch BF16+cuEq | Standalone GPU Memory |
 |---|---:|---:|---:|---:|---:|
 | Upstream PyTorch FP32 (`use_kernels=False`) | `1,656.4 ms` | `1,014.6 ms` (`20.29 ms/step`) | `11.80 s` | — | — |
 | Upstream PyTorch BF16-mixed (`use_kernels=False`) | `777.3 ms` | `1,161.7 ms` (`23.23 ms/step`) | `12.39 s` | `0.95×` | — |
 | Upstream PyTorch BF16-mixed + cuEquivariance (`use_kernels=True`) | `795.2 ms` | `1,093.8 ms` (`21.88 ms/step`) | `11.73 s` | `1.00×` | — |
-| **`cudesign-boltzgen --exact` (Strict IEEE FP32, default)** | `1,357.2 ms` | `807.6 ms` (`16.15 ms/step`) | `9.43 s` | `1.24×` | **`2,994.2 MiB`** |
-| **`cudesign-boltzgen --fast` (BF16 TC + Fused + Graphs)** | **`727.0 ms`** (`1.09×` vs cuEq / `2.28×` vs FP32) | **`201.9 ms` (`4.04 ms/step`, `5.42×` vs cuEq!)** | **`2.75 s`** | **`4.27×`** | `4,000.2 MiB` |
+| **`cudesign-boltzgen --exact` (Strict IEEE FP32)** | `1,357.2 ms` | `807.6 ms` (`16.15 ms/step`) | `9.43 s` | `1.24×` | **`2,994.2 MiB`** |
+| **`cudesign-boltzgen --fast` (L40S pre-micro-kernel baseline)** | `727.0 ms` | `201.9 ms` (`4.04 ms/step`) | `2.75 s` | `4.27×` | `4,000.2 MiB` |
 
-#### `--fast` vs `--exact` FP32 Numerical Agreement (`3ivq.yaml`, `rec=3`, `sigma=16.0`)
-
-- `s_trunk`: `cos = 0.999972` | `z_trunk`: `cos = 0.999257` | `dc_c`: `cos = 1.000000`
-- `r_update`: `cos = 0.999616`, **`0.0557 Å` RMSD** | `x_denoised` (`c_out = 11.31` at `sigma = 16`): `cos = 0.999442`, `0.6305 Å` RMSD.
-
-#### Batched EDM Throughput Scaling & Resident `BoltzGen-1 → BoltzIF` (`RTX PRO 6000 Blackwell` + `L40S`)
-
-Because the 64-block Pairformer trunk + `DiffusionConditioning` (`s_base`, `dc_q`, `dc_c`, attention pair biases) and AdaLN/gate conditioning projections are identical across trajectories sharing a design specification, `BoltzGenEngine::sample_trajectories_batched(B)` shares all conditioning GEMMs across `B` trajectories and captures the entire `B`-batched denoising step in one CUDA Graph (with zero-`atomicAdd` CSR atom→token pooling for **`0.000e+00`** graph-vs-eager and multi-step run-to-run bit-exact determinism).
-
-| Mode & Batch Size (`3ivq.yaml`, `M=1600`, `N=176`, `50` EDM Steps, RTX PRO 6000) | `ms/step` | `ms/design` | Throughput (`designs/min`) | Speedup vs `B=1` | GPU Memory |
-|---|---:|---:|---:|---:|---:|
-| `--exact` FP32 (`B=1`) | `21.42 ms` | `1,071.0 ms` | `56.0` | `1.00×` | `3,110 MiB` |
-| `--exact` FP32 (`B=4`) | `39.35 ms` | `491.9 ms` | `122.0` | `2.18×` | `3,110 MiB` |
-| `--exact` FP32 (`B=8`) | `61.57 ms` | `384.8 ms` | `155.9` | `2.78×` | `3,110 MiB` |
-| `--fast` BF16 TC + Graph (`B=1`) | `4.04 ms` | `202.2 ms` | `296.8` | `1.00×` (`5.30×` vs FP32) | `4,082 MiB` |
-| `--fast` BF16 TC + Graph (`B=4`) | `6.77 ms` | `84.7 ms` | `708.5` | `2.39×` (`12.6×` vs FP32) | `4,082 MiB` |
-| `--fast` BF16 TC + Graph (`B=8`) | `10.89 ms` | `68.0 ms` | `881.9` | `2.97×` (`15.7×` vs FP32) | `4,082 MiB` |
-| **`--fast` BF16 TC + Graph (`B=16`)** | **`15.81 ms`** | **`49.4 ms`** | **`1,214.3`** | **`4.09×` (`21.7×` vs FP32)** | **`4,084 MiB`** |
-
-- **Batched parity & bit-exact determinism (`L40S`, `--exact` FP32):** `batch_vs_single_max_diff = 8.09e-5` (`B=4`), `graph_vs_eager = 0.000e+00`, `batch_graph_vs_eager = 0.000e+00`, 10-step `B=1` & `B=2` run-to-run `max_abs = 0.000e+00 Å`.
-- **Resident 2-stage `cudesign boltzgen run-all --fast` (4 designs × 4 seqs = 16 candidates, `B=4`, `50` steps, `atom14 → backbone_only` compaction):** **`1.55 s`** total on RTX PRO 6000 (`541 ms` load + `598 ms` trunk + `355 ms` batched EDM + `56.7 ms` BoltzIF, `4,364 MiB` VRAM) and **`2.25 s`** total on L40S (`4,280 MiB` VRAM).
+- **Batched parity & bit-exact determinism (`L40S` & `RTX PRO 6000`):** `--exact` `B=4` vs `B=1` `8.09e-5` (L40S) / `6.87e-5` (RTX PRO 6000); `graph_vs_eager = 0.000e+00`, `batch_graph_vs_eager = 0.000e+00`, multi-step `B=1`/`B=2`/`B=4` run-to-run `max_abs = 0.000e+00 Å`.
 
 ---
 

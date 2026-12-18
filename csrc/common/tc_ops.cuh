@@ -197,6 +197,71 @@ __global__ inline void adaln_combine_to_bf16_kernel(const float* __restrict__ a_
     }
 }
 
+// Single-pass fused LayerNorm(a) * sigmoid(s_scale) + s_bias -> BF16 (eliminates a_norm HBM buffer!)
+__global__ inline void layernorm_adaln_to_bf16_kernel(const float* __restrict__ a,
+                                                      const float* __restrict__ s_scale,
+                                                      const float* __restrict__ s_bias,
+                                                      __nv_bfloat16* __restrict__ out,
+                                                      int rows, int C, int cond_rows, float eps) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* ar = a + static_cast<size_t>(r) * C;
+    int cr = (cond_rows > 0 && cond_rows < rows) ? (r % cond_rows) : r;
+    const float* sc_r = s_scale + static_cast<size_t>(cr) * C;
+    const float* bi_r = s_bias + static_cast<size_t>(cr) * C;
+    __nv_bfloat16* orow = out + static_cast<size_t>(r) * C;
+
+    __shared__ float s_sum[8];
+    __shared__ float s_mean, s_inv;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int nwarps = blockDim.x >> 5;
+
+    float sum = 0.0f;
+    for (int c = tid; c < C; c += blockDim.x) sum += ar[c];
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+    if (lane == 0) s_sum[wid] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < nwarps; ++w) tot += s_sum[w];
+        s_mean = tot / static_cast<float>(C);
+    }
+    __syncthreads();
+    float mean = s_mean;
+
+    float var = 0.0f;
+    for (int c = tid; c < C; c += blockDim.x) {
+        float d = ar[c] - mean;
+        var += d * d;
+    }
+    for (int off = 16; off > 0; off >>= 1) var += __shfl_down_sync(0xffffffff, var, off);
+    if (lane == 0) s_sum[wid] = var;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < nwarps; ++w) tot += s_sum[w];
+        s_inv = rsqrtf(tot / static_cast<float>(C) + eps);
+    }
+    __syncthreads();
+    float inv = s_inv;
+
+    for (int c = tid; c < C; c += blockDim.x) {
+        float an = (ar[c] - mean) * inv;
+        float sig = 1.0f / (1.0f + expf(-sc_r[c]));
+        orow[c] = __float2bfloat16_rn(sig * an + bi_r[c]);
+    }
+}
+
+inline void launch_layernorm_adaln_to_bf16(const float* a, const float* s_scale, const float* s_bias,
+                                           __nv_bfloat16* out, int rows, int C, int cond_rows,
+                                           float eps, cudaStream_t stream) {
+    if (rows <= 0) return;
+    int threads = (C <= 64) ? 64 : ((C <= 128) ? 128 : 256);
+    layernorm_adaln_to_bf16_kernel<<<rows, threads, 0, stream>>>(a, s_scale, s_bias, out, rows, C, cond_rows, eps);
+}
+
 // Fused add_bias + ReLU -> BF16 (RFantibody FFN / SE3 RadialMLP)
 __global__ inline void add_bias_relu_to_bf16_kernel(const float* __restrict__ x,
                                                     const float* __restrict__ bias,

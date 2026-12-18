@@ -194,7 +194,7 @@ def run_boltzgen_pipeline(
     temp: float = 0.1,
     greedy: bool = False,
     seed: int = 42,
-    fast_mode: bool = False,
+    fast_mode: bool = True,
     refold: bool = False,
     boltz2_weights: Path | None = None,
     refold_seeds: list[int] | None = None,
@@ -277,7 +277,9 @@ def run_boltzgen_pipeline(
     if greedy:
         cmd.append("--greedy")
 
-    subprocess.run(cmd, check=True)
+    from cudesign.runtime import native_library_env
+
+    subprocess.run(cmd, check=True, env=native_library_env())
     manifest = json.loads((out_dir / "designs.json").read_text())
 
     candidates: list[dict[str, Any]] = []
@@ -374,8 +376,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--greedy", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     mode_grp = ap.add_mutually_exclusive_group()
-    mode_grp.add_argument("--fast", action="store_true", help="Enable BF16 Tensor Core fast path")
-    mode_grp.add_argument("--exact", action="store_true", help="Strict lossless IEEE FP32 (default)")
+    mode_grp.add_argument("--fast", action="store_true", help="Tensor Core fast path (default)")
+    mode_grp.add_argument("--exact", action="store_true", help="Strict lossless IEEE FP32")
     ap.add_argument("--refold", action="store_true", help="Refold all designed sequences via resident cf-af3 --model=boltz2")
     ap.add_argument("--boltz2-weights", type=Path, default=None, help="Boltz-2 weights directory for cf-af3")
     ap.add_argument("--refold-seeds", type=int, nargs="+", default=None, help="Model seeds for Boltz-2 refolding")
@@ -399,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
         temp=args.temp,
         greedy=args.greedy,
         seed=args.seed,
-        fast_mode=args.fast,
+        fast_mode=not args.exact,
         refold=args.refold,
         boltz2_weights=args.boltz2_weights,
         refold_seeds=args.refold_seeds,

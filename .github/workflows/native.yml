@@ -1,10 +1,11 @@
-# Prebuilt manylinux_2_28 native binaries for cuDesign (bindcraft2 / bc2-cuda):
-#   - _core-cp312-cuda{12,13}-{x86_64,aarch64}.so  (static libcudart, symbols hidden)
-#   - cf-af2-cuda{12,13}-{x86_64,aarch64}          (resident refolding server)
+# Prebuilt manylinux_2_28 native binaries for ALL cuDesign engines:
+#   - _core-cp312-cuda{12,13}-{x86_64,aarch64}.so      (BindCraft2 + Germinal AF2-Multimer grad, static libcudart)
+#   - cf-af2-cuda{12,13}-{x86_64,aarch64}              (resident AF2 refolding server)
+#   - cudesign-bins-cuda{12,13}-{x86_64,aarch64}.tar.gz (cudesign-{mpnn,rf2,rfdiff,rfab,test-se3,boltzif,boltzgen,relax} + cf-af3 + af3-featurise)
 #
 # Published to GitHub Release `native-<hash>` (scripts/source_hash.py) on main or
-# manual dispatch, where `scripts/build_ext.sh` fetches and SHA-256-verifies them
-# so users can install cuDesign's BindCraft2 CUDA engine without a local CUDA toolkit.
+# manual dispatch, where `cudesign fetch --all` / `scripts/build_ext.sh --all`
+# downloads and SHA-256-verifies them without requiring a local CUDA toolkit.
 name: Native Prebuilt Binaries
 
 on:
@@ -12,16 +13,22 @@ on:
   push:
     branches: [main]
     paths:
+      - "CMakeLists.txt"
+      - "csrc/**"
       - "bindcraft2/csrc/**"
       - "third_party/colabfold-cuda"
       - "scripts/build_ext.sh"
+      - "scripts/fetch_prebuilt.py"
       - "scripts/source_hash.py"
       - ".github/workflows/native.yml"
   pull_request:
     paths:
+      - "CMakeLists.txt"
+      - "csrc/**"
       - "bindcraft2/csrc/**"
       - "third_party/colabfold-cuda"
       - "scripts/build_ext.sh"
+      - "scripts/fetch_prebuilt.py"
       - "scripts/source_hash.py"
       - ".github/workflows/native.yml"
 
@@ -89,7 +96,7 @@ jobs:
           /opt/python/cp312-cp312/bin/python -m pip install -q --no-cache-dir \
             "cmake>=3.24" "nanobind>=2.0" "jax>=0.11,<0.12" "jaxlib>=0.11,<0.12"
 
-      - name: Build _core and cf-af2
+      - name: Build all cuDesign native CUDA engines (_core, cf-af2, cf-af3, RFantibody, BoltzGen, MPNN, relax)
         shell: bash
         run: |
           set -euo pipefail
@@ -101,35 +108,60 @@ jobs:
           export BC2_ENABLE_UNIFIED_MEM_ADVISE="${{ matrix.unified_mem }}"
           export BC2_BUILD_JOBS="$(nproc)"
 
-          bash scripts/build_ext.sh --from-source --archs "${BC2_CUDA_ARCHS}" --with-cf-af2 || {
+          bash scripts/build_ext.sh --from-source --archs "${BC2_CUDA_ARCHS}" --all || {
             echo "=== /tmp/localfold-cuda-build.log (if present) ==="
             cat /tmp/localfold-cuda-build.log 2>/dev/null || true
             exit 1
           }
 
           core_src="bindcraft2/bc2_cuda/_core.cpython-312-${{ matrix.arch }}-linux-gnu.so"
-          cf_src="third_party/colabfold-cuda/cf-af2"
+          cf2_src="third_party/colabfold-cuda/cf-af2"
+          cf3_src="third_party/colabfold-cuda/cf-af3"
+          feat_src="third_party/colabfold-cuda/cpp/featurise/af3-featurise"
+          if [[ ! -x "${feat_src}" && -x "third_party/colabfold-cuda/af3-featurise" ]]; then
+            feat_src="third_party/colabfold-cuda/af3-featurise"
+          fi
           test -f "${core_src}"
-          test -x "${cf_src}"
+          test -x "${cf2_src}"
+          test -x "${cf3_src}"
+          test -x "${feat_src}"
 
           major="cuda${{ matrix.cuda }}"
           major="${major%%.*}"
           core_out="_core-cp312-${major}-${{ matrix.arch }}.so"
-          cf_out="cf-af2-${major}-${{ matrix.arch }}"
+          cf2_out="cf-af2-${major}-${{ matrix.arch }}"
+          bundle_out="cudesign-bins-${major}-${{ matrix.arch }}.tar.gz"
 
-          mkdir -p out
+          mkdir -p out stage/build stage/third_party/colabfold-cuda
           cp "${core_src}" "out/${core_out}"
-          cp "${cf_src}" "out/${cf_out}"
+          cp "${cf2_src}" "out/${cf2_out}"
           strip --strip-unneeded "out/${core_out}"
-          strip "out/${cf_out}"
+          strip "out/${cf2_out}"
 
-          echo "=== Verifying dynamic linkage & manylinux_2_28 glibc ceiling ==="
-          readelf -d "out/${core_out}" | grep NEEDED || true
-          if readelf -d "out/${core_out}" | grep -q "libcudart\.so"; then
-            echo "ERROR: ${core_out} unexpectedly links libcudart dynamically!" >&2
-            exit 1
-          fi
-          for bin in "out/${core_out}" "out/${cf_out}"; do
+          for b in cudesign-mpnn cudesign-rf2 cudesign-rfdiff cudesign-rfab cudesign-test-se3 cudesign-boltzif cudesign-boltzgen cudesign-relax; do
+            test -x "build/${b}"
+            cp "build/${b}" "stage/build/${b}"
+            strip "stage/build/${b}"
+          done
+          cp "${cf3_src}" "stage/third_party/colabfold-cuda/cf-af3"
+          cp "${feat_src}" "stage/third_party/colabfold-cuda/af3-featurise"
+          strip "stage/third_party/colabfold-cuda/cf-af3"
+          strip "stage/third_party/colabfold-cuda/af3-featurise"
+
+          echo "=== Verifying static libcudart & manylinux_2_28 glibc ceiling ==="
+          all_bins=(
+            "out/${core_out}"
+            "out/${cf2_out}"
+            stage/build/cudesign-*
+            "stage/third_party/colabfold-cuda/cf-af3"
+            "stage/third_party/colabfold-cuda/af3-featurise"
+          )
+          for bin in "${all_bins[@]}"; do
+            if readelf -d "${bin}" | grep -q "libcudart\.so"; then
+              echo "ERROR: ${bin} unexpectedly links libcudart dynamically!" >&2
+              readelf -d "${bin}" | grep NEEDED || true
+              exit 1
+            fi
             glibc="$(objdump -T "${bin}" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1 || true)"
             echo "${bin}: max GLIBC=${glibc:-none}"
             if [[ -n "${glibc}" && "$(printf '%s\n2.28\n' "${glibc}" | sort -V | tail -1)" != "2.28" ]]; then
@@ -138,7 +170,11 @@ jobs:
             fi
           done
 
-          (cd out && sha256sum "${core_out}" > "${core_out}.sha256" && sha256sum "${cf_out}" > "${cf_out}.sha256")
+          tar -C stage -czf "out/${bundle_out}" build third_party/colabfold-cuda/cf-af3 third_party/colabfold-cuda/af3-featurise
+          (cd out && \
+            sha256sum "${core_out}" > "${core_out}.sha256" && \
+            sha256sum "${cf2_out}" > "${cf2_out}.sha256" && \
+            sha256sum "${bundle_out}" > "${bundle_out}.sha256")
           ls -lh out/
 
       - name: Upload build artifacts
@@ -179,6 +215,6 @@ jobs:
             gh release create "${tag}" -R "${GITHUB_REPOSITORY}" \
               --prerelease \
               --target "${GITHUB_SHA}" \
-              --title "Native binaries ${hash}" \
-              --notes "Prebuilt manylinux_2_28 \`_core\` and \`cf-af2\` binaries for source hash \`${hash}\` (CUDA 12.9 & 13.0, x86_64 & aarch64). Fetched automatically by \`scripts/build_ext.sh\`."
+              --title "cuDesign Native Binaries ${hash}" \
+              --notes "Prebuilt manylinux_2_28 native binaries for all cuDesign engines (\`_core\`, \`cf-af2\`, \`cudesign-bins\` including RFantibody, BoltzGen, MPNN/AbMPNN, cudesign-relax, cf-af3, af3-featurise) for source hash \`${hash}\` (CUDA 12.9 & 13.0, x86_64 & aarch64). Install with \`cudesign fetch --all\`."
           gh release upload "${tag}" out/* -R "${GITHUB_REPOSITORY}" --clobber

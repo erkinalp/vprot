@@ -27,7 +27,7 @@ licenses:
    - Author: Sergey Ovchinnikov (`sokrypton`)
    - License: THE BEER-WARE LICENSE (Revision 42)
      (see `third_party/colabfold-cuda/LICENSE`).
-   - Components: Native CUDA AF3/Boltz-2 (`af3/`), AF2 (`af2/`, `grad/`), RFD4P (`rfd4p/`)
+   - Components: Native CUDA AF3/Boltz-2 (`af3/`), AF2 (`af2/`, `grad/`), RFD4P (`rfd4p/`), OpenMM-compatible Amber99SB GPU relaxer (`omm/relax/` -> `cudesign-relax`)
 
 5. TurboCraft2 (Ariax Bio, LLC)
    - Upstream: https://github.com/cytokineking/TurboCraft2
@@ -57,3 +57,13 @@ licenses:
 8. ColabDesign (Sergey Ovchinnikov / sokrypton)
    - Repository: https://github.com/sokrypton/ColabDesign
    - Architectural inspiration for a unified, hackable biomolecular design suite.
+
+9. Germinal (`third_party/germinal`, unmodified submodule)
+   - Repository: https://github.com/SantiagoMille/germinal
+   - License: See `third_party/germinal/LICENSE`.
+   - Components: Antibody hallucination loss formulation, AbMPNN weights (`abmpnn.pkl`), and framework/target benchmark inputs.
+
+10. Germinal-multi (`third_party/germinal-multi`, unmodified submodule)
+    - Repository: https://github.com/twidatalla/germinal-multi
+    - License: See `third_party/germinal-multi/LICENSE`.
+    - Components: Multi-target antibody co-optimization formulation, multi-state ProteinMPNN reference, and EGFR benchmark inputs.

@@ -1,8 +1,9 @@
-"""Fetch and verify prebuilt native binaries (`_core` and optional `cf-af2`) from GitHub Releases.
+"""Fetch and verify prebuilt native binaries (`_core`, `cf-af2`, and all `cuDesign` CUDA binaries) from GitHub Releases.
 
 Pure stdlib so it works before compiling anything and without a local CUDA toolkit:
 
-    python3 scripts/fetch_prebuilt.py [--with-cf-af2] [--cuda cuda12|cuda13] [--repo owner/name]
+    python3 scripts/fetch_prebuilt.py --all
+    python3 scripts/fetch_prebuilt.py [--with-cf-af2] [--with-cudesign-bins] [--cuda cuda12|cuda13] [--repo owner/name]
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import platform
 import shutil
 import stat
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.request
@@ -27,9 +29,25 @@ from source_hash import compute_source_hash  # noqa: E402
 
 DEFAULT_REPO = "sanjyotshenoy/cuDesign"
 
+# Explicit allowlist of relative destinations permitted inside `cudesign-bins-*.tar.gz`
+CUDESIGN_BUNDLE_FILES: frozenset[str] = frozenset(
+    {
+        "build/cudesign-mpnn",
+        "build/cudesign-rf2",
+        "build/cudesign-rfdiff",
+        "build/cudesign-rfab",
+        "build/cudesign-test-se3",
+        "build/cudesign-boltzif",
+        "build/cudesign-boltzgen",
+        "build/cudesign-relax",
+        "third_party/colabfold-cuda/cf-af3",
+        "third_party/colabfold-cuda/af3-featurise",
+    }
+)
+
 
 def detect_cuda_major(explicit: str | None = None) -> str:
-    """Detect installed JAX CUDA major ('cuda12' or 'cuda13') from package metadata."""
+    """Detect installed JAX/NVIDIA CUDA major ('cuda12' or 'cuda13') from package metadata."""
     if explicit:
         val = explicit.strip().lower()
         if val in ("12", "cuda12", "cu12"):
@@ -79,8 +97,8 @@ def parse_sha256_text(text: str) -> str:
 
 
 def _download(url: str, dest: Path) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "bc2-cuda-prebuilt-fetcher"})
-    with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as out:
+    req = urllib.request.Request(url, headers={"User-Agent": "cudesign-prebuilt-fetcher"})
+    with urllib.request.urlopen(req, timeout=180) as resp, dest.open("wb") as out:
         shutil.copyfileobj(resp, out)
 
 
@@ -94,7 +112,7 @@ def fetch_verified_asset(
 ) -> Path:
     base_url = f"https://github.com/{repo}/releases/download/{tag}"
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="bc2_fetch_", dir=str(dest_path.parent)) as td:
+    with tempfile.TemporaryDirectory(prefix="cudesign_fetch_", dir=str(dest_path.parent)) as td:
         tmp_dir = Path(td)
         tmp_bin = tmp_dir / asset_name
         tmp_sha = tmp_dir / f"{asset_name}.sha256"
@@ -112,19 +130,65 @@ def fetch_verified_asset(
     return dest_path
 
 
+def extract_verified_bundle(tar_path: Path, repo_root: Path = REPO_ROOT) -> list[Path]:
+    """Safely extract an allowlisted `cudesign-bins-*.tar.gz` archive into `repo_root`."""
+    extracted: list[Path] = []
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = tf.getmembers()
+        for m in members:
+            norm = m.name.lstrip("./")
+            if m.isdir():
+                continue
+            if not m.isfile() or norm not in CUDESIGN_BUNDLE_FILES:
+                raise RuntimeError(f"Refusing unexpected archive member in {tar_path.name}: {m.name!r}")
+            dest = repo_root / norm
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(m)
+            if src is None:
+                raise RuntimeError(f"Could not read archive member {m.name!r}")
+            with tempfile.NamedTemporaryFile(dir=str(dest.parent), delete=False) as tmp:
+                shutil.copyfileobj(src, tmp)
+                tmp_path = Path(tmp.name)
+            tmp_path.chmod(0o755)
+            os.replace(tmp_path, dest)
+            extracted.append(dest)
+    if not extracted:
+        raise RuntimeError(f"Archive {tar_path.name} contained no valid cuDesign binaries.")
+    return extracted
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Fetch verified prebuilt native binaries for bc2-cuda.")
-    ap.add_argument("--repo", default=os.environ.get("BC2_PREBUILT_REPO", DEFAULT_REPO))
-    ap.add_argument("--cuda", default=os.environ.get("BC2_PREBUILT_CUDA"))
+    ap = argparse.ArgumentParser(description="Fetch verified prebuilt native binaries for cuDesign.")
+    ap.add_argument("--repo", default=os.environ.get("CUDESIGN_PREBUILT_REPO", os.environ.get("BC2_PREBUILT_REPO", DEFAULT_REPO)))
+    ap.add_argument("--cuda", default=os.environ.get("CUDESIGN_PREBUILT_CUDA", os.environ.get("BC2_PREBUILT_CUDA")))
     ap.add_argument("--arch", default=None)
-    ap.add_argument("--with-cf-af2", action="store_true")
+    ap.add_argument("--with-cf-af2", action="store_true", help="Also fetch resident cf-af2 binary")
+    ap.add_argument(
+        "--with-cudesign-bins",
+        action="store_true",
+        help="Also fetch standalone cuDesign binaries (rfantibody, boltzgen, mpnn, relax, cf-af3, af3-featurise)",
+    )
+    ap.add_argument(
+        "--all",
+        action="store_true",
+        help="Fetch all prebuilt native artifacts (_core, cf-af2, and all standalone cuDesign binaries)",
+    )
+    ap.add_argument(
+        "--bins-only",
+        action="store_true",
+        help="Fetch only standalone cuDesign binaries (skip CPython 3.12 _core extension)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Print resolved tag/asset names without downloading.")
     args = ap.parse_args(argv)
 
-    if sys.version_info[:2] != (3, 12):
+    want_core = not args.bins_only
+    want_cf_af2 = bool(args.with_cf_af2 or args.all)
+    want_bins = bool(args.with_cudesign_bins or args.all or args.bins_only)
+
+    if want_core and sys.version_info[:2] != (3, 12):
         print(
             f"Prebuilt _core targets CPython 3.12 (found {sys.version_info.major}.{sys.version_info.minor}); "
-            "build locally from source instead.",
+            "pass --bins-only for standalone CUDA binaries or build locally from source.",
             file=sys.stderr,
         )
         return 2
@@ -133,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     arch = detect_arch(args.arch)
     src_hash = compute_source_hash(REPO_ROOT)
     tag = f"native-{src_hash}"
+    stamp = f"{src_hash} {cuda_major} {arch}"
 
     core_asset = f"_core-cp312-{cuda_major}-{arch}.so"
     core_dest = REPO_ROOT / "bindcraft2" / "bc2_cuda" / f"_core.cpython-312-{arch}-linux-gnu.so"
@@ -142,30 +207,50 @@ def main(argv: list[str] | None = None) -> int:
     cf_dest = REPO_ROOT / "third_party" / "colabfold-cuda" / "cf-af2"
     cf_marker = REPO_ROOT / "third_party" / "colabfold-cuda" / "cf-af2.srchash"
 
+    bins_asset = f"cudesign-bins-{cuda_major}-{arch}.tar.gz"
+    bins_marker = REPO_ROOT / "build" / ".cudesign-bins.srchash"
+
     if args.dry_run:
-        print(f"repo={args.repo} tag={tag} core={core_asset} -> {core_dest}")
-        if args.with_cf_af2:
+        if want_core:
+            print(f"repo={args.repo} tag={tag} core={core_asset} -> {core_dest}")
+        if want_cf_af2:
             print(f"cf_af2={cf_asset} -> {cf_dest}")
+        if want_bins:
+            print(f"cudesign_bins={bins_asset} -> {REPO_ROOT / 'build'} (+ cf-af3/af3-featurise)")
         return 0
 
     try:
-        if core_dest.is_file() and core_marker.is_file() and core_marker.read_text().strip() == f"{src_hash} {cuda_major} {arch}":
-            print(f"Prebuilt {core_dest.name} already matches {tag} ({cuda_major}/{arch}).")
-        else:
-            print(f"Fetching {core_asset} from {args.repo} release {tag}...")
-            fetch_verified_asset(repo=args.repo, tag=tag, asset_name=core_asset, dest_path=core_dest, executable=True)
-            core_marker.write_text(f"{src_hash} {cuda_major} {arch}\n", encoding="utf-8")
-            print(f"Installed verified {core_dest.name} ({core_dest.stat().st_size / (1024**2):.1f} MiB).")
+        if want_core:
+            if core_dest.is_file() and core_marker.is_file() and core_marker.read_text().strip() == stamp:
+                print(f"Prebuilt {core_dest.name} already matches {tag} ({cuda_major}/{arch}).")
+            else:
+                print(f"Fetching {core_asset} from {args.repo} release {tag}...")
+                fetch_verified_asset(repo=args.repo, tag=tag, asset_name=core_asset, dest_path=core_dest, executable=True)
+                core_marker.write_text(f"{stamp}\n", encoding="utf-8")
+                print(f"Installed verified {core_dest.name} ({core_dest.stat().st_size / (1024**2):.1f} MiB).")
 
-        if args.with_cf_af2:
-            if cf_dest.is_file() and cf_marker.is_file() and cf_marker.read_text().strip() == f"{src_hash} {cuda_major} {arch}":
+        if want_cf_af2:
+            if cf_dest.is_file() and cf_marker.is_file() and cf_marker.read_text().strip() == stamp:
                 print(f"Prebuilt {cf_dest.name} already matches {tag} ({cuda_major}/{arch}).")
             else:
                 print(f"Fetching {cf_asset} from {args.repo} release {tag}...")
                 fetch_verified_asset(repo=args.repo, tag=tag, asset_name=cf_asset, dest_path=cf_dest, executable=True)
-                cf_marker.write_text(f"{src_hash} {cuda_major} {arch}\n", encoding="utf-8")
+                cf_marker.write_text(f"{stamp}\n", encoding="utf-8")
                 print(f"Installed verified {cf_dest.name} ({cf_dest.stat().st_size / (1024**2):.1f} MiB).")
-    except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError) as exc:
+
+        if want_bins:
+            if bins_marker.is_file() and bins_marker.read_text().strip() == stamp and (REPO_ROOT / "build" / "cudesign-rfab").is_file():
+                print(f"Prebuilt cuDesign binary bundle already matches {tag} ({cuda_major}/{arch}).")
+            else:
+                print(f"Fetching {bins_asset} from {args.repo} release {tag}...")
+                with tempfile.TemporaryDirectory(prefix="cudesign_bundle_") as td:
+                    tar_dest = Path(td) / bins_asset
+                    fetch_verified_asset(repo=args.repo, tag=tag, asset_name=bins_asset, dest_path=tar_dest)
+                    extracted = extract_verified_bundle(tar_dest, REPO_ROOT)
+                bins_marker.parent.mkdir(parents=True, exist_ok=True)
+                bins_marker.write_text(f"{stamp}\n", encoding="utf-8")
+                print(f"Installed {len(extracted)} verified native binaries from {bins_asset}.")
+    except (urllib.error.HTTPError, urllib.error.URLError, RuntimeError, tarfile.TarError) as exc:
         print(f"Prebuilt fetch unavailable for {tag} ({cuda_major}/{arch}): {exc}", file=sys.stderr)
         return 1
     return 0

@@ -44,10 +44,14 @@ void write_raw_file(const std::string& path, const std::vector<T>& data) {
 void print_usage() {
     printf(
         "Usage:\n"
-        "  cudesign-mpnn verify --weights <file.cudw> --fixture-dir <dir> [--L <L>] [--B <B>]\n"
-        "  cudesign-mpnn bench  --weights <file.cudw> --pdb <file.pdb> [--B 64] [--iters 20] [--loops H1,H2,H3,L1,L2,L3]\n"
-        "  cudesign-mpnn design --weights <file.cudw> (--pdb <in.pdb> | --quiver <in.qv>) "
-        "(--out-quiver <out.qv> | --out-pdb <out.pdb>) [--seqs 1] [--temp 1e-6] [--omit CX] [--loops H1,H2,H3,L1,L2,L3]\n");
+        "  cudesign-mpnn verify     --weights <file.cudw> --fixture-dir <dir> [--L <L>] [--B <B>]\n"
+        "  cudesign-mpnn bench      --weights <file.cudw> --pdb <file.pdb> [--B 64] [--iters 20] [--loops H1,H2,H3,L1,L2,L3]\n"
+        "  cudesign-mpnn design     --weights <file.cudw> (--pdb <in.pdb> | --quiver <in.qv>) "
+        "(--out-quiver <out.qv> | --out-pdb <out.pdb>) [--seqs 1] [--temp 1e-6] [--omit CX] [--loops H1,H2,H3,L1,L2,L3]\n"
+        "  cudesign-mpnn multistate --weights <abmpnn.cudw> --pdbs <s0.pdb,s1.pdb,...> --binder-chain <B> "
+        "--design-positions <1-based ranges, e.g. 26-36,54-61> --out-json <out.json> "
+        "[--state-weights 1.0,1.0] [--num-seqs 16] [--temp 0.1] [--omit CX] [--seed 42] [--greedy]\n"
+        "  cudesign-mpnn multistate-verify --weights <file.cudw> --fixture-dir <dir> --num-states <S> --G <G> --B <B> [--temp 0.1] [--greedy]\n");
 }
 
 int run_verify(int argc, char** argv) {
@@ -354,6 +358,299 @@ int run_design(int argc, char** argv) {
     return 0;
 }
 
+std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start < s.size()) {
+        size_t c = s.find(',', start);
+        if (c == std::string::npos) c = s.size();
+        std::string tok = s.substr(start, c - start);
+        if (!tok.empty()) out.push_back(tok);
+        start = c + 1;
+    }
+    return out;
+}
+
+// Parse 1-based binder residue positions & ranges like "26-36,54-61,100" -> sorted unique 0-based indices
+std::vector<int> parse_design_positions_1based(const std::string& spec) {
+    std::vector<int> out;
+    for (const auto& tok : split_csv(spec)) {
+        size_t dash = tok.find('-');
+        if (dash != std::string::npos) {
+            int lo = std::stoi(tok.substr(0, dash));
+            int hi = std::stoi(tok.substr(dash + 1));
+            for (int r = lo; r <= hi; ++r) out.push_back(r - 1);
+        } else {
+            out.push_back(std::stoi(tok) - 1);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+int run_multistate(int argc, char** argv) {
+    std::string weights_path, pdbs_csv, weights_csv, design_pos_spec, out_json;
+    std::string omit_str = "CX";
+    char binder_chain = 'B';
+    int num_seqs = 16, K = 48, seed = 42;
+    float temp = 0.1f;
+    bool greedy = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--weights" && i + 1 < argc) weights_path = argv[++i];
+        else if (a == "--pdbs" && i + 1 < argc) pdbs_csv = argv[++i];
+        else if (a == "--binder-chain" && i + 1 < argc) binder_chain = argv[++i][0];
+        else if (a == "--design-positions" && i + 1 < argc) design_pos_spec = argv[++i];
+        else if (a == "--state-weights" && i + 1 < argc) weights_csv = argv[++i];
+        else if (a == "--out-json" && i + 1 < argc) out_json = argv[++i];
+        else if (a == "--num-seqs" && i + 1 < argc) num_seqs = std::atoi(argv[++i]);
+        else if (a == "--temp" && i + 1 < argc) temp = std::stof(argv[++i]);
+        else if (a == "--omit" && i + 1 < argc) omit_str = argv[++i];
+        else if (a == "--K" && i + 1 < argc) K = std::atoi(argv[++i]);
+        else if (a == "--seed" && i + 1 < argc) seed = std::atoi(argv[++i]);
+        else if (a == "--greedy") greedy = true;
+        else { fprintf(stderr, "Unknown flag for multistate: %s\n", a.c_str()); return 1; }
+    }
+    auto pdb_paths = split_csv(pdbs_csv);
+    if (weights_path.empty() || pdb_paths.empty() || design_pos_spec.empty() || out_json.empty()) {
+        print_usage();
+        return 1;
+    }
+    if (num_seqs <= 0 || temp <= 0.0f || K <= 0) {
+        fprintf(stderr, "multistate requires --num-seqs > 0, --temp > 0, --K > 0\n");
+        return 1;
+    }
+    auto design_pos0 = parse_design_positions_1based(design_pos_spec);
+    int S_states = static_cast<int>(pdb_paths.size());
+    std::vector<float> state_w(S_states, 1.0f);
+    if (!weights_csv.empty()) {
+        auto ws = split_csv(weights_csv);
+        if (static_cast<int>(ws.size()) != S_states) {
+            fprintf(stderr, "--state-weights count (%zu) != --pdbs count (%d)\n", ws.size(), S_states);
+            return 1;
+        }
+        for (int s = 0; s < S_states; ++s) state_w[s] = std::stof(ws[s]);
+    }
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    MpnnConfig cfg;
+    cfg.top_k = K;
+    ProteinMPNNEngine eng;
+    eng.load_weights(weights_path, cfg);
+
+    struct StateData {
+        BackbonePose pose;
+        std::vector<float> X, mask;
+        std::vector<int32_t> res_idx, chain_lbl, S_true;
+        std::vector<int> binder_indices;
+    };
+    std::vector<StateData> sdata(S_states);
+    std::vector<MultistateBackbone> backbones(S_states);
+    int binder_len = -1;
+
+    for (int s = 0; s < S_states; ++s) {
+        auto& sd = sdata[s];
+        sd.pose = parse_hlt_pdb(pdb_paths[s]);
+        int L = sd.pose.length();
+        sd.X.assign(static_cast<size_t>(L) * 12, 0.0f);
+        sd.mask.assign(L, 1.0f);
+        sd.res_idx.assign(L, 0);
+        sd.chain_lbl.assign(L, 1);
+        sd.S_true = sd.pose.seq_mpnn;
+
+        std::map<char, int> chain_to_id;
+        int next_cid = 1;
+        for (int i = 0; i < L; ++i) {
+            auto it = chain_to_id.find(sd.pose.chain[i]);
+            int cid = 0;
+            if (it == chain_to_id.end()) {
+                cid = next_cid++;
+                chain_to_id[sd.pose.chain[i]] = cid;
+            } else {
+                cid = it->second;
+            }
+            sd.chain_lbl[i] = cid;
+            sd.res_idx[i] = 100 * (cid - 1) + i;
+            if (sd.pose.chain[i] == binder_chain) sd.binder_indices.push_back(i);
+            bool valid = true;
+            for (int a = 0; a < 4; ++a) {
+                for (int d = 0; d < 3; ++d) {
+                    float v = sd.pose.xyz[i][a][d];
+                    if (std::isfinite(v)) sd.X[i * 12 + a * 3 + d] = v;
+                    else { sd.X[i * 12 + a * 3 + d] = 0.0f; valid = false; }
+                }
+            }
+            sd.mask[i] = valid ? 1.0f : 0.0f;
+        }
+        if (sd.binder_indices.empty()) {
+            fprintf(stderr, "No binder chain '%c' residues found in %s\n", binder_chain, pdb_paths[s].c_str());
+            return 1;
+        }
+        if (binder_len < 0) binder_len = static_cast<int>(sd.binder_indices.size());
+        else if (static_cast<int>(sd.binder_indices.size()) != binder_len) {
+            fprintf(stderr, "Binder length mismatch across states (%zu vs %d)\n", sd.binder_indices.size(), binder_len);
+            return 1;
+        }
+        backbones[s] = {L, sd.X.data(), sd.mask.data(), sd.res_idx.data(), sd.chain_lbl.data(), sd.S_true.data(), state_w[s]};
+    }
+
+    // Build tied groups for valid designable binder positions
+    std::vector<std::vector<int32_t>> tied_groups;
+    std::vector<int> kept_binder_pos0;
+    for (int p0 : design_pos0) {
+        if (p0 < 0 || p0 >= binder_len) {
+            fprintf(stderr, "Design position %d out of binder length %d\n", p0 + 1, binder_len);
+            return 1;
+        }
+        std::vector<int32_t> grp(S_states);
+        for (int s = 0; s < S_states; ++s) grp[s] = sdata[s].binder_indices[p0];
+        tied_groups.push_back(std::move(grp));
+        kept_binder_pos0.push_back(p0);
+    }
+    int G = static_cast<int>(tied_groups.size());
+
+    MpnnSampleOptions opts;
+    opts.temperature = temp;
+    opts.greedy = greedy || (temp <= 1e-5f);
+    opts.omit_AAs[20] = 1.0f; // always omit X
+    for (char c : omit_str) {
+        int idx = aa1_to_mpnn(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        if (idx >= 0 && idx < 21) opts.omit_AAs[idx] = 1.0f;
+    }
+
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    std::vector<int32_t> group_order(static_cast<size_t>(num_seqs) * G);
+    std::vector<float> uniforms(static_cast<size_t>(num_seqs) * G);
+    for (int b = 0; b < num_seqs; ++b) {
+        std::vector<int32_t> perm(G);
+        for (int g = 0; g < G; ++g) {
+            perm[g] = g;
+            uniforms[static_cast<size_t>(b) * G + g] = ud(rng);
+        }
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (int g = 0; g < G; ++g) group_order[static_cast<size_t>(b) * G + g] = perm[g];
+    }
+
+    auto res = eng.sample_multistate(num_seqs, backbones, tied_groups, opts,
+                                     group_order.data(), opts.greedy ? nullptr : uniforms.data());
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    // Extract native binder sequence from state 0
+    std::string native_seq(binder_len, 'X');
+    for (int i = 0; i < binder_len; ++i) {
+        native_seq[i] = MPNN_ALPHABET[sdata[0].S_true[sdata[0].binder_indices[i]]];
+    }
+
+    std::ofstream jf(out_json);
+    if (!jf) { fprintf(stderr, "Failed to write %s\n", out_json.c_str()); return 1; }
+    jf << "{\n";
+    jf << "  \"num_states\": " << S_states << ",\n";
+    jf << "  \"binder_len\": " << binder_len << ",\n";
+    jf << "  \"num_designable\": " << G << ",\n";
+    jf << "  \"num_seqs\": " << num_seqs << ",\n";
+    jf << "  \"temperature\": " << temp << ",\n";
+    jf << "  \"timing_ms\": " << ms << ",\n";
+    jf << "  \"native_seq\": \"" << native_seq << "\",\n";
+    jf << "  \"sequences\": [\n";
+    for (int b = 0; b < num_seqs; ++b) {
+        std::string bseq(binder_len, 'X');
+        int same_cnt = 0;
+        for (int i = 0; i < binder_len; ++i) {
+            int pos0 = sdata[0].binder_indices[i];
+            int aa = res.state_S[0][static_cast<size_t>(b) * sdata[0].pose.length() + pos0];
+            bseq[i] = MPNN_ALPHABET[aa];
+            if (bseq[i] == native_seq[i]) ++same_cnt;
+        }
+        double seqid = binder_len > 0 ? static_cast<double>(same_cnt) / binder_len : 0.0;
+        auto fmt_num = [](float v) -> std::string {
+            return std::isfinite(v) ? std::to_string(v) : std::string("null");
+        };
+        jf << "    {\"sample\": " << b << ", \"seq\": \"" << bseq << "\", \"score\": " << fmt_num(res.combined_scores[b])
+           << ", \"seqid\": " << seqid << ", \"state_scores\": [";
+        for (int s = 0; s < S_states; ++s) {
+            if (s > 0) jf << ", ";
+            jf << fmt_num(res.state_scores[s][b]);
+        }
+        jf << "]}" << (b + 1 < num_seqs ? "," : "") << "\n";
+    }
+    jf << "  ]\n}\n";
+    jf.close();
+    printf("[cudesign-mpnn multistate] S=%d states, G=%d designable, B=%d seqs in %.2f ms -> %s\n",
+           S_states, G, num_seqs, ms, out_json.c_str());
+    return 0;
+}
+
+int run_multistate_verify(int argc, char** argv) {
+    std::string weights_path, fix_dir;
+    int S_states = 2, G = 0, B = 1, K = 48;
+    float temp = 0.1f;
+    bool greedy = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--weights" && i + 1 < argc) weights_path = argv[++i];
+        else if (a == "--fixture-dir" && i + 1 < argc) fix_dir = argv[++i];
+        else if (a == "--num-states" && i + 1 < argc) S_states = std::atoi(argv[++i]);
+        else if (a == "--G" && i + 1 < argc) G = std::atoi(argv[++i]);
+        else if (a == "--B" && i + 1 < argc) B = std::atoi(argv[++i]);
+        else if (a == "--K" && i + 1 < argc) K = std::atoi(argv[++i]);
+        else if (a == "--temp" && i + 1 < argc) temp = std::stof(argv[++i]);
+        else if (a == "--greedy") greedy = true;
+    }
+    if (weights_path.empty() || fix_dir.empty() || S_states < 1 || G < 1 || B < 1) {
+        print_usage();
+        return 1;
+    }
+    MpnnConfig cfg;
+    cfg.top_k = K;
+    ProteinMPNNEngine eng;
+    eng.load_weights(weights_path, cfg);
+
+    auto state_weights = read_raw_file<float>(fix_dir + "/state_weights.f32");
+    auto tied_flat = read_raw_file<int32_t>(fix_dir + "/tied_groups.i32");
+    auto group_order = read_raw_file<int32_t>(fix_dir + "/group_order.i32");
+    auto omit = read_raw_file<float>(fix_dir + "/omit_AAs.f32");
+
+    std::vector<std::vector<float>> Xs(S_states), masks(S_states);
+    std::vector<std::vector<int32_t>> ridxs(S_states), clbls(S_states), Strues(S_states);
+    std::vector<MultistateBackbone> bbs(S_states);
+    for (int s = 0; s < S_states; ++s) {
+        std::string p = fix_dir + "/s" + std::to_string(s) + "_";
+        Xs[s] = read_raw_file<float>(p + "X.f32");
+        masks[s] = read_raw_file<float>(p + "mask.f32");
+        ridxs[s] = read_raw_file<int32_t>(p + "residue_idx.i32");
+        clbls[s] = read_raw_file<int32_t>(p + "chain_labels.i32");
+        Strues[s] = read_raw_file<int32_t>(p + "S_true.i32");
+        int L = static_cast<int>(masks[s].size());
+        bbs[s] = {L, Xs[s].data(), masks[s].data(), ridxs[s].data(), clbls[s].data(), Strues[s].data(), state_weights[s]};
+    }
+    std::vector<std::vector<int32_t>> tied_groups(G, std::vector<int32_t>(S_states));
+    for (int g = 0; g < G; ++g) {
+        for (int s = 0; s < S_states; ++s) tied_groups[g][s] = tied_flat[g * S_states + s];
+    }
+
+    MpnnSampleOptions opts;
+    opts.temperature = temp;
+    opts.greedy = greedy;
+    for (int v = 0; v < 21; ++v) opts.omit_AAs[v] = omit[v];
+
+    std::vector<float> uniforms;
+    if (!greedy) uniforms = read_raw_file<float>(fix_dir + "/uniforms.f32");
+
+    auto res = eng.sample_multistate(B, bbs, tied_groups, opts, group_order.data(),
+                                     greedy ? nullptr : uniforms.data());
+    write_raw_file(fix_dir + "/cu_group_tokens.i32", res.group_tokens);
+    write_raw_file(fix_dir + "/cu_group_probs.f32", res.group_probs);
+    write_raw_file(fix_dir + "/cu_combined_scores.f32", res.combined_scores);
+    for (int s = 0; s < S_states; ++s) {
+        write_raw_file(fix_dir + "/cu_s" + std::to_string(s) + "_scores.f32", res.state_scores[s]);
+    }
+    printf("[cudesign-mpnn multistate-verify] S=%d G=%d B=%d complete\n", S_states, G, B);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -365,6 +662,8 @@ int main(int argc, char** argv) {
     if (cmd == "verify") return run_verify(argc, argv);
     if (cmd == "bench") return run_bench(argc, argv);
     if (cmd == "design") return run_design(argc, argv);
+    if (cmd == "multistate") return run_multistate(argc, argv);
+    if (cmd == "multistate-verify") return run_multistate_verify(argc, argv);
     print_usage();
     return 1;
 }

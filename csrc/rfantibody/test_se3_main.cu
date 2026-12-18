@@ -1,5 +1,6 @@
 #include "se3.cuh"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -40,11 +41,13 @@ void write_raw(const std::string& p, const std::vector<T>& v) {
 int main(int argc, char** argv) {
     std::string mode, dir;
     int L = 32;
+    bool check_fast = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
         else if (a == "--L" && i + 1 < argc) L = std::atoi(argv[++i]);
+        else if (a == "--check-fast") check_fast = true;
     }
     if (mode.empty() || dir.empty()) {
         fprintf(stderr, "Usage: cudesign-test-se3 --mode rf2|rfdiff --dir <fixture_dir> --L <L>\n");
@@ -161,6 +164,26 @@ int main(int argc, char** argv) {
 
     printf("Wrote zero-DGL CUDA SE3Transformer outputs to %s (mode=%s, L=%d, E=%d)\n",
            dir.c_str(), mode.c_str(), L, E);
+
+    if (check_fast) {
+        slab.build_bf16_shadow(stream);
+        BF16Shadow shadow{slab.raw_f32_base(), slab.raw_f32_count(), slab.raw_bf16_base()};
+        CUBLAS_CHECK(cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH));
+        scratch.reset();
+        se3_transformer_forward_f32(cublas, stream, cfg, w, graph, d_x0, d_x1, d_e0, d_out0, d_out1, scratch, &shadow);
+        std::vector<float> f_out0(L * cfg.l0_out), f_out1(L * cfg.l1_out * 3);
+        CUDA_CHECK(cudaMemcpyAsync(f_out0.data(), d_out0, f_out0.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(f_out1.data(), d_out1, f_out1.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        float max_d0 = 0.0f, max_d1 = 0.0f;
+        for (size_t i = 0; i < h_out0.size(); ++i) max_d0 = std::max(max_d0, std::fabs(h_out0[i] - f_out0[i]));
+        for (size_t i = 0; i < h_out1.size(); ++i) max_d1 = std::max(max_d1, std::fabs(h_out1[i] - f_out1[i]));
+        printf("[cudesign-test-se3] fast factorized vs exact: max_abs(out0)=%.3e max_abs(out1)=%.3e\n", max_d0, max_d1);
+        if (!std::isfinite(max_d0) || !std::isfinite(max_d1) || max_d0 > 5e-2f || max_d1 > 5e-2f) {
+            fprintf(stderr, "ERROR: fast SE3 parity failed!\n");
+            return 2;
+        }
+    }
 
     cudaFree(d_bi0); cudaFree(d_bi1); cudaFree(d_bo0); cudaFree(d_bo1);
     cudaFree(d_src); cudaFree(d_dst); cudaFree(d_dst_off); cudaFree(d_dst_eid);

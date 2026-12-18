@@ -98,17 +98,18 @@ All parity checks compare native CUDA outputs against deterministic upstream `Ro
   - **Fab H+L (`hu-4D5-8_Fv` + `rsv_site3`, 1 design × 1 seq, 6 CDR loops):** Sampled `L=475` (`binder=224`, `H1:7, H2:6, H3:6, L1:13, L2:7, L3:9`); **`AbPose = 2.46 ms`**, `load = 345.2 ms`, `RFdiffusion_Ab = 76.26 s`, `ProteinMPNN = 127.4 ms`, `RF2_Ab = 24.13 s`, **Total = `100.90 s`**, **`5,230.2 MiB`** VRAM, **`RF2_pLDDT = 0.9116`**, `.qv` verified by upstream `Quiver` (1,900 ATOM lines, `H/L/T` chains, 48 CDR labels).
 - **Blackwell (`sm_120`) Compatibility:** Upstream PyTorch 2.3+cu118+DGL fails on Blackwell RTX PRO 6000 (`no kernel image`), whereas `cuDesign` compiles and passes lossless parity natively on `sm_80;89;90;120;121`.
 
-### 3.4 Opt-In `--fast` Mode (BF16 Tensor Cores + Pure-FP32 `SE3` Basis + Whole-Cycle CUDA Graphs)
+### 3.4 Default `--fast` Mode (Hand-Tuned Tensor-Core Micro-Kernels + Factorized `SE3` + Whole-Cycle CUDA Graphs)
 
-While strict IEEE FP32 (`--exact`, `CUBLAS_PEDANTIC_MATH`) remains the default, `cudesign-rf2`, `cudesign-rfdiff`, and `cudesign-rfab` now also provide an opt-in `--fast` flag combining:
-- Contiguous GPU BF16 shadow weights (`BF16Shadow`) with FP32 Tensor Core accumulation, FP32 residuals, FP32 LayerNorms, and FP32 softmax across `TriMul`, `BiasedAxialAttn`, `MSARowAttn`, `MSAColAttn`, `MSA2Pair`, `FFN`, and `SE3` `RadialMLP`.
-- Pure-FP32 closed-form `l ∈ {0, 1, 2}` spherical harmonics / Wigner-3j basis (`compute_se3_basis_deg1_f32_kernel`, replacing 1/64th-rate FP64 on L40S/Blackwell) + register-cached `versatile_conv` contractions.
-- Whole-cycle 40-block trunk CUDA Graph capture in `RF2AbEngine` (cycles `1..recycles`, active in both `--exact` and `--fast`) alongside `RFdiffAbEngine` trunk CUDA Graphs.
+`cudesign-rf2`, `cudesign-rfdiff`, and `cudesign-rfab` provide two clean precision modes: **`--fast`** (default: hand-tuned Tensor-Core micro-kernels with FP32 accumulation, FP32 residuals, FP32 LayerNorms, and FP32 softmax) and **`--exact`** (opt-in strict lossless IEEE FP32):
+- **Factorized `SE3Transformer` Contraction + L2-Resident FP16 `d_kv` + 1-Pass Online Softmax + Deterministic Full-Graph CSR (`csrc/rfantibody/se3.cu`):** Reorders `RadialMLP.w2 + VersatileConvSE3` onto `N` nodes first (`T0[s, o, f, m]`), executes `kv_in0` + `kv_in1` + inline sparse spherical harmonics (`b00`/`b01`/`b11`) in a single warp-per-edge kernel (and likewise for `RFdiffusion_Ab`'s `fin_conv_out0`/`fin_conv_out1`), eliminates the `~812 MB` `radial_w` HBM buffer (~30× fewer FLOPs), stores `d_kv` in L2-resident FP16 (`~25 MB`), reads it once via 1-pass online softmax, and builds full-graph CSR deterministically with zero `atomicAdd`.
+- **Zero-Transpose Single-GEMM `BiasedAxialAttn` (`csrc/rfantibody/rf2_ops.cuh`):** Fuses `transpose_pair_ij + LN → FP16`, packs `[W_q; W_k; W_v; W_g]` into one `[4*HD, C]` FP16 GEMM (`AxialAttnCache`), replaces `H × L` tiny `M=32` `attn @ V` GEMMs with **1 single `H`-batched giant `[L*D, L] × [L, L]` GEMM**, and fuses the row transpose into the output gate permute for direct `beta = 1.0f` residual add.
+- **Shared `FusedTriMul` & `FusedTransition` (`csrc/common/fused_trimul.cuh`, `fused_transition.cuh`) + Whole-Cycle CUDA Graphs:** Generalized with bias support for `RF2_Ab` `TriMul` (`(128,32)` & `(64,32)`) and ReLU `FFN` (`(128,256)` & `(64,128)`), captured into persistent whole-cycle trunk CUDA Graphs in both `RF2AbEngine` and `RFdiffAbEngine`.
 
-#### Measured Performance & Parity on NVIDIA RTX PRO 6000 Blackwell (`VHH`, `L=364` / `L=370`)
+#### Measured Performance & Parity on NVIDIA RTX PRO 6000 Blackwell (`VHH L=364/370` & `Fab H+L L=475`)
 
-| Engine / Stage | `--exact` (Strict FP32, Default) | **`--fast` (BF16 TC + FP32 SE3 + Graph)** | Speedup vs FP32 | Accuracy (`--fast` vs `--exact`) | GPU VRAM (`--fast`) |
+| Engine / Stage | `--exact` FP32 | **`--fast` (Default)** | Speedup vs FP32 | Accuracy (`--fast` vs `--exact`) | GPU VRAM (`--fast`) |
 |---|---:|---:|---:|---|---:|
-| **`cudesign-rf2`** (10 recycles = 11 cycles, `L=364`) | `7,315.0 ms` (`665.0 ms/cycle`; `0.00016 Å` vs PyTorch) | **`4,163.4 ms` (`378.5 ms/cycle`)** | **`1.76×`** | `0.25 Å` Cα RMSD, `\|ΔpLDDT\|=0.00035`, `\|Δi_pAE\|=0.030` | `2,576.2 MiB` |
-| **`cudesign-rfdiff`** (50 steps, CUDA Graph, `L=364`) | `25,362.5 ms` (`507.3 ms/step`; `0.00013 Å` vs PyTorch) | **`13,431.3 ms` (`268.6 ms/step`)** | **`1.89×`** | `0.047 Å` (`t=50`), **`0.0038 Å`** (`t=49`) Cα RMSD | `2,404.2 MiB` |
-| **Full 3-Stage `cudesign-rfab run-all`** (`T=50`, 2 seqs, 10 recycles, 0 PDBs) | `41.35 s` (`25.96 s` RFdiff + `14.69 s` RF2) | **`23.21 s`** (`14.10 s` RFdiff + `106.6 ms` MPNN + `8.73 s` RF2) | **`1.78×`** | `rfdiff_pLDDT=0.9967`, `RF2_pLDDT=0.8957` | `4,536.2 MiB` |
+| **`cudesign-rf2`** (10 recycles = 11 cycles, VHH `L=364`) | `7,306.3 ms` (`664.2 ms/cycle`) | **`2,663.0 ms` (`242.1 ms/cycle`)** | **`2.74×`** | **`0.168 Å` Cα RMSD** (`0.152 Å` Kabsch), `\|ΔpLDDT\|=3.2e-5`, `\|Δi_pAE\|=0.022` | `2,482.5 MiB` |
+| **`cudesign-rfdiff`** (50 steps, CUDA Graph, VHH `L=364`) | `25,362.5 ms` (`507.3 ms/step`) | **`10,499.9 ms` (`210.0 ms/step`)** | **`2.42×`** | `0.0178 Å` (`t=50`), **`0.0032 Å`** (`t=49`) Cα RMSD | `2,298.5 MiB` |
+| **3-Stage `cudesign-rfab run-all` (VHH `L=370`, 1×1, `T=50`, `rec=10`)** | ~`33.3 s` | **`14.33 s`** (`11.07 s` RFdiff + `133 ms` MPNN + `2.86 s` RF2) | **`~2.3×`** | `rfdiff_pLDDT=0.9967`, `RF2_pLDDT=0.8941` | `4,386.5 MiB` |
+| **3-Stage `cudesign-rfab run-all` (Fab H+L `L=475`, 6 CDRs, 1×1)** | `100.90 s` (L40S) | **`25.86 s`** (`20.23 s` RFdiff + `59.6 ms` MPNN + `5.37 s` RF2) | — | `rfdiff_pLDDT=0.9920`, `RF2_pLDDT=0.9081` | `5,568.5 MiB` |

@@ -29,6 +29,7 @@ inline int aa3_to_mpnn(const std::string& aa3) {
         {"MET", 10}, {"ASN", 11}, {"PRO", 12}, {"GLN", 13}, {"ARG", 14},
         {"SER", 15}, {"THR", 16}, {"VAL", 17}, {"TRP", 18}, {"TYR", 19},
         {"UNK", 20}, {"GAP", 20}, {"MSE", 10},
+        {"HID", 6},  {"HIE", 6},  {"HIP", 6},  {"CYX", 1},
     };
     auto it = kMap.find(aa3);
     return it == kMap.end() ? 20 : it->second;
@@ -88,17 +89,24 @@ inline BackbonePose parse_hlt_pdblines(const std::vector<std::string>& lines,
     };
     std::map<ResKey, int> lookup;
     for (const auto& line : lines) {
+        if (line.compare(0, 6, "ENDMDL") == 0) break;
         if (line.size() < 54) continue;
         if (line.compare(0, 4, "ATOM") != 0) continue;
         char alt = line[16];
-        if (alt != ' ' && alt != 'A') continue;
+        if (alt != ' ' && alt != 'A' && alt != '1') continue;
         std::string aname = line.substr(12, 4);
-        aname.erase(0, aname.find_first_not_of(' '));
-        aname.erase(aname.find_last_not_of(' ') + 1);
-        if (aname != "CA") continue;
+        size_t first_ns = aname.find_first_not_of(' ');
+        if (first_ns == std::string::npos) continue;
+        aname = aname.substr(first_ns, aname.find_last_not_of(' ') - first_ns + 1);
+        if (aname != "N" && aname != "CA" && aname != "C" && aname != "O") continue;
 
         char ch = line[21];
-        int resno = std::stoi(line.substr(22, 4));
+        int resno = 0;
+        try {
+            resno = std::stoi(line.substr(22, 4));
+        } catch (...) {
+            continue;
+        }
         char icode = line[26];
         std::string aa3 = line.substr(17, 3);
         ResKey key{ch, resno, icode};
@@ -116,6 +124,7 @@ inline BackbonePose parse_hlt_pdblines(const std::vector<std::string>& lines,
 
     // Second pass: fill N, CA, C, O and parse REMARK PDBinfo-LABEL
     for (const auto& line : lines) {
+        if (line.compare(0, 6, "ENDMDL") == 0) break;
         if (line.rfind("REMARK PDBinfo-LABEL:", 0) == 0) {
             std::istringstream iss(line.substr(21));
             int resi1 = 0;
@@ -130,10 +139,11 @@ inline BackbonePose parse_hlt_pdblines(const std::vector<std::string>& lines,
         }
         if (line.size() < 54 || line.compare(0, 4, "ATOM") != 0) continue;
         char alt = line[16];
-        if (alt != ' ' && alt != 'A') continue;
+        if (alt != ' ' && alt != 'A' && alt != '1') continue;
         std::string aname = line.substr(12, 4);
-        aname.erase(0, aname.find_first_not_of(' '));
-        aname.erase(aname.find_last_not_of(' ') + 1);
+        size_t first_ns = aname.find_first_not_of(' ');
+        if (first_ns == std::string::npos) continue;
+        aname = aname.substr(first_ns, aname.find_last_not_of(' ') - first_ns + 1);
         int aidx = -1;
         if (aname == "N") aidx = 0;
         else if (aname == "CA") aidx = 1;
@@ -142,13 +152,19 @@ inline BackbonePose parse_hlt_pdblines(const std::vector<std::string>& lines,
         else continue;
 
         char ch = line[21];
-        int resno = std::stoi(line.substr(22, 4));
+        int resno = 0;
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        try {
+            resno = std::stoi(line.substr(22, 4));
+            x = std::stof(line.substr(30, 8));
+            y = std::stof(line.substr(38, 8));
+            z = std::stof(line.substr(46, 8));
+        } catch (...) {
+            continue;
+        }
         char icode = line[26];
         auto it = lookup.find(ResKey{ch, resno, icode});
         if (it == lookup.end()) continue;
-        float x = std::stof(line.substr(30, 8));
-        float y = std::stof(line.substr(38, 8));
-        float z = std::stof(line.substr(46, 8));
         pose.xyz[it->second][aidx] = {x, y, z};
     }
 

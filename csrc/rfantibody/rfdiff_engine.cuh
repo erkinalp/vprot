@@ -194,7 +194,7 @@ public:
     RFdiffAbEngine(const RFdiffAbEngine&) = delete;
     RFdiffAbEngine& operator=(const RFdiffAbEngine&) = delete;
 
-    void load_weights(const std::string& cudw_path, const RFdiffConfig& cfg = RFdiffConfig{}, bool fast_mode = false);
+    void load_weights(const std::string& cudw_path, const RFdiffConfig& cfg = RFdiffConfig{}, bool fast_mode = true);
 
     void set_fast_mode(bool enabled);
     bool fast_mode() const { return fast_mode_; }
@@ -228,6 +228,9 @@ public:
 
 private:
     const BF16Shadow* opt_bf16() const { return (fast_mode_ && shadow_.active()) ? &shadow_ : nullptr; }
+    const FusedTransitionCache* opt_trans_cache() const { return (fast_mode_ && !trans_cache_.empty()) ? &trans_cache_ : nullptr; }
+    const AxialAttnCache* opt_axial_cache() const { return (fast_mode_ && !axial_cache_.empty()) ? &axial_cache_ : nullptr; }
+    void ensure_fused_caches();
     void ensure_workspace(int L);
     void destroy_graph();
 
@@ -256,6 +259,8 @@ private:
     RFdiffConfig cfg_{};
     WeightSlab slab_;
     BF16Shadow shadow_{};
+    FusedTransitionCache trans_cache_;
+    AxialAttnCache axial_cache_;
     bool fast_mode_ = false;
     RFdiffWeights w_{};
     DeviceArena scratch_;

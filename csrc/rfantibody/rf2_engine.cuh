@@ -181,7 +181,7 @@ public:
     RF2AbEngine(const RF2AbEngine&) = delete;
     RF2AbEngine& operator=(const RF2AbEngine&) = delete;
 
-    void load_weights(const std::string& cudw_path, const RF2Config& cfg = RF2Config(), bool fast_mode = false);
+    void load_weights(const std::string& cudw_path, const RF2Config& cfg = RF2Config(), bool fast_mode = true);
 
     void set_fast_mode(bool enabled);
     bool fast_mode() const { return fast_mode_; }
@@ -199,6 +199,10 @@ public:
 
 private:
     const BF16Shadow* opt_bf16() const { return (fast_mode_ && shadow_.active()) ? &shadow_ : nullptr; }
+    const FusedTriMulCache* opt_trimul_cache() const { return (fast_mode_ && !trimul_cache_.empty()) ? &trimul_cache_ : nullptr; }
+    const FusedTransitionCache* opt_trans_cache() const { return (fast_mode_ && !trans_cache_.empty()) ? &trans_cache_ : nullptr; }
+    const AxialAttnCache* opt_axial_cache() const { return (fast_mode_ && !axial_cache_.empty()) ? &axial_cache_ : nullptr; }
+    void ensure_fused_caches();
     void ensure_workspace(int L);
     void destroy_graph();
 
@@ -226,6 +230,9 @@ private:
     RF2Config cfg_;
     WeightSlab slab_;
     BF16Shadow shadow_{};
+    FusedTriMulCache trimul_cache_;
+    FusedTransitionCache trans_cache_;
+    AxialAttnCache axial_cache_;
     bool fast_mode_ = false;
     RF2Weights w_{};
     cublasHandle_t cublas_ = nullptr;

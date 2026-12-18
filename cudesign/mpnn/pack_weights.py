@@ -1,7 +1,9 @@
-"""Pack ProteinMPNN PyTorch checkpoint (.pt) into flat 16B-aligned CUDW binary slab."""
+"""Pack ProteinMPNN / SolubleMPNN / AbMPNN checkpoints (.pt or ColabDesign .pkl) into CUDW binary slab."""
 from __future__ import annotations
 
 import argparse
+import pickle
+import re
 import struct
 from pathlib import Path
 from typing import Dict
@@ -62,19 +64,90 @@ def write_cudw(tensors: Dict[str, np.ndarray], out_path: Path) -> None:
     print(f"Wrote {len(names)} tensors ({cur / 1e6:.2f} MB slab) -> {out_path}")
 
 
+def _convert_haiku_abmpnn_pkl(sd: dict) -> Dict[str, np.ndarray]:
+    """Convert ColabDesign/Haiku ProteinMPNN/AbMPNN parameter tree to PyTorch ProteinMPNN tensor names."""
+    tensors: Dict[str, np.ndarray] = {}
+
+    def _arr(val: object, transpose_2d: bool = False) -> np.ndarray:
+        a = np.asarray(val, dtype=np.float32)
+        if transpose_2d and a.ndim == 2:
+            a = np.ascontiguousarray(a.T)
+        return np.ascontiguousarray(a)
+
+    for mod_path, params in sd.items():
+        if not isinstance(params, dict):
+            continue
+        if mod_path.endswith("positional_encodings/~/embedding_linear"):
+            tensors["features.embeddings.linear.weight"] = _arr(params["w"], transpose_2d=True)
+            tensors["features.embeddings.linear.bias"] = _arr(params["b"])
+        elif mod_path.endswith("edge_embedding"):
+            tensors["features.edge_embedding.weight"] = _arr(params["w"], transpose_2d=True)
+        elif mod_path.endswith("norm_edges"):
+            tensors["features.norm_edges.weight"] = _arr(params["scale"])
+            tensors["features.norm_edges.bias"] = _arr(params["offset"])
+        elif mod_path.endswith("/~/W_e"):
+            tensors["W_e.weight"] = _arr(params["w"], transpose_2d=True)
+            tensors["W_e.bias"] = _arr(params["b"])
+        elif mod_path.endswith("/~/embed_token"):
+            # Embedding lookup table is already [21, 128]
+            tensors["W_s.weight"] = _arr(params["W_s"], transpose_2d=False)
+        elif mod_path.endswith("/~/W_out"):
+            tensors["W_out.weight"] = _arr(params["w"], transpose_2d=True)
+            tensors["W_out.bias"] = _arr(params["b"])
+        else:
+            m_enc = re.search(r"enc(\d+)_(norm\d+|W\d+|dense_W_in|dense_W_out)$", mod_path)
+            m_dec = re.search(r"dec(\d+)_(norm\d+|W\d+|dense_W_in|dense_W_out)$", mod_path)
+            if m_enc or m_dec:
+                kind = "encoder_layers" if m_enc else "decoder_layers"
+                m = m_enc or m_dec
+                assert m is not None
+                layer_idx, sub = m.group(1), m.group(2)
+                prefix = f"{kind}.{layer_idx}."
+                if sub.startswith("norm"):
+                    tensors[f"{prefix}{sub}.weight"] = _arr(params["scale"])
+                    tensors[f"{prefix}{sub}.bias"] = _arr(params["offset"])
+                elif sub == "dense_W_in":
+                    tensors[f"{prefix}dense.W_in.weight"] = _arr(params["w"], transpose_2d=True)
+                    tensors[f"{prefix}dense.W_in.bias"] = _arr(params["b"])
+                elif sub == "dense_W_out":
+                    tensors[f"{prefix}dense.W_out.weight"] = _arr(params["w"], transpose_2d=True)
+                    tensors[f"{prefix}dense.W_out.bias"] = _arr(params["b"])
+                else:
+                    tensors[f"{prefix}{sub}.weight"] = _arr(params["w"], transpose_2d=True)
+                    tensors[f"{prefix}{sub}.bias"] = _arr(params["b"])
+
+    if len(tensors) != 118:
+        raise ValueError(f"Expected 118 ProteinMPNN tensors from Haiku .pkl, got {len(tensors)}")
+    return tensors
+
+
 def pack_proteinmpnn(ckpt_path: Path, out_path: Path) -> None:
+    if ckpt_path.suffix.lower() in (".pkl", ".pickle"):
+        with ckpt_path.open("rb") as fh:
+            ckpt = pickle.load(fh)
+        sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+        tensors = _convert_haiku_abmpnn_pkl(sd)
+        write_cudw(tensors, out_path)
+        return
+
     import torch
 
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     sd = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
     tensors = {}
     for k, v in sd.items():
-        tensors[k] = v.detach().cpu().to(torch.float32).numpy()
+        if not isinstance(v, torch.Tensor):
+            continue
+        t = v.detach().cpu()
+        if t.is_floating_point():
+            tensors[k] = t.to(torch.float32).numpy()
+        elif t.dtype in (torch.int32, torch.int64):
+            tensors[k] = t.numpy()
     write_cudw(tensors, out_path)
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Pack ProteinMPNN .pt checkpoint into CUDW format.")
+    p = argparse.ArgumentParser(description="Pack ProteinMPNN/AbMPNN .pt or .pkl checkpoint into CUDW format.")
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()

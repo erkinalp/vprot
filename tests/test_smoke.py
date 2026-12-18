@@ -339,8 +339,8 @@ def test_boltzgen_pipeline_chain_mapping_and_cli_help(capsys, tmp_path: Path, mo
 
     captured_cmd: list[str] = []
 
-    def fake_run(cmd, check=False):
-        captured_cmd.extend(cmd)
+    def fake_run(cmd, check=False, **kw):
+        captured_cmd[:] = cmd
         (out_dir / "designs.json").write_text(
             json.dumps(
                 {
@@ -362,11 +362,14 @@ def test_boltzgen_pipeline_chain_mapping_and_cli_help(capsys, tmp_path: Path, mo
         )
         return subprocess.CompletedProcess(cmd, 0)
 
+    seen_exact_fp32: list[bool] = []
+
     class FakeServer:
         def __init__(self, serve_dir, *, weights_dir=None, exact_fp32=False, **kwargs):
             self.serve_dir = Path(serve_dir)
             self.weights_dir = weights_dir
             self.exact_fp32 = exact_fp32
+            seen_exact_fp32.append(bool(exact_fp32))
 
         def __enter__(self):
             return self
@@ -406,7 +409,25 @@ def test_boltzgen_pipeline_chain_mapping_and_cli_help(capsys, tmp_path: Path, mo
     )
     # Explicit S_msa=5 must NOT be overwritten by meta.json's S_msa=2
     assert captured_cmd[captured_cmd.index("--S") + 1] == "5"
+    # Default precision mode must be --fast (and refold exact_fp32=False)
+    assert "--fast" in captured_cmd
+    assert "--exact" not in captured_cmd
+    assert seen_exact_fp32 == [False]
     assert len(manifest["candidates"]) == 2
     assert manifest["candidates"][0]["design_id"] == "d0000_s01"
     assert manifest["candidates"][0]["refold"]["ranking_score"] == 0.85
     assert (out_dir / "ranked_designs.json").is_file()
+
+    # Opt-in --exact via CLI must forward --exact to native binary & exact_fp32=True to refold
+    rc = bg_pipe.main([
+        "--weights", str(tmp_path / "bg.cudw"),
+        "--if-weights", str(tmp_path / "if.cudw"),
+        "--out-dir", str(out_dir),
+        "--fixture", str(fixture),
+        "--steps", "10", "--num-designs", "1", "--batch-size", "1", "--seqs-per-design", "2",
+        "--exact", "--refold", "--boltz2-weights", str(tmp_path / "b2_weights"),
+    ])
+    assert rc == 0
+    assert "--exact" in captured_cmd
+    assert "--fast" not in captured_cmd
+    assert seen_exact_fp32[-1] is True

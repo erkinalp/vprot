@@ -2,6 +2,8 @@
 
 #include "boltz_embedder.cuh"
 #include "boltz_ops.cuh"
+#include "fused_transition.cuh"
+#include "fused_trimul.cuh"
 
 #include <cstdint>
 #include <string>
@@ -231,7 +233,8 @@ void run_transition_f32(cublasHandle_t cublas, cudaStream_t stream,
 void run_transition_bf16(cublasHandle_t cublas, cudaStream_t stream,
                          const float* X, const TransitionWeights& w, const BF16Shadow& sh,
                          float* Y, int rows, int D, int H, int D_out, DeviceArena& scratch,
-                         float beta_out = 0.0f);
+                         float beta_out = 0.0f,
+                         const FusedTransitionCache* trans_cache = nullptr);
 
 void run_pairformer_noseq_layer_f32(cublasHandle_t cublas, cudaStream_t stream,
                                     float* d_z, const float* d_pair_mask,
@@ -243,7 +246,10 @@ void run_pairformer_noseq_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
                                      float* d_z, const float* d_pair_mask,
                                      const PairformerNoSeqLayerWeights& w, const BF16Shadow& sh,
                                      int N, int C, int tri_h_width, int tri_n_heads,
-                                     DeviceArena& scratch);
+                                     DeviceArena& scratch,
+                                     const FusedTriMulCache* trimul_cache = nullptr,
+                                     const FusedAttnCache* attn_cache = nullptr,
+                                     const FusedTransitionCache* trans_cache = nullptr);
 
 void run_pairformer_layer_f32(cublasHandle_t cublas, cudaStream_t stream,
                               float* d_s, float* d_z,
@@ -259,7 +265,10 @@ void run_pairformer_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
                                const PairformerLayerWeights& w, const BF16Shadow& sh,
                                int N, int C_s, int C_z, int n_heads_s,
                                int tri_h_width, int tri_n_heads,
-                               DeviceArena& scratch);
+                               DeviceArena& scratch,
+                               const FusedTriMulCache* trimul_cache = nullptr,
+                               const FusedAttnCache* attn_cache = nullptr,
+                               const FusedTransitionCache* trans_cache = nullptr);
 
 class BoltzGenEngine {
 public:
@@ -267,7 +276,7 @@ public:
     ~BoltzGenEngine();
 
     void load_weights(const std::string& cudw_path, const BoltzGenConfig& cfg = BoltzGenConfig{},
-                      bool fast_mode = false);
+                      bool fast_mode = true);
 
     // Toggle BF16 Tensor Core fast mode (requires BF16 shadow; auto-built on demand)
     void set_fast_mode(bool enabled);
@@ -305,6 +314,10 @@ private:
     cublasHandle_t cublas_ = nullptr;
     WeightSlab slab_;
     BF16Shadow shadow_;
+    FusedTriMulCache trimul_cache_;
+    FusedAttnCache attn_cache_;
+    FusedTransitionCache trans_cache_;
+    MergedCondTransCache cond_trans_cache_;
     bool fast_mode_ = false;
     BoltzGenConfig cfg_;
     BoltzGenWeights w_;
@@ -326,6 +339,9 @@ private:
     float* d_atom_enc_bias_ = nullptr;   // [K_win, 32, 128, 12]
     float* d_atom_dec_bias_ = nullptr;   // [K_win, 32, 128, 12]
     float* d_tok_trans_bias_ = nullptr;  // [N, N, 384]
+    __half* d_atom_enc_bias_h16_ = nullptr;  // [3, 4, K_win, 32, 128] (* LOG2E)
+    __half* d_atom_dec_bias_h16_ = nullptr;  // [3, 4, K_win, 32, 128] (* LOG2E)
+    __half* d_tok_trans_bias_h16_ = nullptr; // [24, 16, N, N_pad8] (* LOG2E)
     float* d_atom_mask_ = nullptr;       // [M]
     float* d_atom_mask_k_ = nullptr;     // [K_win, 128]
     float* d_tok_mask_ = nullptr;        // [N]
@@ -338,7 +354,13 @@ private:
     float* d_step_r_in_ = nullptr;       // [step_batch_cap_, M, 3] (pre-scaled c_in * r_noisy)
     float* d_step_c_noise_ = nullptr;    // [1]
     float* d_step_r_out_ = nullptr;      // [step_batch_cap_, M, 3] (r_update)
+    float* d_sampler_x_ = nullptr;       // [step_batch_cap_, M, 3] GPU-resident EDM trajectory coords
     int step_batch_cap_ = 0;
+
+    // Precomputed step-invariant conditioning for AtomEncoder (3) + AtomDecoder (3) layers
+    float* d_atom_cond_slab_ = nullptr;
+    std::vector<PrecomputedLayerCond> atom_enc_cond_;
+    std::vector<PrecomputedLayerCond> atom_dec_cond_;
 
     cudaGraph_t diff_graph_ = nullptr;
     cudaGraphExec_t diff_graph_exec_ = nullptr;
@@ -354,6 +376,7 @@ private:
     const void* diff_graph_scratch_base_ = nullptr;
 
     void destroy_diff_graph();
+    void ensure_fused_caches();
     void free_design_buffers();
     void alloc_design_buffers(int M, int N);
     void ensure_step_buffers(int B_samp);

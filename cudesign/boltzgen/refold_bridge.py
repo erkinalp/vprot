@@ -174,7 +174,9 @@ def refold_oneshot(
             cmd.append("--exact")
         if extra_flags:
             cmd.extend(extra_flags)
-        proc = subprocess.run(cmd, check=False)
+        from cudesign.runtime import native_library_env
+
+        proc = subprocess.run(cmd, check=False, env=native_library_env())
         conf = _load_summary_confidences(out) if proc.returncode == 0 else {}
         return RefoldResult(
             design_id=str(job_spec.get("name", out.stem)),
@@ -248,12 +250,15 @@ class Boltz2RefoldServer:
             cmd.append("--exact")
         cmd.extend(self.extra_server_flags)
 
+        from cudesign.runtime import native_library_env
+
         self._proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            env=native_library_env(),
         )
         deadline = time.monotonic() + self.startup_timeout_s
         assert self._proc.stdout is not None

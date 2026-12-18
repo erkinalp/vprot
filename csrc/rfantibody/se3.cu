@@ -767,6 +767,559 @@ __global__ void conv_se3_pool_self_kernel(
 }
 
 // ============================================================================
+// Factorized Exact Contraction & Online Softmax Kernels (--fast mode)
+// Algebraically identical to RadialMLP.w2 + VersatileConvSE3, eliminating
+// ~30x FLOPs and the entire [E, c_out*c_in*freq] HBM radial_w buffer!
+// ============================================================================
+
+__global__ void build_full_graph_dst_csr_kernel(int32_t* __restrict__ dst_offsets,
+                                                int32_t* __restrict__ dst_edge_ids,
+                                                int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int deg = (N > 0) ? (N - 1) : 0;
+    int E = N * deg;
+    if (idx <= N) {
+        dst_offsets[idx] = idx * deg;
+    }
+    if (idx < E) {
+        int v = idx / deg;
+        int p = idx % deg;
+        int i = (p < v) ? p : (p + 1);
+        int r = (v < i) ? v : (v - 1);
+        dst_edge_ids[idx] = i * deg + r;
+    }
+}
+
+// Compute T0[s, o, f, m] = sum_{i=0}^{c_in-1} x0[s, i] * W2[((o*c_in + i)*2 + f)*mid + m]
+__global__ void factorize_se3_in0_kernel(
+    const float* __restrict__ x0,      // [N, c_in]
+    const float* __restrict__ w2_in0,  // [c_out * c_in * 2, mid]
+    float* __restrict__ T0,            // [N, c_out, 2, mid]
+    int N, int c_in, int c_out, int mid) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(N) * c_out * 2 * mid;
+    if (idx >= total) return;
+    int m = static_cast<int>(idx % mid);
+    size_t t = idx / mid;
+    int f = static_cast<int>(t % 2);
+    t /= 2;
+    int o = static_cast<int>(t % c_out);
+    int s = static_cast<int>(t / c_out);
+    const float* xs = x0 + static_cast<size_t>(s) * c_in;
+    const float* wbase = w2_in0 + (static_cast<size_t>(o) * c_in * 2 + f) * mid + m;
+    float acc = 0.0f;
+    for (int i = 0; i < c_in; ++i) {
+        acc += xs[i] * wbase[static_cast<size_t>(i) * (2 * mid)];
+    }
+    T0[idx] = acc;
+}
+
+// Compute Tf0[s, o, p, m] for RFdiffusion final ConvSE3 out0 (p=0: h0*f0; p=1..3: h1[p-1]*f1)
+__global__ void factorize_se3_fin0_kernel(
+    const float* __restrict__ h0,     // [N, c_in]
+    const float* __restrict__ h1,     // [N, c_in, 3]
+    const float* __restrict__ w2_f0,  // [c_out * c_in * 2, mid]
+    float* __restrict__ Tf0,          // [N, c_out, 4, mid]
+    int N, int c_in, int c_out, int mid) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(N) * c_out * 4 * mid;
+    if (idx >= total) return;
+    int m = static_cast<int>(idx % mid);
+    size_t t = idx / mid;
+    int p = static_cast<int>(t % 4);
+    t /= 4;
+    int o = static_cast<int>(t % c_out);
+    int s = static_cast<int>(t / c_out);
+    int f = (p == 0) ? 0 : 1;
+    const float* wbase = w2_f0 + (static_cast<size_t>(o) * c_in * 2 + f) * mid + m;
+    float acc = 0.0f;
+    if (p == 0) {
+        const float* h0s = h0 + static_cast<size_t>(s) * c_in;
+        for (int i = 0; i < c_in; ++i) {
+            acc += h0s[i] * wbase[static_cast<size_t>(i) * (2 * mid)];
+        }
+    } else {
+        int a = p - 1;
+        const float* h1s = h1 + static_cast<size_t>(s) * c_in * 3 + a;
+        for (int i = 0; i < c_in; ++i) {
+            acc += h1s[i * 3] * wbase[static_cast<size_t>(i) * (2 * mid)];
+        }
+    }
+    Tf0[idx] = acc;
+}
+
+// Compute Tf1[s, o, p, m] for RFdiffusion final ConvSE3 out1 (p=0: h0*f0; p=1+l*3+(f-1): h1[l]*f)
+__global__ void factorize_se3_fin1_kernel(
+    const float* __restrict__ h0,     // [N, c_in]
+    const float* __restrict__ h1,     // [N, c_in, 3]
+    const float* __restrict__ w2_f1,  // [c_out * c_in * 4, mid]
+    float* __restrict__ Tf1,          // [N, c_out, 10, mid]
+    int N, int c_in, int c_out, int mid) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(N) * c_out * 10 * mid;
+    if (idx >= total) return;
+    int m = static_cast<int>(idx % mid);
+    size_t t = idx / mid;
+    int p = static_cast<int>(t % 10);
+    t /= 10;
+    int o = static_cast<int>(t % c_out);
+    int s = static_cast<int>(t / c_out);
+    float acc = 0.0f;
+    if (p == 0) {
+        const float* h0s = h0 + static_cast<size_t>(s) * c_in;
+        const float* wbase = w2_f1 + (static_cast<size_t>(o) * c_in * 4 + 0) * mid + m;
+        for (int i = 0; i < c_in; ++i) {
+            acc += h0s[i] * wbase[static_cast<size_t>(i) * (4 * mid)];
+        }
+    } else {
+        int pm = p - 1;
+        int l = pm / 3;
+        int f = (pm % 3) + 1;
+        const float* h1s = h1 + static_cast<size_t>(s) * c_in * 3 + l;
+        const float* wbase = w2_f1 + (static_cast<size_t>(o) * c_in * 4 + f) * mid + m;
+        for (int i = 0; i < c_in; ++i) {
+            acc += h1s[i * 3] * wbase[static_cast<size_t>(i) * (4 * mid)];
+        }
+    }
+    Tf1[idx] = acc;
+}
+
+__device__ __forceinline__ void compute_se3_sh_scalars_f32(
+    float x, float y, float z,
+    float& b00, float b01[3], float& d0,
+    float& q1x, float& q1y, float& q1z,
+    float& k00, float& k11, float& k22, float& k01, float& k02, float& k12) {
+    float r2 = x * x + y * y + z * z;
+    float inv_r = (r2 > 0.0f) ? rsqrtf(r2) : 0.0f;
+    float nx = x * inv_r;
+    float ny = y * inv_r;
+    float nz = z * inv_r;
+
+    constexpr float kY0 = 0.28209479177387814f;
+    constexpr float kY1 = 0.4886025119029199f;
+    constexpr float kY2_off = 1.0925484305920792f;
+    constexpr float kY2_2 = 0.31539156525252005f;
+    constexpr float kY2_4 = 0.5462742152960396f;
+    constexpr float kInvSqrt3 = 0.57735026918962576f;
+    constexpr float kInvSqrt6 = 0.40824829046386302f;
+    constexpr float kC2a = 0.18257418583505541f;
+    constexpr float kC2b = 0.31622776601683794f;
+    constexpr float kC2c = 0.36514837167011088f;
+
+    float y1x = kY1 * nx, y1y = kY1 * ny, y1z = kY1 * nz;
+    float y2_0 = kY2_off * nx * nz;
+    float y2_1 = kY2_off * nx * ny;
+    float y2_2 = kY2_2 * (2.0f * ny * ny - nx * nx - nz * nz);
+    float y2_3 = kY2_off * ny * nz;
+    float y2_4 = kY2_4 * (nz * nz - nx * nx);
+
+    b00 = kY0;
+    b01[0] = y1x * kInvSqrt3;
+    b01[1] = y1y * kInvSqrt3;
+    b01[2] = y1z * kInvSqrt3;
+    d0 = kY0 * kInvSqrt3;
+    q1x = kInvSqrt6 * y1x;
+    q1y = kInvSqrt6 * y1y;
+    q1z = kInvSqrt6 * y1z;
+    k00 = -kC2a * y2_2 - kC2b * y2_4;
+    k11 =  kC2c * y2_2;
+    k22 = -kC2a * y2_2 + kC2b * y2_4;
+    k01 =  kC2b * y2_1;
+    k02 =  kC2b * y2_0;
+    k12 =  kC2b * y2_3;
+}
+
+// Single fused warp-per-edge kernel computing kv[e, 2*C_val, 4] from factorized T0, hid0, hid1, x1, w2_in1, rel_pos!
+// Requires mid == 32 and c_in1 <= 4. Zero radial_w HBM, zero basis HBM!
+__global__ void fused_se3_kv01_warp_kernel(
+    const float* __restrict__ T0,              // [N, c_out, 2, 32]
+    const float* __restrict__ x1,              // [N, c_in1, 3]
+    const float* __restrict__ w2_in1,          // [c_out * c_in1 * 4, 32] FP32 (fits in 24KB L1!)
+    const __nv_bfloat16* __restrict__ hid0,    // [E, 32]
+    const __nv_bfloat16* __restrict__ hid1,    // [E, 32]
+    const int32_t* __restrict__ src_idx,       // [E]
+    const float* __restrict__ rel_pos,         // [E, 3]
+    __half* __restrict__ kv_out,               // [E, c_out, 4] FP16 (25MB -> L2-cache resident!)
+    int E, int c_out, int c_in1) {
+    int e = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (e >= E) return;
+    int m = threadIdx.x & 31;
+    int s = src_idx[e];
+
+    float h0_m = __bfloat162float(hid0[static_cast<size_t>(e) * 32 + m]);
+    float h1_m = __bfloat162float(hid1[static_cast<size_t>(e) * 32 + m]);
+
+    float b00, b01[3], d0, q1x, q1y, q1z, k00, k11, k22, k01, k02, k12;
+    compute_se3_sh_scalars_f32(rel_pos[e * 3 + 0], rel_pos[e * 3 + 1], rel_pos[e * 3 + 2],
+                               b00, b01, d0, q1x, q1y, q1z, k00, k11, k22, k01, k02, k12);
+
+    // Precompute x1[s, i, l] * basis_in1[e, l, f, k] in warp-uniform registers (c_in1 <= 4)
+    float xb0[4], xb1[4][3], xb2[4][3], xb3[4][3];
+    const float* x1s = x1 + static_cast<size_t>(s) * c_in1 * 3;
+    for (int i = 0; i < c_in1; ++i) {
+        float vx = x1s[i * 3 + 0], vy = x1s[i * 3 + 1], vz = x1s[i * 3 + 2];
+        xb0[i] = vx * b01[0] + vy * b01[1] + vz * b01[2];
+        xb1[i][0] = d0 * vx;
+        xb1[i][1] = d0 * vy;
+        xb1[i][2] = d0 * vz;
+        xb2[i][0] = -q1z * vy + q1y * vz;
+        xb2[i][1] =  q1z * vx - q1x * vz;
+        xb2[i][2] = -q1y * vx + q1x * vy;
+        xb3[i][0] = k00 * vx + k01 * vy + k02 * vz;
+        xb3[i][1] = k01 * vx + k11 * vy + k12 * vz;
+        xb3[i][2] = k02 * vx + k12 * vy + k22 * vz;
+    }
+
+    const float* T0s = T0 + static_cast<size_t>(s) * c_out * 64;
+    __half* kve = kv_out + static_cast<size_t>(e) * c_out * 4;
+
+    for (int o = 0; o < c_out; ++o) {
+        const float* t0o = T0s + static_cast<size_t>(o) * 64;
+        float t0_0 = h0_m * t0o[m];
+        float t0_1 = h0_m * t0o[32 + m];
+        float p0 = t0_0 * b00;
+        float p1 = t0_1 * b01[0];
+        float p2 = t0_1 * b01[1];
+        float p3 = t0_1 * b01[2];
+
+        for (int i = 0; i < c_in1; ++i) {
+            const float* woi = w2_in1 + static_cast<size_t>(o * c_in1 + i) * 128;
+            float r0 = h1_m * woi[0 * 32 + m];
+            float r1 = h1_m * woi[1 * 32 + m];
+            float r2 = h1_m * woi[2 * 32 + m];
+            float r3 = h1_m * woi[3 * 32 + m];
+            p0 += r0 * xb0[i];
+            p1 += r1 * xb1[i][0] + r2 * xb2[i][0] + r3 * xb3[i][0];
+            p2 += r1 * xb1[i][1] + r2 * xb2[i][1] + r3 * xb3[i][1];
+            p3 += r1 * xb1[i][2] + r2 * xb2[i][2] + r3 * xb3[i][2];
+        }
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            p0 += __shfl_down_sync(0xffffffffu, p0, off);
+            p1 += __shfl_down_sync(0xffffffffu, p1, off);
+            p2 += __shfl_down_sync(0xffffffffu, p2, off);
+            p3 += __shfl_down_sync(0xffffffffu, p3, off);
+        }
+        if (m == 0) {
+            __half2 h01 = __floats2half2_rn(p0, p1);
+            __half2 h23 = __floats2half2_rn(p2, p3);
+            uint2 u;
+            u.x = *reinterpret_cast<uint32_t*>(&h01);
+            u.y = *reinterpret_cast<uint32_t*>(&h23);
+            *reinterpret_cast<uint2*>(kve + o * 4) = u;
+        }
+    }
+}
+
+// Single fused warp-per-edge kernel for RFdiffusion final ConvSE3 (out0 + out1 simultaneously, zero radial_w/basis HBM!)
+__global__ void fused_se3_fin_conv_warp_kernel(
+    const float* __restrict__ Tf0,          // [N, l0_out, 4, 32]
+    const float* __restrict__ Tf1,          // [N, l1_out, 10, 32]
+    const __nv_bfloat16* __restrict__ hid0, // [E, 32]
+    const __nv_bfloat16* __restrict__ hid1, // [E, 32]
+    const int32_t* __restrict__ src_idx,    // [E]
+    const float* __restrict__ rel_pos,      // [E, 3]
+    float* __restrict__ eout0,              // [E, l0_out]
+    float* __restrict__ eout1,              // [E, l1_out, 3]
+    int E, int l0_out, int l1_out) {
+    int e = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (e >= E) return;
+    int m = threadIdx.x & 31;
+    int s = src_idx[e];
+
+    float h0_m = __bfloat162float(hid0[static_cast<size_t>(e) * 32 + m]);
+    float h1_m = __bfloat162float(hid1[static_cast<size_t>(e) * 32 + m]);
+
+    float b00, b01[3], d0, q1x, q1y, q1z, k00, k11, k22, k01, k02, k12;
+    compute_se3_sh_scalars_f32(rel_pos[e * 3 + 0], rel_pos[e * 3 + 1], rel_pos[e * 3 + 2],
+                               b00, b01, d0, q1x, q1y, q1z, k00, k11, k22, k01, k02, k12);
+
+    const float* Tf0s = Tf0 + static_cast<size_t>(s) * l0_out * 128;
+    float* dst0 = eout0 + static_cast<size_t>(e) * l0_out;
+    for (int o = 0; o < l0_out; ++o) {
+        const float* tf = Tf0s + static_cast<size_t>(o) * 128;
+        float p = h0_m * (tf[0 * 32 + m] * b00
+                        + tf[1 * 32 + m] * b01[0]
+                        + tf[2 * 32 + m] * b01[1]
+                        + tf[3 * 32 + m] * b01[2]);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) p += __shfl_down_sync(0xffffffffu, p, off);
+        if (m == 0) dst0[o] = p;
+    }
+
+    const float* Tf1s = Tf1 + static_cast<size_t>(s) * l1_out * 320;
+    float* dst1 = eout1 + static_cast<size_t>(e) * l1_out * 3;
+    for (int o = 0; o < l1_out; ++o) {
+        const float* tf = Tf1s + static_cast<size_t>(o) * 320;
+        float t0  = tf[0 * 32 + m];
+        float t10 = tf[1 * 32 + m], t11 = tf[2 * 32 + m], t12 = tf[3 * 32 + m];
+        float t20 = tf[4 * 32 + m], t21 = tf[5 * 32 + m], t22 = tf[6 * 32 + m];
+        float t30 = tf[7 * 32 + m], t31 = tf[8 * 32 + m], t32 = tf[9 * 32 + m];
+        float p0 = h1_m * (t0 * b01[0] + t10 * d0 - t21 * q1z + t31 * q1y + t12 * k00 + t22 * k01 + t32 * k02);
+        float p1 = h1_m * (t0 * b01[1] + t20 * d0 + t11 * q1z - t31 * q1x + t12 * k01 + t22 * k11 + t32 * k12);
+        float p2 = h1_m * (t0 * b01[2] + t30 * d0 - t11 * q1y + t21 * q1x + t12 * k02 + t22 * k12 + t32 * k22);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            p0 += __shfl_down_sync(0xffffffffu, p0, off);
+            p1 += __shfl_down_sync(0xffffffffu, p1, off);
+            p2 += __shfl_down_sync(0xffffffffu, p2, off);
+        }
+        if (m == 0) {
+            dst1[o * 3 + 0] = p0;
+            dst1[o * 3 + 1] = p1;
+            dst1[o * 3 + 2] = p2;
+        }
+    }
+}
+
+// 1-Pass Online-Softmax Fused AttentionSE3 Kernel reading FP16 d_kv (L2-resident on L40S/Blackwell! d_head <= 32)
+__global__ void fused_attention_se3_online_f16_kernel(
+    const __half* __restrict__ kv,            // [E, 2 * C_val, 4] FP16
+    const float* __restrict__ Q,              // [N, C_val, 4]
+    const int32_t* __restrict__ dst_offsets,  // [N + 1]
+    const int32_t* __restrict__ dst_edge_ids, // [E]
+    float* __restrict__ z0_out,               // [N, C_val]
+    float* __restrict__ z1_out,               // [N, C_val, 3]
+    int N, int C_val, int num_heads) {
+    int vh = blockIdx.x;
+    if (vh >= N * num_heads) return;
+    int v = vh / num_heads;
+    int h = vh % num_heads;
+    int c_per_h = C_val / num_heads;
+    int d_head = c_per_h * 4;
+    float inv_sqrt = rsqrtf(static_cast<float>(C_val * 4));
+
+    int start = dst_offsets[v];
+    int end = dst_offsets[v + 1];
+    int deg = end - start;
+    int tid = threadIdx.x;
+
+    const float* q_ptr = Q + (static_cast<size_t>(v) * C_val + h * c_per_h) * 4;
+
+    __shared__ float s_reduce[128];
+    __shared__ float s_q[32];
+    __shared__ float s_warp[4 * 32];
+
+    if (tid < d_head) s_q[tid] = q_ptr[tid];
+    __syncthreads();
+
+    float lmax = -FLT_MAX;
+    float lsum = 0.0f;
+    bool has_val = false;
+    float lacc[32];
+    for (int d = 0; d < d_head; ++d) lacc[d] = 0.0f;
+
+    for (int idx = start + tid; idx < end; idx += blockDim.x) {
+        int e = dst_edge_ids[idx];
+        const __half* kv_e = kv + static_cast<size_t>(e) * (2 * C_val) * 4;
+        const __half* v_ptr = kv_e + (h * c_per_h) * 4;
+        const __half* k_ptr = kv_e + (C_val + h * c_per_h) * 4;
+        float dot = 0.0f;
+        for (int d = 0; d < d_head; d += 2) {
+            float2 kf = __half22float2(*reinterpret_cast<const __half2*>(k_ptr + d));
+            dot += kf.x * s_q[d] + kf.y * s_q[d + 1];
+        }
+        float score = dot * inv_sqrt;
+        if (!has_val) {
+            lmax = score;
+            lsum = 1.0f;
+            for (int d = 0; d < d_head; d += 2) {
+                float2 vf = __half22float2(*reinterpret_cast<const __half2*>(v_ptr + d));
+                lacc[d] = vf.x;
+                lacc[d + 1] = vf.y;
+            }
+            has_val = true;
+        } else if (score > lmax) {
+            float sc = expf(lmax - score);
+            lsum = lsum * sc + 1.0f;
+            for (int d = 0; d < d_head; d += 2) {
+                float2 vf = __half22float2(*reinterpret_cast<const __half2*>(v_ptr + d));
+                lacc[d] = lacc[d] * sc + vf.x;
+                lacc[d + 1] = lacc[d + 1] * sc + vf.y;
+            }
+            lmax = score;
+        } else {
+            float w = expf(score - lmax);
+            lsum += w;
+            for (int d = 0; d < d_head; d += 2) {
+                float2 vf = __half22float2(*reinterpret_cast<const __half2*>(v_ptr + d));
+                lacc[d] += w * vf.x;
+                lacc[d + 1] += w * vf.y;
+            }
+        }
+    }
+
+    s_reduce[tid] = has_val ? lmax : -FLT_MAX;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] = fmaxf(s_reduce[tid], s_reduce[tid + s]);
+        __syncthreads();
+    }
+    float gmax = (deg > 0) ? s_reduce[0] : 0.0f;
+    __syncthreads();
+
+    float alpha = has_val ? expf(lmax - gmax) : 0.0f;
+    lsum *= alpha;
+    for (int d = 0; d < d_head; ++d) lacc[d] *= alpha;
+
+    s_reduce[tid] = lsum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] += s_reduce[tid + s];
+        __syncthreads();
+    }
+    float inv_denom = (deg > 0 && s_reduce[0] > 0.0f) ? (1.0f / s_reduce[0]) : 0.0f;
+
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    for (int d = 0; d < d_head; ++d) {
+        float val = lacc[d];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            val += __shfl_down_sync(0xffffffffu, val, off);
+        }
+        if (lane == 0) s_warp[warp * 32 + d] = val;
+    }
+    __syncthreads();
+
+    if (tid < d_head) {
+        float acc = (s_warp[0 * 32 + tid] + s_warp[1 * 32 + tid]
+                   + s_warp[2 * 32 + tid] + s_warp[3 * 32 + tid]) * inv_denom;
+        int c_local = tid / 4;
+        int m = tid % 4;
+        int c_global = h * c_per_h + c_local;
+        if (m == 0) {
+            z0_out[v * C_val + c_global] = acc;
+        } else {
+            z1_out[(v * C_val + c_global) * 3 + (m - 1)] = acc;
+        }
+    }
+}
+
+// 1-Pass Online-Softmax Fused AttentionSE3 Kernel (reads d_kv ONCE instead of twice! d_head <= 32)
+__global__ void fused_attention_se3_online_kernel(
+    const float* __restrict__ kv,             // [E, 2 * C_val, 4]
+    const float* __restrict__ Q,              // [N, C_val, 4]
+    const int32_t* __restrict__ dst_offsets,  // [N + 1]
+    const int32_t* __restrict__ dst_edge_ids, // [E]
+    float* __restrict__ z0_out,               // [N, C_val]
+    float* __restrict__ z1_out,               // [N, C_val, 3]
+    int N, int C_val, int num_heads) {
+    int vh = blockIdx.x;
+    if (vh >= N * num_heads) return;
+    int v = vh / num_heads;
+    int h = vh % num_heads;
+    int c_per_h = C_val / num_heads;
+    int d_head = c_per_h * 4;
+    float inv_sqrt = rsqrtf(static_cast<float>(C_val * 4));
+
+    int start = dst_offsets[v];
+    int end = dst_offsets[v + 1];
+    int deg = end - start;
+    int tid = threadIdx.x;
+
+    const float* q_ptr = Q + (static_cast<size_t>(v) * C_val + h * c_per_h) * 4;
+
+    __shared__ float s_reduce[128];
+    __shared__ float s_q[32];
+    __shared__ float s_warp[4 * 32];
+
+    if (tid < d_head) s_q[tid] = q_ptr[tid];
+    __syncthreads();
+
+    float lmax = -FLT_MAX;
+    float lsum = 0.0f;
+    bool has_val = false;
+    float lacc[32];
+    for (int d = 0; d < d_head; ++d) lacc[d] = 0.0f;
+
+    for (int idx = start + tid; idx < end; idx += blockDim.x) {
+        int e = dst_edge_ids[idx];
+        const float* kv_e = kv + static_cast<size_t>(e) * (2 * C_val) * 4;
+        const float* v_ptr = kv_e + (h * c_per_h) * 4;
+        const float* k_ptr = kv_e + (C_val + h * c_per_h) * 4;
+        float dot = 0.0f;
+        for (int d = 0; d < d_head; ++d) dot += k_ptr[d] * s_q[d];
+        float score = dot * inv_sqrt;
+        if (!has_val) {
+            lmax = score;
+            lsum = 1.0f;
+            for (int d = 0; d < d_head; ++d) lacc[d] = v_ptr[d];
+            has_val = true;
+        } else if (score > lmax) {
+            float sc = expf(lmax - score);
+            lsum = lsum * sc + 1.0f;
+            for (int d = 0; d < d_head; ++d) lacc[d] = lacc[d] * sc + v_ptr[d];
+            lmax = score;
+        } else {
+            float w = expf(score - lmax);
+            lsum += w;
+            for (int d = 0; d < d_head; ++d) lacc[d] += w * v_ptr[d];
+        }
+    }
+
+    s_reduce[tid] = has_val ? lmax : -FLT_MAX;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] = fmaxf(s_reduce[tid], s_reduce[tid + s]);
+        __syncthreads();
+    }
+    float gmax = (deg > 0) ? s_reduce[0] : 0.0f;
+    __syncthreads();
+
+    float alpha = has_val ? expf(lmax - gmax) : 0.0f;
+    lsum *= alpha;
+    for (int d = 0; d < d_head; ++d) lacc[d] *= alpha;
+
+    s_reduce[tid] = lsum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] += s_reduce[tid + s];
+        __syncthreads();
+    }
+    float inv_denom = (deg > 0 && s_reduce[0] > 0.0f) ? (1.0f / s_reduce[0]) : 0.0f;
+
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    for (int d = 0; d < d_head; ++d) {
+        float val = lacc[d];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            val += __shfl_down_sync(0xffffffffu, val, off);
+        }
+        if (lane == 0) s_warp[warp * 32 + d] = val;
+    }
+    __syncthreads();
+
+    if (tid < d_head) {
+        float acc = (s_warp[0 * 32 + tid] + s_warp[1 * 32 + tid]
+                   + s_warp[2 * 32 + tid] + s_warp[3 * 32 + tid]) * inv_denom;
+        int c_local = tid / 4;
+        int m = tid % 4;
+        int c_global = h * c_per_h + c_local;
+        if (m == 0) {
+            z0_out[v * C_val + c_global] = acc;
+        } else {
+            z1_out[(v * C_val + c_global) * 3 + (m - 1)] = acc;
+        }
+    }
+}
+
+void run_radial_mlp_hid_bf16(cublasHandle_t cublas, cudaStream_t stream,
+                             const __nv_bfloat16* inv_edge_bf16, // [E, in_dim]
+                             const RadialMLPWeights& w,
+                             const BF16Shadow& bf16,
+                             __nv_bfloat16* hid_out_bf16,        // [E, mid_dim]
+                             int E, int in_dim, int mid_dim,
+                             float* tmp1_f32, __nv_bfloat16* tmp2_bf16) {
+    linear_bf16_f32out(cublas, stream, inv_edge_bf16, bf16.map(w.w0), w.b0, tmp1_f32, E, mid_dim, in_dim);
+    launch_layernorm_relu_to_bf16(tmp1_f32, w.ln0_w, w.ln0_b, tmp2_bf16, E, mid_dim, kRfLnEps, stream);
+    linear_bf16_f32out(cublas, stream, tmp2_bf16, bf16.map(w.w1), w.b1, tmp1_f32, E, mid_dim, mid_dim);
+    launch_layernorm_relu_to_bf16(tmp1_f32, w.ln1_w, w.ln1_b, hid_out_bf16, E, mid_dim, kRfLnEps, stream);
+}
+
+// ============================================================================
 // RadialProfile MLP helper (chunked along edges)
 // ============================================================================
 void run_radial_mlp_f32(cublasHandle_t cublas, cudaStream_t stream,
@@ -899,6 +1452,14 @@ void build_dst_csr(const int32_t* d_dst, int N, int E,
     }
 }
 
+void build_full_graph_dst_csr(int N, int32_t* d_dst_offsets, int32_t* d_dst_edge_ids, cudaStream_t stream) {
+    int total = std::max(N + 1, N * std::max(N - 1, 0));
+    if (total > 0) {
+        build_full_graph_dst_csr_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+            d_dst_offsets, d_dst_edge_ids, N);
+    }
+}
+
 void compute_se3_basis_deg1(const float* d_rel_pos, int E,
                             float* d_basis_in0,
                             float* d_basis_in1,
@@ -935,7 +1496,9 @@ void se3_transformer_forward_f32(
     int C_val = C_hid / cfg.channels_div;
     int E_in = cfg.edge_dim + 1;
     int mid = cfg.mid_dim;
+    int d_head = (C_val / cfg.num_heads) * 4;
     bool use_fast = (bf16 != nullptr && bf16->active());
+    bool use_factorized = use_fast && (mid == 32) && (cfg.l1_in <= 4) && (d_head <= 32);
 
     // 1. Populated invariant edge features [E, edge_dim + 1]
     float* d_inv_edge = scratch.alloc<float>(static_cast<size_t>(std::max(E, 1)) * E_in);
@@ -944,56 +1507,82 @@ void se3_transformer_forward_f32(
             d_e0, graph.d_rel_pos, d_inv_edge, E, cfg.edge_dim, static_cast<int>(cfg.populate_edge));
     }
 
-    // 2. Chunked ConvSE3 (to_key_value) -> d_kv [E, 2 * C_val, 4]
-    float* d_kv = scratch.alloc<float>(static_cast<size_t>(E) * (2 * C_val) * 4);
+    // 2. ConvSE3 (to_key_value) -> d_kv (FP16 L2-resident in factorized fast mode, FP32 in exact mode)
+    __half* d_kv_f16 = use_factorized ? scratch.alloc<__half>(static_cast<size_t>(std::max(E, 1)) * (2 * C_val) * 4) : nullptr;
+    float* d_kv = use_factorized ? nullptr : scratch.alloc<float>(static_cast<size_t>(std::max(E, 1)) * (2 * C_val) * 4);
+    __nv_bfloat16* d_inv_edge_all_bf16 = nullptr;
 
-    constexpr int kEdgeChunk = 32768;
-    int chunk_cap = std::min(E, kEdgeChunk);
-    int rw0_dim = (2 * C_val) * cfg.l0_in * 2;
-    int rw1_dim = (2 * C_val) * cfg.l1_in * 4;
-    int rw_max = std::max(rw0_dim, rw1_dim);
-    if (cfg.final_layer == FinalLayerMode::CONV) {
-        rw_max = std::max(rw_max, std::max(cfg.l0_out * C_hid * 2, cfg.l1_out * C_hid * 4));
-    }
+    if (use_factorized) {
+        d_inv_edge_all_bf16 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(std::max(E, 1)) * E_in);
+        if (E > 0) {
+            launch_cast_f32_to_bf16(d_inv_edge, d_inv_edge_all_bf16, static_cast<size_t>(E) * E_in, stream);
+            ArenaScope s_kv(scratch);
+            float* d_T0 = scratch.alloc<float>(static_cast<size_t>(N) * (2 * C_val) * 2 * mid);
+            size_t tot_t0 = static_cast<size_t>(N) * (2 * C_val) * 2 * mid;
+            factorize_se3_in0_kernel<<<(tot_t0 + 255) / 256, 256, 0, stream>>>(
+                d_x0, w.kv_in0.w2, d_T0, N, cfg.l0_in, 2 * C_val, mid);
 
-    float* d_b_in0 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * 8);
-    float* d_b_in1 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * 48);
-    float* d_mlp1 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * mid);
-    float* d_mlp2 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * mid);
-    float* d_rw = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * rw_max);
-    __nv_bfloat16* d_inv_edge_c_bf16 = use_fast ? scratch.alloc<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * E_in) : nullptr;
-    __nv_bfloat16* d_mlp2_bf16 = reinterpret_cast<__nv_bfloat16*>(d_mlp2);
+            float* d_mlp1 = scratch.alloc<float>(static_cast<size_t>(E) * mid);
+            __nv_bfloat16* d_mlp2 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(E) * mid);
+            __nv_bfloat16* d_hid0 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(E) * mid);
+            __nv_bfloat16* d_hid1 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(E) * mid);
 
-    for (int e0_idx = 0; e0_idx < E; e0_idx += kEdgeChunk) {
-        int ec = std::min(kEdgeChunk, E - e0_idx);
-        compute_se3_basis_deg1(graph.d_rel_pos + static_cast<size_t>(e0_idx) * 3, ec,
-                               d_b_in0, d_b_in1, nullptr, nullptr, stream, use_fast);
+            run_radial_mlp_hid_bf16(cublas, stream, d_inv_edge_all_bf16, w.kv_in0, *bf16, d_hid0, E, E_in, mid, d_mlp1, d_mlp2);
+            run_radial_mlp_hid_bf16(cublas, stream, d_inv_edge_all_bf16, w.kv_in1, *bf16, d_hid1, E, E_in, mid, d_mlp1, d_mlp2);
 
-        const float* inv_e_c = d_inv_edge + static_cast<size_t>(e0_idx) * E_in;
-        if (use_fast) {
-            launch_cast_f32_to_bf16(inv_e_c, d_inv_edge_c_bf16, static_cast<size_t>(ec) * E_in, stream);
+            // 128 threads = 4 warps = 4 edges per CTA
+            int blocks_kv = (E + 3) / 4;
+            fused_se3_kv01_warp_kernel<<<blocks_kv, 128, 0, stream>>>(
+                d_T0, d_x1, w.kv_in1.w2, d_hid0, d_hid1,
+                graph.d_src, graph.d_rel_pos, d_kv_f16, E, 2 * C_val, cfg.l1_in);
         }
-        const int32_t* src_c = graph.d_src + e0_idx;
-        float* kv_c = d_kv + static_cast<size_t>(e0_idx) * (2 * C_val) * 4;
+    } else {
+        ArenaScope s_kv(scratch);
+        constexpr int kEdgeChunk = 32768;
+        int chunk_cap = std::min(std::max(E, 1), kEdgeChunk);
+        int rw0_dim = (2 * C_val) * cfg.l0_in * 2;
+        int rw1_dim = (2 * C_val) * cfg.l1_in * 4;
+        int rw_max = std::max(rw0_dim, rw1_dim);
 
-        // conv_in['0'] -> overwrite kv_c
-        if (use_fast) {
-            run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.kv_in0, *bf16, d_rw, ec, E_in, mid, rw0_dim, d_mlp1, d_mlp2_bf16);
-        } else {
-            run_radial_mlp_f32(cublas, stream, inv_e_c, w.kv_in0, d_rw, ec, E_in, mid, rw0_dim, d_mlp1, d_mlp2);
-        }
-        int tot_kv = ec * (2 * C_val) * 4;
-        versatile_conv_single_deg_kernel<<<(tot_kv + 255) / 256, 256, 0, stream>>>(
-            d_x0, src_c, d_rw, d_b_in0, kv_c, ec, cfg.l0_in, 2 * C_val, 1, 2, 4, false);
+        float* d_b_in0 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * 8);
+        float* d_b_in1 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * 48);
+        float* d_mlp1 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * mid);
+        float* d_mlp2 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * mid);
+        float* d_rw = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * rw_max);
+        __nv_bfloat16* d_inv_edge_c_bf16 = use_fast ? scratch.alloc<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * E_in) : nullptr;
+        __nv_bfloat16* d_mlp2_bf16 = reinterpret_cast<__nv_bfloat16*>(d_mlp2);
 
-        // conv_in['1'] -> accumulate into kv_c
-        if (use_fast) {
-            run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.kv_in1, *bf16, d_rw, ec, E_in, mid, rw1_dim, d_mlp1, d_mlp2_bf16);
-        } else {
-            run_radial_mlp_f32(cublas, stream, inv_e_c, w.kv_in1, d_rw, ec, E_in, mid, rw1_dim, d_mlp1, d_mlp2);
+        for (int e0_idx = 0; e0_idx < E; e0_idx += kEdgeChunk) {
+            int ec = std::min(kEdgeChunk, E - e0_idx);
+            compute_se3_basis_deg1(graph.d_rel_pos + static_cast<size_t>(e0_idx) * 3, ec,
+                                   d_b_in0, d_b_in1, nullptr, nullptr, stream, use_fast);
+
+            const float* inv_e_c = d_inv_edge + static_cast<size_t>(e0_idx) * E_in;
+            if (use_fast) {
+                launch_cast_f32_to_bf16(inv_e_c, d_inv_edge_c_bf16, static_cast<size_t>(ec) * E_in, stream);
+            }
+            const int32_t* src_c = graph.d_src + e0_idx;
+            float* kv_c = d_kv + static_cast<size_t>(e0_idx) * (2 * C_val) * 4;
+
+            // conv_in['0'] -> overwrite kv_c
+            if (use_fast) {
+                run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.kv_in0, *bf16, d_rw, ec, E_in, mid, rw0_dim, d_mlp1, d_mlp2_bf16);
+            } else {
+                run_radial_mlp_f32(cublas, stream, inv_e_c, w.kv_in0, d_rw, ec, E_in, mid, rw0_dim, d_mlp1, d_mlp2);
+            }
+            int tot_kv = ec * (2 * C_val) * 4;
+            versatile_conv_single_deg_kernel<<<(tot_kv + 255) / 256, 256, 0, stream>>>(
+                d_x0, src_c, d_rw, d_b_in0, kv_c, ec, cfg.l0_in, 2 * C_val, 1, 2, 4, false);
+
+            // conv_in['1'] -> accumulate into kv_c
+            if (use_fast) {
+                run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.kv_in1, *bf16, d_rw, ec, E_in, mid, rw1_dim, d_mlp1, d_mlp2_bf16);
+            } else {
+                run_radial_mlp_f32(cublas, stream, inv_e_c, w.kv_in1, d_rw, ec, E_in, mid, rw1_dim, d_mlp1, d_mlp2);
+            }
+            versatile_conv_single_deg_kernel<<<(tot_kv + 255) / 256, 256, 0, stream>>>(
+                d_x1, src_c, d_rw, d_b_in1, kv_c, ec, cfg.l1_in, 2 * C_val, 3, 4, 4, true);
         }
-        versatile_conv_single_deg_kernel<<<(tot_kv + 255) / 256, 256, 0, stream>>>(
-            d_x1, src_c, d_rw, d_b_in1, kv_c, ec, cfg.l1_in, 2 * C_val, 3, 4, 4, true);
     }
 
     // 3. Query projection (LinearSE3) + fuse Q [N, C_val, 4]
@@ -1004,11 +1593,19 @@ void se3_transformer_forward_f32(
     linear_se3_kernel<<<(N * C_val * 3 + 255) / 256, 256, 0, stream>>>(d_x1, w.q_w1, d_q1, N, cfg.l1_in, C_val, 3);
     fuse_q01_kernel<<<(N * C_val + 255) / 256, 256, 0, stream>>>(d_q0, d_q1, d_Q, N, C_val);
 
-    // 4. Zero-DGL Fused AttentionSE3
+    // 4. Zero-DGL Fused AttentionSE3 (1-pass online softmax over L2-resident FP16 d_kv in factorized fast mode!)
     float* d_z0 = scratch.alloc<float>(N * C_val);
     float* d_z1 = scratch.alloc<float>(N * C_val * 3);
-    fused_attention_se3_kernel<<<N * cfg.num_heads, 128, 0, stream>>>(
-        d_kv, d_Q, graph.d_dst_offsets, graph.d_dst_edge_ids, d_z0, d_z1, N, C_val, cfg.num_heads);
+    if (use_factorized) {
+        fused_attention_se3_online_f16_kernel<<<N * cfg.num_heads, 128, 0, stream>>>(
+            d_kv_f16, d_Q, graph.d_dst_offsets, graph.d_dst_edge_ids, d_z0, d_z1, N, C_val, cfg.num_heads);
+    } else if (use_fast && d_head <= 32) {
+        fused_attention_se3_online_kernel<<<N * cfg.num_heads, 128, 0, stream>>>(
+            d_kv, d_Q, graph.d_dst_offsets, graph.d_dst_edge_ids, d_z0, d_z1, N, C_val, cfg.num_heads);
+    } else {
+        fused_attention_se3_kernel<<<N * cfg.num_heads, 128, 0, stream>>>(
+            d_kv, d_Q, graph.d_dst_offsets, graph.d_dst_edge_ids, d_z0, d_z1, N, C_val, cfg.num_heads);
+    }
 
     // 5. Residual concat [z, x] + project LinearSE3 -> h0 [N, C_hid], h1 [N, C_hid, 3]
     int cat0 = C_val + cfg.l0_in;
@@ -1037,44 +1634,83 @@ void se3_transformer_forward_f32(
         linear_se3_kernel<<<(N * cfg.l1_out * 3 + 255) / 256, 256, 0, stream>>>(
             d_h1, w.fin_lin_w1, d_out1, N, C_hid, cfg.l1_out, 3);
     } else {
-        float* d_eout0 = scratch.alloc<float>(static_cast<size_t>(E) * cfg.l0_out);
-        float* d_eout1 = scratch.alloc<float>(static_cast<size_t>(E) * cfg.l1_out * 3);
-        int rw_f0 = cfg.l0_out * C_hid * 2;
-        int rw_f1 = cfg.l1_out * C_hid * 4;
+        float* d_eout0 = scratch.alloc<float>(static_cast<size_t>(std::max(E, 1)) * cfg.l0_out);
+        float* d_eout1 = scratch.alloc<float>(static_cast<size_t>(std::max(E, 1)) * cfg.l1_out * 3);
 
-        for (int e0_idx = 0; e0_idx < E; e0_idx += kEdgeChunk) {
-            int ec = std::min(kEdgeChunk, E - e0_idx);
-            // Reuse d_b_in0 (size 8*ec) as d_b_out0 (size 8*ec) and d_b_in1 (size 48*ec) as d_b_out1 (size 48*ec)!
-            compute_se3_basis_deg1(graph.d_rel_pos + static_cast<size_t>(e0_idx) * 3, ec,
-                                   nullptr, nullptr, d_b_in0, d_b_in1, stream, use_fast);
+        if (use_factorized) {
+            if (E > 0) {
+                ArenaScope s_fin(scratch);
+                float* d_Tf0 = scratch.alloc<float>(static_cast<size_t>(N) * cfg.l0_out * 4 * mid);
+                float* d_Tf1 = scratch.alloc<float>(static_cast<size_t>(N) * cfg.l1_out * 10 * mid);
+                size_t tot_tf0 = static_cast<size_t>(N) * cfg.l0_out * 4 * mid;
+                size_t tot_tf1 = static_cast<size_t>(N) * cfg.l1_out * 10 * mid;
+                factorize_se3_fin0_kernel<<<(tot_tf0 + 255) / 256, 256, 0, stream>>>(
+                    d_h0, d_h1, w.fin_conv_out0.w2, d_Tf0, N, C_hid, cfg.l0_out, mid);
+                factorize_se3_fin1_kernel<<<(tot_tf1 + 255) / 256, 256, 0, stream>>>(
+                    d_h0, d_h1, w.fin_conv_out1.w2, d_Tf1, N, C_hid, cfg.l1_out, mid);
 
-            const float* inv_e_c = d_inv_edge + static_cast<size_t>(e0_idx) * E_in;
-            if (use_fast) {
-                launch_cast_f32_to_bf16(inv_e_c, d_inv_edge_c_bf16, static_cast<size_t>(ec) * E_in, stream);
+                float* d_mlp1 = scratch.alloc<float>(static_cast<size_t>(E) * mid);
+                __nv_bfloat16* d_mlp2 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(E) * mid);
+                __nv_bfloat16* d_hid0 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(E) * mid);
+                __nv_bfloat16* d_hid1 = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(E) * mid);
+
+                run_radial_mlp_hid_bf16(cublas, stream, d_inv_edge_all_bf16, w.fin_conv_out0, *bf16, d_hid0, E, E_in, mid, d_mlp1, d_mlp2);
+                run_radial_mlp_hid_bf16(cublas, stream, d_inv_edge_all_bf16, w.fin_conv_out1, *bf16, d_hid1, E, E_in, mid, d_mlp1, d_mlp2);
+
+                int blocks_fin = (E + 3) / 4;
+                fused_se3_fin_conv_warp_kernel<<<blocks_fin, 128, 0, stream>>>(
+                    d_Tf0, d_Tf1, d_hid0, d_hid1, graph.d_src, graph.d_rel_pos,
+                    d_eout0, d_eout1, E, cfg.l0_out, cfg.l1_out);
             }
-            const int32_t* src_c = graph.d_src + e0_idx;
+        } else {
+            ArenaScope s_fin(scratch);
+            constexpr int kEdgeChunk = 32768;
+            int chunk_cap = std::min(std::max(E, 1), kEdgeChunk);
+            int rw_f0 = cfg.l0_out * C_hid * 2;
+            int rw_f1 = cfg.l1_out * C_hid * 4;
+            int rw_max = std::max(rw_f0, rw_f1);
 
-            if (use_fast) {
-                run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.fin_conv_out0, *bf16, d_rw, ec, E_in, mid, rw_f0, d_mlp1, d_mlp2_bf16);
-            } else {
-                run_radial_mlp_f32(cublas, stream, inv_e_c, w.fin_conv_out0, d_rw, ec, E_in, mid, rw_f0, d_mlp1, d_mlp2);
-            }
-            int tot0 = ec * cfg.l0_out;
-            versatile_conv_fused_in_kernel<<<(tot0 + 255) / 256, 256, 0, stream>>>(
-                d_h0, d_h1, src_c, d_rw, d_b_in0,
-                d_eout0 + static_cast<size_t>(e0_idx) * cfg.l0_out,
-                ec, C_hid, cfg.l0_out, 2, 1);
+            float* d_b_out0 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * 8);
+            float* d_b_out1 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * 48);
+            float* d_mlp1 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * mid);
+            float* d_mlp2 = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * mid);
+            float* d_rw = scratch.alloc<float>(static_cast<size_t>(chunk_cap) * rw_max);
+            __nv_bfloat16* d_inv_edge_c_bf16 = use_fast ? scratch.alloc<__nv_bfloat16>(static_cast<size_t>(chunk_cap) * E_in) : nullptr;
+            __nv_bfloat16* d_mlp2_bf16 = reinterpret_cast<__nv_bfloat16*>(d_mlp2);
 
-            if (use_fast) {
-                run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.fin_conv_out1, *bf16, d_rw, ec, E_in, mid, rw_f1, d_mlp1, d_mlp2_bf16);
-            } else {
-                run_radial_mlp_f32(cublas, stream, inv_e_c, w.fin_conv_out1, d_rw, ec, E_in, mid, rw_f1, d_mlp1, d_mlp2);
+            for (int e0_idx = 0; e0_idx < E; e0_idx += kEdgeChunk) {
+                int ec = std::min(kEdgeChunk, E - e0_idx);
+                compute_se3_basis_deg1(graph.d_rel_pos + static_cast<size_t>(e0_idx) * 3, ec,
+                                       nullptr, nullptr, d_b_out0, d_b_out1, stream, use_fast);
+
+                const float* inv_e_c = d_inv_edge + static_cast<size_t>(e0_idx) * E_in;
+                if (use_fast) {
+                    launch_cast_f32_to_bf16(inv_e_c, d_inv_edge_c_bf16, static_cast<size_t>(ec) * E_in, stream);
+                }
+                const int32_t* src_c = graph.d_src + e0_idx;
+
+                if (use_fast) {
+                    run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.fin_conv_out0, *bf16, d_rw, ec, E_in, mid, rw_f0, d_mlp1, d_mlp2_bf16);
+                } else {
+                    run_radial_mlp_f32(cublas, stream, inv_e_c, w.fin_conv_out0, d_rw, ec, E_in, mid, rw_f0, d_mlp1, d_mlp2);
+                }
+                int tot0 = ec * cfg.l0_out;
+                versatile_conv_fused_in_kernel<<<(tot0 + 255) / 256, 256, 0, stream>>>(
+                    d_h0, d_h1, src_c, d_rw, d_b_out0,
+                    d_eout0 + static_cast<size_t>(e0_idx) * cfg.l0_out,
+                    ec, C_hid, cfg.l0_out, 2, 1);
+
+                if (use_fast) {
+                    run_radial_mlp_bf16(cublas, stream, d_inv_edge_c_bf16, w.fin_conv_out1, *bf16, d_rw, ec, E_in, mid, rw_f1, d_mlp1, d_mlp2_bf16);
+                } else {
+                    run_radial_mlp_f32(cublas, stream, inv_e_c, w.fin_conv_out1, d_rw, ec, E_in, mid, rw_f1, d_mlp1, d_mlp2);
+                }
+                int tot1 = ec * cfg.l1_out * 3;
+                versatile_conv_fused_in_kernel<<<(tot1 + 255) / 256, 256, 0, stream>>>(
+                    d_h0, d_h1, src_c, d_rw, d_b_out1,
+                    d_eout1 + static_cast<size_t>(e0_idx) * cfg.l1_out * 3,
+                    ec, C_hid, cfg.l1_out, 4, 3);
             }
-            int tot1 = ec * cfg.l1_out * 3;
-            versatile_conv_fused_in_kernel<<<(tot1 + 255) / 256, 256, 0, stream>>>(
-                d_h0, d_h1, src_c, d_rw, d_b_in1,
-                d_eout1 + static_cast<size_t>(e0_idx) * cfg.l1_out * 3,
-                ec, C_hid, cfg.l1_out, 4, 3);
         }
 
         // Self-interaction + CSR sum pooling

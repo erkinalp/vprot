@@ -4,15 +4,39 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cudesign"
-version = "0.1.0.dev0"
-description = "Native C++/CUDA engines for biomolecular and antibody binder design (BoltzGen, RFantibody, BindCraft2, ProteinMPNN)"
+version = "0.1.0"
+description = "Native C++/CUDA engines for biomolecular and antibody binder design (RFantibody, BoltzGen, BindCraft2, Germinal, Germinal-multi, ProteinMPNN, Amber99SB relax)"
 readme = "README.md"
 license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
 authors = [{ name = "Sanjyot Shenoy" }]
 requires-python = ">=3.12"
+keywords = [
+    "protein-design",
+    "antibody-design",
+    "cuda",
+    "alphafold",
+    "boltzgen",
+    "rfantibody",
+    "bindcraft",
+    "germinal",
+    "proteinmpnn",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "numpy>=1.26",
+    "scipy>=1.11",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sanjyotshenoy/cuDesign"
+Repository = "https://github.com/sanjyotshenoy/cuDesign"
+Issues = "https://github.com/sanjyotshenoy/cuDesign/issues"
 
 [project.optional-dependencies]
 cuda12 = [
@@ -31,9 +55,13 @@ cuda13 = [
     "cuequivariance-ops-cu13>=0.14",
     "nvidia-ml-py",
 ]
+yaml = [
+    "pyyaml>=6.0",
+]
 dev = [
     "pytest>=8.0",
     "nanobind>=2.5",
+    "pyyaml>=6.0",
 ]
 
 [project.scripts]
@@ -43,9 +71,6 @@ bc2-cuda = "bc2_cuda.cli:main"
 [tool.setuptools.packages.find]
 where = [".", "bindcraft2"]
 include = ["cudesign*", "bc2_cuda*"]
-
-[tool.setuptools.package-data]
-bc2_cuda = ["_core*.so"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

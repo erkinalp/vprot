@@ -2,16 +2,349 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from pathlib import Path
+from typing import Any
 
 from cudesign import __version__
 from cudesign.boltzgen.runner import find_colabfold_cuda_binary, run_cf_af3
+from cudesign.hub import format_command, list_engines, load_job_config, normalize_engine_name, run as hub_run
 from cudesign.rfantibody.runner import list_available_binaries, run_native_binary
 from cudesign.runtime import detect_gpus
 
 
+def _build_run_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="cudesign run",
+        description="Unified cuDesign hub: run RFantibody, BoltzGen, BindCraft2, Germinal, or Germinal-multi from one CLI or JSON/YAML config.",
+    )
+    ap.add_argument(
+        "--engine",
+        "-e",
+        type=str,
+        default=None,
+        help="Design engine: rfantibody (rfab), boltzgen (bg), bindcraft2 (bc2), germinal (germ), or germinal-multi (gmulti).",
+    )
+    ap.add_argument(
+        "--config",
+        "-c",
+        type=Path,
+        default=None,
+        help="Optional JSON/YAML job config file; explicit CLI flags override config keys.",
+    )
+    ap.add_argument("--out-dir", "-o", type=Path, default=None, help="Output directory (required unless in --config)")
+    ap.add_argument("--weights-dir", type=Path, default=None, help="Root weights directory for automatic weight discovery")
+
+    mode_grp = ap.add_mutually_exclusive_group()
+    mode_grp.add_argument("--fast", action="store_true", help="Tensor Core fast mode (default)")
+    mode_grp.add_argument("--exact", action="store_true", help="Strict lossless IEEE FP32 mode")
+    ap.add_argument("--dry-run", action="store_true", help="Validate inputs, resolve weights/commands, and exit without running GPU work")
+
+    # Shared design knobs (None means defer to --config or engine default)
+    ap.add_argument("--num-designs", type=int, default=None, help="Number of designs / trajectories to generate")
+    ap.add_argument("--seqs-per-design", type=int, default=None, help="Sequences per designed backbone (rfantibody, boltzgen)")
+    ap.add_argument("--steps", "-T", type=int, default=None, help="Diffusion steps (rfantibody T=50; boltzgen steps=500)")
+    ap.add_argument("--recycles", type=int, default=None, help="Structure/trunk recycles (rfantibody=10; boltzgen=3)")
+    ap.add_argument("--temp", type=float, default=None, help="Inverse-folding sampling temperature")
+    ap.add_argument("--seed", type=int, default=None, help="Random seed")
+
+    # RFantibody options
+    rfab_grp = ap.add_argument_group("RFantibody options (--engine rfantibody|rfab)")
+    rfab_grp.add_argument("--target", type=Path, default=None, help="Target antigen PDB")
+    rfab_grp.add_argument("--framework", type=Path, default=None, help="Antibody/nanobody HLT framework PDB")
+    rfab_grp.add_argument("--design-loops", type=str, default=None, help="CDR loop lengths (e.g. 'H1:7,H2:6,H3:5-13')")
+    rfab_grp.add_argument("--hotspots", type=str, default=None, help="Target hotspot residues (e.g. 'T305,T456')")
+    rfab_grp.add_argument("--forced-lengths", type=str, default=None, help="Optional fixed loop lengths override")
+    rfab_grp.add_argument("--out-quiver", type=Path, default=None, help="Output .qv Quiver path (default: <out-dir>/designs.qv)")
+    rfab_grp.add_argument("--rfdiff-weights", type=Path, default=None, help="Explicit rfdiffusion_ab.cudw path")
+    rfab_grp.add_argument("--mpnn-weights", type=Path, default=None, help="Explicit proteinmpnn_v48_020.cudw path")
+    rfab_grp.add_argument("--rf2-weights", type=Path, default=None, help="Explicit rf2_ab.cudw path")
+    rfab_grp.add_argument("--no-cuda-graph", action="store_true", help="Disable CUDA Graph capture")
+    rfab_grp.add_argument("--init-dir", type=Path, default=None, help="Legacy pre-featurized init directory")
+    rfab_grp.add_argument("--template-pdb", type=Path, default=None, help="Legacy HLT template PDB")
+    rfab_grp.add_argument("--L", type=int, default=None, help="Legacy sequence length")
+
+    # BoltzGen options
+    bg_grp = ap.add_argument_group("BoltzGen options (--engine boltzgen|bg)")
+    bg_grp.add_argument("--fixture", type=Path, default=None, help="Pre-featurized BoltzGen fixture directory")
+    bg_grp.add_argument("--yaml", dest="yaml_path", type=Path, default=None, help="BoltzGen design YAML")
+    bg_grp.add_argument("--mols-dir", type=Path, default=None, help="BoltzGen mols directory (when using --yaml)")
+    bg_grp.add_argument("--weights", type=Path, default=None, help="Explicit boltzgen1_diverse.cudw path")
+    bg_grp.add_argument("--if-weights", type=Path, default=None, help="Explicit boltzgen1_ifold.cudw path")
+    bg_grp.add_argument("--M", type=int, default=None, help="Padded atom count (multiple of 32)")
+    bg_grp.add_argument("--N", type=int, default=None, help="Token count")
+    bg_grp.add_argument("--S", dest="S_msa", type=int, default=None, help="MSA row count")
+    bg_grp.add_argument("--batch-size", type=int, default=None, help="Batched EDM trajectory count")
+    bg_grp.add_argument("--greedy", action="store_true", default=None, help="Greedy BoltzIF decoding")
+    bg_grp.add_argument("--refold", action="store_true", default=None, help="Refold designed sequences via resident cf-af3 --model=boltz2")
+    bg_grp.add_argument("--boltz2-weights", type=Path, default=None, help="Boltz-2 weights directory for cf-af3")
+    bg_grp.add_argument("--refold-seeds", type=int, nargs="+", default=None, help="Seeds for Boltz-2 refolding")
+
+    # BindCraft2 options
+    bc2_grp = ap.add_argument_group("BindCraft2 options (--engine bindcraft2|bc2)")
+    bc2_grp.add_argument("--settings", type=Path, default=None, help="BindCraft2 campaign settings JSON")
+
+    # Germinal & Germinal-multi options
+    germ_grp = ap.add_argument_group("Germinal & Germinal-multi options (--engine germinal|germinal-multi)")
+    germ_grp.add_argument("--targets", type=Path, nargs="+", default=None, help="Two or more target PDBs for germinal-multi")
+    germ_grp.add_argument("--preset", type=str, choices=["vhh", "scfv"], default=None, help="Antibody preset (vhh or scfv)")
+    germ_grp.add_argument("--target-chain", type=str, default=None, help="Target chain ID(s), default 'A'")
+    germ_grp.add_argument("--framework-chain", type=str, default=None, help="Framework chain ID(s) in --framework PDB")
+    germ_grp.add_argument("--binder-chain", type=str, default=None, help="Output binder chain ID, default 'B'")
+    germ_grp.add_argument("--cdr-lengths", type=int, nargs="+", default=None, help="CDR loop lengths (e.g. 11 8 18)")
+    germ_grp.add_argument("--fw-lengths", type=int, nargs="+", default=None, help="Framework segment lengths (e.g. 25 17 38 14)")
+    germ_grp.add_argument("--logits-steps", type=int, default=None, help="Stage 1 logits optimization steps")
+    germ_grp.add_argument("--softmax-steps", type=int, default=None, help="Stage 2 softmax annealing steps")
+    germ_grp.add_argument("--search-steps", type=int, default=None, help="Stage 3 PSSM semigreedy steps")
+    germ_grp.add_argument("--ablm-model", type=str, default=None, help="AbLM backend: auto, germline, ablang, iglm, or none")
+    germ_grp.add_argument("--grad-merge", dest="grad_merge_method", type=str, default=None, help="AF2/AbLM merge: pcgrad, scale, mgda")
+    germ_grp.add_argument("--multi-grad-merge", dest="multi_grad_merge_method", type=str, default=None, help="Multi-target merge: pcgrad, sum, mean, mgda")
+    germ_grp.add_argument("--max-mpnn-sequences", type=int, default=None, help="Max top AbMPNN sequences to validate per trajectory")
+    germ_grp.add_argument("--refold-backend", type=str, choices=["af2", "boltz2"], default=None, help="Blind co-folding backend (af2 or boltz2)")
+    germ_grp.add_argument("--af2-weights", type=Path, default=None, help="Explicit AlphaFold2 weights directory")
+    germ_grp.add_argument("--abmpnn-weights", type=Path, default=None, help="Explicit abmpnn.cudw path")
+    germ_grp.add_argument("--no-relax", action="store_true", help="Skip native CUDA cudesign-relax Amber99SB relaxation")
+    germ_grp.add_argument("--n-relax", type=int, default=None, help="Number of GPU Amber99SB relax ensemble runs")
+    germ_grp.add_argument("--amber-de", dest="compute_amber_dE", action="store_true", default=None, help="Compute GPU Amber99SB interaction energy ΔE")
+
+    return ap
+
+
+def _run_hub_cli(argv: list[str]) -> int:
+    # Split optional `-- <extra_args...>` passthrough before parsing hub flags
+    extra_args: list[str] = []
+    if "--" in argv:
+        split_idx = argv.index("--")
+        hub_argv = argv[:split_idx]
+        extra_args = argv[split_idx + 1 :]
+    else:
+        hub_argv = argv
+
+    ap = _build_run_parser()
+    args = ap.parse_args(hub_argv)
+
+    cfg: dict[str, Any] = {}
+    if args.config is not None:
+        cfg = dict(load_job_config(args.config))
+
+    engine = args.engine or cfg.pop("engine", None)
+    if not engine:
+        ap.error("Provide --engine (rfantibody, boltzgen, bindcraft2, germinal, germinal-multi) or set 'engine' in --config.")
+    canonical_engine = normalize_engine_name(str(engine))
+
+    out_dir = args.out_dir or cfg.pop("out_dir", None)
+    if not out_dir:
+        ap.error("Provide --out-dir or set 'out_dir' in --config.")
+
+    weights_dir = args.weights_dir or cfg.pop("weights_dir", None)
+
+    if args.exact:
+        precision = "exact"
+    elif args.fast:
+        precision = "fast"
+    else:
+        precision = str(cfg.pop("precision", "fast"))
+
+    dry_run = bool(args.dry_run or cfg.pop("dry_run", False))
+
+    # Merge engine kwargs from config, then let explicit CLI flags win
+    kwargs: dict[str, Any] = dict(cfg)
+    cli_overrides: dict[str, Any] = {
+        "num_designs": args.num_designs,
+        "seqs_per_design": args.seqs_per_design,
+        "steps": args.steps,
+        "recycles": args.recycles,
+        "temp": args.temp,
+        "seed": args.seed,
+        # RFantibody
+        "target": args.target,
+        "framework": args.framework,
+        "design_loops": args.design_loops,
+        "hotspots": args.hotspots,
+        "forced_lengths": args.forced_lengths,
+        "out_quiver": args.out_quiver,
+        "rfdiff_weights": args.rfdiff_weights,
+        "mpnn_weights": args.mpnn_weights,
+        "rf2_weights": args.rf2_weights,
+        "init_dir": args.init_dir,
+        "template_pdb": args.template_pdb,
+        "L": args.L,
+        # BoltzGen
+        "fixture": args.fixture,
+        "yaml_path": args.yaml_path,
+        "mols_dir": args.mols_dir,
+        "weights": args.weights,
+        "if_weights": args.if_weights,
+        "M": args.M,
+        "N": args.N,
+        "S_msa": args.S_msa,
+        "batch_size": args.batch_size,
+        "greedy": args.greedy,
+        "refold": args.refold,
+        "boltz2_weights": args.boltz2_weights,
+        "refold_seeds": args.refold_seeds,
+        # BindCraft2
+        "settings": args.settings,
+        # Germinal / Germinal-multi
+        "targets": args.targets,
+        "preset": args.preset,
+        "target_chain": args.target_chain,
+        "framework_chain": args.framework_chain,
+        "binder_chain": args.binder_chain,
+        "cdr_lengths": args.cdr_lengths,
+        "fw_lengths": args.fw_lengths,
+        "logits_steps": args.logits_steps,
+        "softmax_steps": args.softmax_steps,
+        "search_steps": args.search_steps,
+        "ablm_model": args.ablm_model,
+        "grad_merge_method": args.grad_merge_method,
+        "multi_grad_merge_method": args.multi_grad_merge_method,
+        "max_mpnn_sequences": args.max_mpnn_sequences,
+        "refold_backend": args.refold_backend,
+        "af2_weights": args.af2_weights,
+        "abmpnn_weights": args.abmpnn_weights,
+        "n_relax": args.n_relax,
+        "compute_amber_dE": args.compute_amber_dE,
+    }
+    for k, v in cli_overrides.items():
+        if v is not None:
+            kwargs[k] = v
+    # Explicit CLI --target overrides config 'targets', and explicit CLI --targets overrides config 'target'
+    if args.target is not None and args.targets is None:
+        kwargs.pop("targets", None)
+    elif args.targets is not None and args.target is None:
+        kwargs.pop("target", None)
+    if args.no_cuda_graph:
+        kwargs["use_cuda_graph"] = False
+    if args.no_relax:
+        kwargs["relax"] = False
+    if extra_args:
+        merged_extra = list(kwargs.get("extra_args", []))
+        merged_extra.extend(extra_args)
+        kwargs["extra_args"] = merged_extra
+
+    try:
+        res = hub_run(
+            canonical_engine,
+            out_dir=Path(out_dir),
+            precision=precision,
+            weights_dir=Path(weights_dir) if weights_dir is not None else None,
+            dry_run=dry_run,
+            **kwargs,
+        )
+    except (ValueError, FileNotFoundError, ImportError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if res.dry_run:
+        print(f"[cudesign run --dry-run] engine={res.engine} precision={res.precision} out_dir={res.out_dir}")
+        print(f"  command: {format_command(res.command)}")
+        if res.metadata.get("env"):
+            print(f"  env:     {json.dumps(res.metadata['env'])}")
+        print(f"  outputs: {json.dumps(res.artifacts)}")
+    else:
+        print(
+            f"[cudesign run] engine={res.engine} precision={res.precision} "
+            f"candidates={len(res.candidates)} elapsed={res.elapsed_sec:.2f}s "
+            f"summary={res.out_dir / 'cudesign_run.json'}"
+        )
+    return int(res.exit_code)
+
+
+def _run_engines_cli(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="cudesign engines",
+        description="List registered cuDesign engines, modalities, and native binary/weight readiness.",
+    )
+    ap.add_argument("--weights-dir", type=Path, default=None, help="Weights root directory to probe")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+    args = ap.parse_args(argv)
+
+    engines = list_engines(weights_dir=args.weights_dir)
+    if args.as_json:
+        print(json.dumps(engines, indent=2))
+        return 0
+
+    print(f"cuDesign {__version__} — Registered Engines:")
+    for name, info in engines.items():
+        status = "READY" if info.get("ready") else "NOT BUILT"
+        aliases = f" ({', '.join(info['aliases'])})" if info.get("aliases") else ""
+        mods = ", ".join(info.get("modalities", ()))
+        print(f"  - {name}{aliases} [{status}] | modalities: {mods}")
+        print(f"      {info['description']}")
+    return 0
+
+
+def _run_relax_cli(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="cudesign relax",
+        description="Native CUDA Amber99SB GPU relaxation (omm-relax) + optional PyRosetta-free interface scoring.",
+    )
+    ap.add_argument("--pdb", type=Path, required=True, help="Input protein complex PDB")
+    ap.add_argument("--out", type=Path, required=True, help="Output relaxed PDB")
+    ap.add_argument("--n-relax", type=int, default=1, help="Number of relax runs (best lowest-energy kept)")
+    ap.add_argument("--seed", type=int, default=0, help="Hydrogen placement seed")
+    ap.add_argument("--score", action="store_true", help="Also print PyRosetta-free interface biophysical scores as JSON")
+    ap.add_argument("--target-chain", type=str, default="A")
+    ap.add_argument("--binder-chain", type=str, default="B")
+    ap.add_argument("--amber-de", action="store_true", help="Compute GPU Amber99SB interaction energy ΔE")
+    args = ap.parse_args(argv)
+
+    from cudesign.relax.biophysics import relax_structure, score_interface_pyrosetta_free
+
+    try:
+        if args.score:
+            res = score_interface_pyrosetta_free(
+                args.pdb,
+                target_chain=args.target_chain,
+                binder_chain=args.binder_chain,
+                relax=True,
+                relaxed_out_pdb=args.out,
+                n_relax=args.n_relax,
+                relax_seed=args.seed,
+                compute_amber_dE=args.amber_de,
+            )
+            print(json.dumps(res, indent=2))
+        else:
+            ro = relax_structure(args.pdb, args.out, seed=args.seed, n_relax=args.n_relax)
+            print(json.dumps(ro.to_dict(), indent=2))
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _run_fetch_cli(argv: list[str]) -> int:
+    """Fetch SHA-256-verified prebuilt native CUDA binaries from GitHub Releases."""
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts" / "fetch_prebuilt.py"
+    if not script.is_file():
+        print(f"Error: prebuilt fetcher not found at {script}", file=sys.stderr)
+        return 1
+    # Default to --all if user didn't pass an explicit artifact selector or --help
+    explicit_flags = {"--all", "--bins-only", "--with-cf-af2", "--with-cudesign-bins", "-h", "--help"}
+    forwarded = list(argv)
+    if not any(a in explicit_flags for a in forwarded):
+        forwarded = ["--all", *forwarded]
+    proc = subprocess.run([sys.executable, str(script), *forwarded], check=False)
+    return int(proc.returncode)
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    # Unified hub commands
+    if raw and raw[0] == "run":
+        return _run_hub_cli(raw[1:])
+    if raw and raw[0] == "engines":
+        return _run_engines_cli(raw[1:])
+    if raw and raw[0] == "relax":
+        return _run_relax_cli(raw[1:])
+    if raw and raw[0] == "fetch":
+        return _run_fetch_cli(raw[1:])
+
     # Direct passthrough so `--help` and native flags reach CUDA executables unmodified
     if raw and raw[0] == "mpnn":
         return run_native_binary("cudesign-mpnn", raw[1:])
@@ -56,6 +389,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("info", help="Print detected GPUs and available native CUDA binaries")
+    p_run = sub.add_parser("run", help="Unified design entrypoint (--engine rfantibody|boltzgen|bindcraft2|germinal|germinal-multi or --config)")
+    p_run.add_argument("extra", nargs=argparse.REMAINDER)
+    p_eng = sub.add_parser("engines", help="List registered design engines and readiness")
+    p_eng.add_argument("extra", nargs=argparse.REMAINDER)
+    p_rel = sub.add_parser("relax", help="Native CUDA Amber99SB GPU relaxation + PyRosetta-free interface scoring")
+    p_rel.add_argument("extra", nargs=argparse.REMAINDER)
+    p_fetch = sub.add_parser("fetch", help="Download SHA-256-verified prebuilt native CUDA binaries from GitHub Releases")
+    p_fetch.add_argument("extra", nargs=argparse.REMAINDER)
 
     p_mpnn = sub.add_parser("mpnn", help="Run native CUDA ProteinMPNN (cudesign-mpnn)")
     p_mpnn.add_argument("extra", nargs=argparse.REMAINDER)
@@ -108,7 +449,11 @@ def main(argv: list[str] | None = None) -> int:
         if cf_af2 is not None:
             found.append("cf-af2")
         print(f"  Native CUDA binaries: {', '.join(found) if found else 'none built yet'}")
-        print("  Engines: rfantibody (Phase 1 ready), mpnn (ready), boltzgen (Phase 2 ready), bindcraft2 (v0.3.0 integrated)")
+        eng_summary = ", ".join(
+            f"{name} ({'ready' if info.get('ready') else 'not built'})"
+            for name, info in list_engines().items()
+        )
+        print(f"  Engines: {eng_summary}")
         return 0
 
     if args.cmd == "mpnn":

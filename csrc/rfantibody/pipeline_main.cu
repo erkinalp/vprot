@@ -447,7 +447,7 @@ int run_mpnn_rf2(int argc, char** argv) {
     std::string mpnn_w, rf2_w, input_path, out_qv, loops = "H1,H2,H3,L1,L2,L3";
     int seqs_per_struct = 2, recycles = 10;
     float temp = 0.1f;
-    bool fast_mode = false, use_graph = true;
+    bool fast_mode = true, use_graph = true;
     uint64_t seed = 42;
     auto print_usage = []() {
         fprintf(stderr, "Usage: cudesign-rfab run-mpnn-rf2 --mpnn-weights <w> --rf2-weights <w> "
@@ -742,7 +742,7 @@ int run_all(int argc, char** argv) {
     std::string loops_override;
     int L_legacy = 0, num_designs = 1, T = 50, seqs_per_design = 2, recycles = 10;
     float temp = 0.1f;
-    bool use_graph = true, fast_mode = false;
+    bool use_graph = true, fast_mode = true;
     uint64_t seed = 42;
     auto print_usage = []() {
         fprintf(stderr,

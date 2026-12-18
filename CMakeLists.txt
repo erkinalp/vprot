@@ -14,10 +14,19 @@ endif()
 option(CUDESIGN_BUILD_BOLTZGEN "Build native CUDA BoltzGen engine" ON)
 option(CUDESIGN_BUILD_RFANTIBODY "Build native CUDA RFantibody engine" ON)
 option(CUDESIGN_BUILD_MPNN "Build native CUDA ProteinMPNN / BoltzIF engine" ON)
+option(CUDESIGN_BUILD_RELAX "Build native CUDA Amber99SB GPU relaxer (omm-relax)" ON)
+option(CUDESIGN_STATIC_CUDART "Link CUDA runtime statically for portable prebuilt binaries" ON)
 option(CUDESIGN_BUILD_PYTHON "Build nanobind Python bindings" OFF)
 
 find_package(CUDAToolkit REQUIRED)
 set(CMAKE_BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
+if(CUDESIGN_STATIC_CUDART)
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+  set(CUDESIGN_CUDART_TARGET CUDA::cudart_static)
+else()
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+  set(CUDESIGN_CUDART_TARGET CUDA::cudart)
+endif()
 
 add_library(cudesign_common INTERFACE)
 target_include_directories(cudesign_common INTERFACE
@@ -30,7 +39,7 @@ if(CUDESIGN_BUILD_BOLTZGEN)
   )
 endif()
 target_link_libraries(cudesign_common INTERFACE
-  CUDA::cudart
+  ${CUDESIGN_CUDART_TARGET}
   CUDA::cublas
   CUDA::cublasLt
 )
@@ -117,6 +126,21 @@ if(CUDESIGN_BUILD_BOLTZGEN)
     csrc/boltzgen/boltzgen_main.cu
   )
   target_link_libraries(cudesign-boltzgen PRIVATE cudesign_boltzgen)
+endif()
+
+if(CUDESIGN_BUILD_RELAX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/omm/relax/relax_main.cu")
+  add_executable(cudesign-relax
+    third_party/colabfold-cuda/omm/relax/relax_main.cu
+    third_party/colabfold-cuda/omm/relax/lbfgs/lbfgs.cpp
+  )
+  target_include_directories(cudesign-relax PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/omm/relax"
+  )
+  target_link_libraries(cudesign-relax PRIVATE ${CUDESIGN_CUDART_TARGET})
+  target_compile_options(cudesign-relax PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  )
 endif()
 
 message(STATUS "cuDesign configured for CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")

@@ -64,5 +64,7 @@ def run_cf_af3(args: list[str], check: bool = False) -> int:
             "Native binary 'cf-af3' not found. Build with "
             "`bash third_party/colabfold-cuda/build.sh af3` or set CUDESIGN_COLABFOLD_CUDA_DIR."
         )
-    proc = subprocess.run([str(bin_path), *args], check=check)
+    from cudesign.runtime import native_library_env
+
+    proc = subprocess.run([str(bin_path), *args], check=check, env=native_library_env())
     return int(proc.returncode)

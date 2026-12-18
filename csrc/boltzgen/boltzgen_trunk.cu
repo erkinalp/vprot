@@ -1,4 +1,5 @@
 #include "boltzgen_engine.cuh"
+#include "op_profiler.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -833,7 +834,15 @@ void run_pairformer_layer_f32(cublasHandle_t cublas, cudaStream_t stream,
 void run_transition_bf16(cublasHandle_t cublas, cudaStream_t stream,
                          const float* X, const TransitionWeights& w, const BF16Shadow& sh,
                          float* Y, int rows, int D, int H, int D_out, DeviceArena& scratch,
-                         float beta_out) {
+                         float beta_out,
+                         const FusedTransitionCache* trans_cache) {
+    if (trans_cache && X == Y && beta_out == 1.0f && D == D_out) {
+        if (const FusedTransitionPacked* ftp = trans_cache->find(w.fc1_w)) {
+            launch_fused_transition_resadd(stream, Y, w.norm_w, w.norm_b, *ftp,
+                                           static_cast<size_t>(rows), kBoltzLnEps);
+            return;
+        }
+    }
     ArenaScope scope(scratch);
     __nv_bfloat16* x_ln = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows) * D);
     float* h1 = scratch.alloc<float>(static_cast<size_t>(rows) * H);
@@ -851,7 +860,16 @@ void run_transition_bf16(cublasHandle_t cublas, cudaStream_t stream,
 static void run_trimul_resadd_bf16(cublasHandle_t cublas, cudaStream_t stream,
                                    float* d_z, const float* d_mask,
                                    const TriMulWeights& w, const BF16Shadow& sh,
-                                   int N, int C, bool outgoing, DeviceArena& scratch) {
+                                   int N, int C, bool outgoing, DeviceArena& scratch,
+                                   const FusedTriMulCache* trimul_cache = nullptr) {
+    if (trimul_cache) {
+        if (const FusedTriMulPacked* pw = trimul_cache->find(w.p_in_w)) {
+            launch_fused_trimul_resadd(cublas, stream, d_z, d_mask,
+                                       w.norm_in_w, w.norm_in_b, w.norm_out_w, w.norm_out_b,
+                                       *pw, N, outgoing, 1.0f, kBoltzLnEps, scratch);
+            return;
+        }
+    }
     ArenaScope scope(scratch);
     int NN = N * N;
     __nv_bfloat16* z_ln = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(NN) * C);
@@ -905,7 +923,15 @@ static void run_triattn_resadd_bf16(cublasHandle_t cublas, cudaStream_t stream,
                                     float* d_z, const float* d_mask,
                                     const TriAttnWeights& w, const BF16Shadow& sh,
                                     int N, int C, int hd, int H, bool starting,
-                                    DeviceArena& scratch) {
+                                    DeviceArena& scratch,
+                                    const FusedAttnCache* attn_cache = nullptr) {
+    if (attn_cache && hd == 32) {
+        if (const FusedAttnPacked* fap = attn_cache->find(w.q_w)) {
+            launch_fused_triattn_resadd(cublas, stream, d_z, d_mask,
+                                        w.ln_w, w.ln_b, *fap, N, C, hd, H, starting, kBoltzLnEps, scratch);
+            return;
+        }
+    }
     ArenaScope scope(scratch);
     int NN = N * N;
     int D = H * hd;
@@ -1002,12 +1028,20 @@ void run_pairformer_noseq_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
                                      float* d_z, const float* d_pair_mask,
                                      const PairformerNoSeqLayerWeights& w, const BF16Shadow& sh,
                                      int N, int C, int tri_h_width, int tri_n_heads,
-                                     DeviceArena& scratch) {
-    run_trimul_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_mul_out, sh, N, C, true, scratch);
-    run_trimul_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_mul_in, sh, N, C, false, scratch);
-    run_triattn_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_att_start, sh, N, C, tri_h_width, tri_n_heads, true, scratch);
-    run_triattn_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_att_end, sh, N, C, tri_h_width, tri_n_heads, false, scratch);
-    run_transition_bf16(cublas, stream, d_z, w.transition_z, sh, d_z, N * N, C, C * 4, C, scratch, /*beta_out=*/1.0f);
+                                     DeviceArena& scratch,
+                                     const FusedTriMulCache* trimul_cache,
+                                     const FusedAttnCache* attn_cache,
+                                     const FusedTransitionCache* trans_cache) {
+    { CUDESIGN_PROF_SCOPE("bg.pf.trimul_out", stream);
+      run_trimul_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_mul_out, sh, N, C, true, scratch, trimul_cache); }
+    { CUDESIGN_PROF_SCOPE("bg.pf.trimul_in", stream);
+      run_trimul_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_mul_in, sh, N, C, false, scratch, trimul_cache); }
+    { CUDESIGN_PROF_SCOPE("bg.pf.triattn_start", stream);
+      run_triattn_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_att_start, sh, N, C, tri_h_width, tri_n_heads, true, scratch, attn_cache); }
+    { CUDESIGN_PROF_SCOPE("bg.pf.triattn_end", stream);
+      run_triattn_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_att_end, sh, N, C, tri_h_width, tri_n_heads, false, scratch, attn_cache); }
+    { CUDESIGN_PROF_SCOPE("bg.pf.trans_z", stream);
+      run_transition_bf16(cublas, stream, d_z, w.transition_z, sh, d_z, N * N, C, C * 4, C, scratch, /*beta_out=*/1.0f, trans_cache); }
 }
 
 void run_pairformer_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
@@ -1016,12 +1050,16 @@ void run_pairformer_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
                                const PairformerLayerWeights& w, const BF16Shadow& sh,
                                int N, int C_s, int C_z, int n_heads_s,
                                int tri_h_width, int tri_n_heads,
-                               DeviceArena& scratch) {
+                               DeviceArena& scratch,
+                               const FusedTriMulCache* trimul_cache,
+                               const FusedAttnCache* attn_cache,
+                               const FusedTransitionCache* trans_cache) {
     // 1. Pair track
-    run_pairformer_noseq_layer_bf16(cublas, stream, d_z, d_pair_mask, w.pair, sh, N, C_z, tri_h_width, tri_n_heads, scratch);
+    run_pairformer_noseq_layer_bf16(cublas, stream, d_z, d_pair_mask, w.pair, sh, N, C_z, tri_h_width, tri_n_heads, scratch, trimul_cache, attn_cache, trans_cache);
 
     // 2. Single track: BF16 TC AttentionPairBias + Transition_s
     {
+        CUDESIGN_PROF_SCOPE("bg.pf.single_attn", stream);
         ArenaScope sc(scratch);
         int NN = N * N;
         int hd = C_s / n_heads_s;
@@ -1048,7 +1086,8 @@ void run_pairformer_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
         linear_bf16_f32out(cublas, stream, O_bf16, sh.map(w.attn_o_w), nullptr, d_s, N, C_s, C_s, /*beta=*/1.0f);
     }
 
-    run_transition_bf16(cublas, stream, d_s, w.transition_s, sh, d_s, N, C_s, C_s * 4, C_s, scratch, /*beta_out=*/1.0f);
+    { CUDESIGN_PROF_SCOPE("bg.pf.trans_s", stream);
+      run_transition_bf16(cublas, stream, d_s, w.transition_s, sh, d_s, N, C_s, C_s * 4, C_s, scratch, /*beta_out=*/1.0f); }
 }
 
 // ============================================================================
@@ -1109,6 +1148,55 @@ static ProjLNWeights bind_proj_ln(const WeightSlab& slab, const std::string& pfx
     };
 }
 
+void BoltzGenEngine::ensure_fused_caches() {
+    if ((!trimul_cache_.empty() && !attn_cache_.empty() && !trans_cache_.empty() && !cond_trans_cache_.empty()) ||
+        w_.pf_layers.empty()) return;
+    int tri_D = cfg_.pairwise_num_heads * cfg_.pairwise_head_width;
+    auto reg_tm = [&](const TriMulWeights& tm, int C) {
+        trimul_cache_.add_boltzgen(tm.p_in_w, tm.g_in_w, tm.g_out_w, tm.p_out_w, C, stream_);
+    };
+    auto reg_ta = [&](const TriAttnWeights& ta, int C) {
+        attn_cache_.add(ta.q_w, ta.k_w, ta.v_w, ta.g_w, ta.o_w, ta.bias_w,
+                        C, tri_D, C, cfg_.pairwise_num_heads, stream_);
+    };
+    auto reg_tr = [&](const TransitionWeights& tr, int C, int I) {
+        trans_cache_.add_swiglu(tr.fc1_w, tr.fc2_w, tr.fc3_w, C, I, stream_);
+    };
+    auto reg_dt = [&](const DiffTransformerLayerWeights& dl, int D) {
+        attn_cache_.add(dl.proj_q_w, dl.proj_k_w, dl.proj_v_w, dl.proj_g_w, dl.proj_o_w, nullptr,
+                        D, D, D, 0, stream_);
+        cond_trans_cache_.add(dl.transition.swish_gate_w, dl.transition.a_to_b_w, dl.transition.b_to_a_w,
+                              D, 2 * D, stream_);
+    };
+    for (const auto& l : w_.td_layers) {
+        reg_tm(l.tri_mul_out, cfg_.token_distance_dim);
+        reg_tm(l.tri_mul_in, cfg_.token_distance_dim);
+        reg_ta(l.tri_att_start, cfg_.token_distance_dim);
+        reg_ta(l.tri_att_end, cfg_.token_distance_dim);
+        reg_tr(l.transition_z, cfg_.token_distance_dim, cfg_.token_distance_dim * 4);
+    }
+    for (const auto& ml : w_.msa_layers) {
+        reg_tm(ml.pairformer.tri_mul_out, cfg_.token_z);
+        reg_tm(ml.pairformer.tri_mul_in, cfg_.token_z);
+        reg_ta(ml.pairformer.tri_att_start, cfg_.token_z);
+        reg_ta(ml.pairformer.tri_att_end, cfg_.token_z);
+        reg_tr(ml.pairformer.transition_z, cfg_.token_z, cfg_.token_z * 4);
+    }
+    for (const auto& pf : w_.pf_layers) {
+        reg_tm(pf.pair.tri_mul_out, cfg_.token_z);
+        reg_tm(pf.pair.tri_mul_in, cfg_.token_z);
+        reg_ta(pf.pair.tri_att_start, cfg_.token_z);
+        reg_ta(pf.pair.tri_att_end, cfg_.token_z);
+        reg_tr(pf.pair.transition_z, cfg_.token_z, cfg_.token_z * 4);
+    }
+    reg_tr(w_.dc_pw_trans[0], cfg_.token_z, cfg_.token_z * 2);
+    reg_tr(w_.dc_pw_trans[1], cfg_.token_z, cfg_.token_z * 2);
+    for (const auto& l : w_.dm_atom_enc_layers) reg_dt(l, cfg_.atom_s);
+    for (const auto& l : w_.dm_token_layers)    reg_dt(l, cfg_.tfmr_s);
+    for (const auto& l : w_.dm_atom_dec_layers) reg_dt(l, cfg_.atom_s);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
 void BoltzGenEngine::set_fast_mode(bool enabled) {
     if (enabled == fast_mode_) return;
     destroy_diff_graph();
@@ -1122,6 +1210,7 @@ void BoltzGenEngine::set_fast_mode(bool enabled) {
             shadow_.f32_count = slab_.raw_f32_count();
             shadow_.bf16_base = slab_.raw_bf16_base();
         }
+        ensure_fused_caches();
         CUBLAS_CHECK(cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH));
     } else {
         CUBLAS_CHECK(cublasSetMathMode(cublas_, CUBLAS_PEDANTIC_MATH));
@@ -1131,12 +1220,21 @@ void BoltzGenEngine::set_fast_mode(bool enabled) {
 void BoltzGenEngine::load_weights(const std::string& cudw_path, const BoltzGenConfig& cfg, bool fast_mode) {
     destroy_diff_graph();
     free_design_buffers();
+    trimul_cache_.clear();
+    attn_cache_.clear();
+    trans_cache_.clear();
+    cond_trans_cache_.clear();
+    w_ = BoltzGenWeights{};
     cfg_ = cfg;
     slab_.load(cudw_path, stream_);
-    fast_mode_ = false;
+    fast_mode_ = fast_mode;
     shadow_ = BF16Shadow{};
-    if (fast_mode) {
-        set_fast_mode(true);
+    if (fast_mode_) {
+        slab_.build_bf16_shadow(stream_);
+        shadow_.f32_base = slab_.raw_f32_base();
+        shadow_.f32_count = slab_.raw_f32_count();
+        shadow_.bf16_base = slab_.raw_bf16_base();
+        CUBLAS_CHECK(cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH));
     } else {
         CUBLAS_CHECK(cublasSetMathMode(cublas_, CUBLAS_PEDANTIC_MATH));
     }
@@ -1301,6 +1399,10 @@ void BoltzGenEngine::load_weights(const std::string& cudw_path, const BoltzGenCo
     w_.dm_pos_ln_w = slab_.f32(sm + "atom_attention_decoder.atom_feat_to_atom_pos_update.0.weight");
     w_.dm_pos_ln_b = slab_.f32(sm + "atom_attention_decoder.atom_feat_to_atom_pos_update.0.bias");
     w_.dm_pos_lin_w = slab_.f32(sm + "atom_attention_decoder.atom_feat_to_atom_pos_update.1.weight");
+
+    if (fast_mode_) {
+        ensure_fused_caches();
+    }
 }
 
 void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_steps, BoltzGenDebugDump* dbg) {
@@ -1637,7 +1739,7 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
                 for (int l = 0; l < cfg_.token_distance_blocks; ++l) {
                     if (fast_mode_) {
                         run_pairformer_noseq_layer_bf16(cublas_, stream_, v_pf, d_pair_mask, w_.td_layers[l], shadow_,
-                                                        N, C_td, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+                                                        N, C_td, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_, &trimul_cache_, &attn_cache_, &trans_cache_);
                     } else {
                         run_pairformer_noseq_layer_f32(cublas_, stream_, v_pf, d_pair_mask, w_.td_layers[l],
                                                        N, C_td, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
@@ -1721,7 +1823,7 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
                     // 4) PairformerNoSeqLayer(128)
                     if (fast_mode_) {
                         run_pairformer_noseq_layer_bf16(cublas_, stream_, d_z_msa, d_pair_mask, ml.pairformer, shadow_,
-                                                        N, C_z, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+                                                        N, C_z, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_, &trimul_cache_, &attn_cache_, &trans_cache_);
                     } else {
                         run_pairformer_noseq_layer_f32(cublas_, stream_, d_z_msa, d_pair_mask, ml.pairformer,
                                                        N, C_z, cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
@@ -1737,7 +1839,7 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
                     if (fast_mode_) {
                         run_pairformer_layer_bf16(cublas_, stream_, d_s_trunk_, d_z_trunk_, d_tok_mask_, d_pair_mask,
                                                   w_.pf_layers[l], shadow_, N, cfg_.token_s, cfg_.token_z, cfg_.pairformer_heads,
-                                                  cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_);
+                                                  cfg_.pairwise_head_width, cfg_.pairwise_num_heads, scratch_, &trimul_cache_, &attn_cache_, &trans_cache_);
                     } else {
                         run_pairformer_layer_f32(cublas_, stream_, d_s_trunk_, d_z_trunk_, d_tok_mask_, d_pair_mask,
                                                  w_.pf_layers[l], N, cfg_.token_s, cfg_.token_z, cfg_.pairformer_heads,

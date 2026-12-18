@@ -1,4 +1,5 @@
 #include "boltzgen_engine.cuh"
+#include "op_profiler.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -181,122 +182,6 @@ __global__ void dm_atom_to_tok_pool_csr_kernel(const float* __restrict__ q_to_a,
     a_out[idx] = sum * inv;
 }
 
-// 3x3 symmetric Jacobi eigendecomposition for host Kabsch alignment in reverse diffusion
-void jacobi_sym3_bg(double A[3][3], double V[3][3], double d[3]) {
-    for (int i = 0; i < 3; ++i) {
-        d[i] = A[i][i];
-        for (int j = 0; j < 3; ++j) V[i][j] = (i == j) ? 1.0 : 0.0;
-    }
-    for (int sweep = 0; sweep < 30; ++sweep) {
-        double off = std::fabs(A[0][1]) + std::fabs(A[0][2]) + std::fabs(A[1][2]);
-        if (off < 1e-14) break;
-        const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
-        for (int k = 0; k < 3; ++k) {
-            int p = pairs[k][0], q = pairs[k][1];
-            double apq = A[p][q];
-            if (std::fabs(apq) < 1e-15) continue;
-            double tau = (A[q][q] - A[p][p]) / (2.0 * apq);
-            double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
-            double c = 1.0 / std::sqrt(1.0 + t * t);
-            double s = t * c;
-            double app = A[p][p], aqq = A[q][q];
-            A[p][p] = app - t * apq;
-            A[q][q] = aqq + t * apq;
-            A[p][q] = A[q][p] = 0.0;
-            for (int r = 0; r < 3; ++r) {
-                if (r == p || r == q) continue;
-                double arp = A[r][p], arq = A[r][q];
-                A[r][p] = A[p][r] = c * arp - s * arq;
-                A[r][q] = A[q][r] = s * arp + c * arq;
-            }
-            for (int r = 0; r < 3; ++r) {
-                double vrp = V[r][p], vrq = V[r][q];
-                V[r][p] = c * vrp - s * vrq;
-                V[r][q] = s * vrp + c * vrq;
-            }
-        }
-    }
-    for (int i = 0; i < 3; ++i) d[i] = A[i][i];
-}
-
-// Weighted Kabsch alignment: align mobile (x_noisy) onto target (x_denoised) over atom_mask
-void kabsch_align_host(float* mobile, const float* target, const float* mask, int M) {
-    double com_m[3] = {0, 0, 0}, com_t[3] = {0, 0, 0}, wsum = 0.0;
-    for (int i = 0; i < M; ++i) {
-        double w = mask[i];
-        if (w <= 0.0) continue;
-        wsum += w;
-        for (int c = 0; c < 3; ++c) {
-            com_m[c] += w * mobile[i * 3 + c];
-            com_t[c] += w * target[i * 3 + c];
-        }
-    }
-    if (wsum < 3.0) return;
-    for (int c = 0; c < 3; ++c) { com_m[c] /= wsum; com_t[c] /= wsum; }
-
-    double C[3][3] = {};
-    for (int i = 0; i < M; ++i) {
-        double w = mask[i];
-        if (w <= 0.0) continue;
-        double p[3] = {mobile[i * 3 + 0] - com_m[0], mobile[i * 3 + 1] - com_m[1], mobile[i * 3 + 2] - com_m[2]};
-        double q[3] = {target[i * 3 + 0] - com_t[0], target[i * 3 + 1] - com_t[1], target[i * 3 + 2] - com_t[2]};
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c)
-                C[r][c] += w * q[r] * p[c];
-    }
-    double CtC[3][3] = {};
-    for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 3; ++j)
-            for (int k = 0; k < 3; ++k)
-                CtC[i][j] += C[k][i] * C[k][j];
-    double V[3][3], evals[3];
-    jacobi_sym3_bg(CtC, V, evals);
-    int ord[3] = {0, 1, 2};
-    for (int a = 0; a < 3; ++a)
-        for (int b = a + 1; b < 3; ++b)
-            if (evals[ord[b]] > evals[ord[a]]) std::swap(ord[a], ord[b]);
-    double Vs[3][3], sig[3];
-    for (int col = 0; col < 3; ++col) {
-        sig[col] = std::sqrt(std::max(0.0, evals[ord[col]]));
-        for (int row = 0; row < 3; ++row) Vs[row][col] = V[row][ord[col]];
-    }
-    double detV = Vs[0][0] * (Vs[1][1] * Vs[2][2] - Vs[1][2] * Vs[2][1])
-                - Vs[0][1] * (Vs[1][0] * Vs[2][2] - Vs[1][2] * Vs[2][0])
-                + Vs[0][2] * (Vs[1][0] * Vs[2][1] - Vs[1][1] * Vs[2][0]);
-    if (detV < 0.0) {
-        for (int row = 0; row < 3; ++row) Vs[row][2] = -Vs[row][2];
-    }
-    double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-    if (sig[0] > 1e-6 && sig[1] > 1e-6) {
-        double Us[3][3] = {};
-        for (int col = 0; col < 2; ++col) {
-            for (int row = 0; row < 3; ++row) {
-                double s = 0.0;
-                for (int k = 0; k < 3; ++k) s += C[row][k] * Vs[k][col];
-                Us[row][col] = s / sig[col];
-            }
-        }
-        Us[0][2] = Us[1][0] * Us[2][1] - Us[2][0] * Us[1][1];
-        Us[1][2] = Us[2][0] * Us[0][1] - Us[0][0] * Us[2][1];
-        Us[2][2] = Us[0][0] * Us[1][1] - Us[1][0] * Us[0][1];
-        for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) {
-                double s = 0.0;
-                for (int k = 0; k < 3; ++k) s += Us[i][k] * Vs[j][k];
-                R[i][j] = s;
-            }
-    }
-    for (int i = 0; i < M; ++i) {
-        double x = mobile[i * 3 + 0] - com_m[0];
-        double y = mobile[i * 3 + 1] - com_m[1];
-        double z = mobile[i * 3 + 2] - com_m[2];
-        mobile[i * 3 + 0] = static_cast<float>(R[0][0] * x + R[0][1] * y + R[0][2] * z + com_t[0]);
-        mobile[i * 3 + 1] = static_cast<float>(R[1][0] * x + R[1][1] * y + R[1][2] * z + com_t[1]);
-        mobile[i * 3 + 2] = static_cast<float>(R[2][0] * x + R[2][1] * y + R[2][2] * z + com_t[2]);
-    }
-}
-
 // Build exact BoltzGen dilated Karras sigma schedule (verbatim port of diffusion.py:484-527)
 std::vector<float> build_sigma_schedule(const BoltzGenSamplerParams& p) {
     int n = p.num_sampling_steps;
@@ -345,6 +230,370 @@ std::vector<float> build_sigma_schedule(const BoltzGenSamplerParams& p) {
     return sigmas;
 }
 
+// ============================================================================
+// GPU-Resident Counter-Based Philox4x32-10 RNG & GPU FP64 3x3 Jacobi Kabsch
+// ============================================================================
+
+__device__ __forceinline__ void philox4x32_10(
+    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
+    uint32_t k0, uint32_t k1,
+    uint32_t& o0, uint32_t& o1, uint32_t& o2, uint32_t& o3) {
+    constexpr uint32_t kPhiloxM0 = 0xD2511F53u;
+    constexpr uint32_t kPhiloxM1 = 0xCD9E8D57u;
+    constexpr uint32_t kPhiloxW0 = 0x9E3779B9u;
+    constexpr uint32_t kPhiloxW1 = 0xBB67AE85u;
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        uint32_t hi0 = __umulhi(kPhiloxM0, c0);
+        uint32_t lo0 = kPhiloxM0 * c0;
+        uint32_t hi1 = __umulhi(kPhiloxM1, c2);
+        uint32_t lo1 = kPhiloxM1 * c2;
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += kPhiloxW0;
+        k1 += kPhiloxW1;
+    }
+    o0 = c0; o1 = c1; o2 = c2; o3 = c3;
+}
+
+__device__ __forceinline__ void philox_normal2_f64(
+    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
+    uint64_t sample_seed, double& n0, double& n1) {
+    uint32_t r0, r1, r2, r3;
+    philox4x32_10(c0, c1, c2, c3,
+                  static_cast<uint32_t>(sample_seed & 0xFFFFFFFFULL),
+                  static_cast<uint32_t>(sample_seed >> 32),
+                  r0, r1, r2, r3);
+    // Map uint32 to (0, 1] cleanly (never 0.0 -> no log(0)!)
+    constexpr double kInv2p32 = 2.3283064365386962890625e-10; // 2^-32
+    double u1 = (static_cast<double>(r0) + 0.5) * kInv2p32;
+    double u2 = (static_cast<double>(r1) + 0.5) * kInv2p32;
+    double mag = sqrt(-2.0 * log(u1));
+    double ang = 6.283185307179586476925286766559 * u2;
+    n0 = mag * cos(ang);
+    n1 = mag * sin(ang);
+}
+
+__global__ void edm_init_noise_kernel(float* __restrict__ x, int B_samp, int M,
+                                      float sigma0, uint64_t base_seed) {
+    int bs = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bs >= B_samp || i >= M) return;
+    uint64_t sseed = base_seed + static_cast<uint64_t>(bs) * 0x9E3779B97F4A7C15ULL;
+    double z0, z1, z2, z3;
+    philox_normal2_f64(0u, 0u, static_cast<uint32_t>(i), 0u, sseed, z0, z1);
+    philox_normal2_f64(0u, 0u, static_cast<uint32_t>(i), 1u, sseed, z2, z3);
+    float* out = x + (static_cast<size_t>(bs) * M + i) * 3;
+    out[0] = static_cast<float>(static_cast<double>(sigma0) * z0);
+    out[1] = static_cast<float>(static_cast<double>(sigma0) * z1);
+    out[2] = static_cast<float>(static_cast<double>(sigma0) * z2);
+}
+
+// Per-step GPU pre-processing: center x (masked), optional random SO(3) + trans,
+// add churn noise (noise_std * N(0,1)), write d_step_r_in = c_in * x and d_step_c_noise = c_noise.
+// Grid: B_samp blocks of 256 threads (100% deterministic, sample 0 identical for B=1 and B>1!).
+__global__ void edm_pre_step_kernel(float* __restrict__ x,
+                                    float* __restrict__ r_in,
+                                    float* __restrict__ d_c_noise,
+                                    const float* __restrict__ mask,
+                                    int M, uint32_t step, uint64_t base_seed,
+                                    double noise_std, float c_in, float c_noise,
+                                    bool coord_aug) {
+    int bs = blockIdx.x;
+    int tid = threadIdx.x;
+    if (bs == 0 && tid == 0) *d_c_noise = c_noise;
+
+    float* xb = x + static_cast<size_t>(bs) * M * 3;
+    float* rb = r_in + static_cast<size_t>(bs) * M * 3;
+
+    __shared__ double s_red[256];
+    __shared__ double s_mean[3];
+    __shared__ double s_R[3][3];
+    __shared__ double s_tr[3];
+
+    double lx = 0.0, ly = 0.0, lz = 0.0, lw = 0.0;
+    for (int i = tid; i < M; i += blockDim.x) {
+        if (mask[i] > 0.5f) {
+            lw += 1.0;
+            lx += static_cast<double>(xb[i * 3 + 0]);
+            ly += static_cast<double>(xb[i * 3 + 1]);
+            lz += static_cast<double>(xb[i * 3 + 2]);
+        }
+    }
+    auto block_sum = [&](double v) -> double {
+        s_red[tid] = v;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            __syncthreads();
+        }
+        double res = s_red[0];
+        __syncthreads();
+        return res;
+    };
+    double wsum = block_sum(lw);
+    double mx = block_sum(lx);
+    double my = block_sum(ly);
+    double mz = block_sum(lz);
+
+    uint64_t sseed = base_seed + static_cast<uint64_t>(bs) * 0x9E3779B97F4A7C15ULL;
+    if (tid == 0) {
+        if (wsum > 0.0) {
+            s_mean[0] = mx / wsum;
+            s_mean[1] = my / wsum;
+            s_mean[2] = mz / wsum;
+        } else {
+            s_mean[0] = s_mean[1] = s_mean[2] = 0.0;
+        }
+        if (coord_aug) {
+            double q0, q1, q2, q3, t0, t1, t2, t3;
+            philox_normal2_f64(step, 1u, 0u, 0u, sseed, q0, q1);
+            philox_normal2_f64(step, 1u, 0u, 1u, sseed, q2, q3);
+            philox_normal2_f64(step, 1u, 1u, 0u, sseed, t0, t1);
+            philox_normal2_f64(step, 1u, 1u, 1u, sseed, t2, t3);
+            double qn = sqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3) + 1e-12;
+            double r = q0 / qn, a = q1 / qn, b = q2 / qn, c = q3 / qn;
+            s_R[0][0] = 1.0 - 2.0 * (b * b + c * c); s_R[0][1] = 2.0 * (a * b - c * r);       s_R[0][2] = 2.0 * (a * c + b * r);
+            s_R[1][0] = 2.0 * (a * b + c * r);       s_R[1][1] = 1.0 - 2.0 * (a * a + c * c); s_R[1][2] = 2.0 * (b * c - a * r);
+            s_R[2][0] = 2.0 * (a * c - b * r);       s_R[2][1] = 2.0 * (b * c + a * r);       s_R[2][2] = 1.0 - 2.0 * (a * a + b * b);
+            s_tr[0] = t0; s_tr[1] = t1; s_tr[2] = t2;
+        } else {
+            s_R[0][0] = 1.0; s_R[0][1] = 0.0; s_R[0][2] = 0.0;
+            s_R[1][0] = 0.0; s_R[1][1] = 1.0; s_R[1][2] = 0.0;
+            s_R[2][0] = 0.0; s_R[2][1] = 0.0; s_R[2][2] = 1.0;
+            s_tr[0] = s_tr[1] = s_tr[2] = 0.0;
+        }
+    }
+    __syncthreads();
+
+    double cm0 = s_mean[0], cm1 = s_mean[1], cm2 = s_mean[2];
+    for (int i = tid; i < M; i += blockDim.x) {
+        double px = static_cast<double>(xb[i * 3 + 0]) - cm0;
+        double py = static_cast<double>(xb[i * 3 + 1]) - cm1;
+        double pz = static_cast<double>(xb[i * 3 + 2]) - cm2;
+        if (coord_aug) {
+            double rx = s_R[0][0] * px + s_R[0][1] * py + s_R[0][2] * pz + s_tr[0];
+            double ry = s_R[1][0] * px + s_R[1][1] * py + s_R[1][2] * pz + s_tr[1];
+            double rz = s_R[2][0] * px + s_R[2][1] * py + s_R[2][2] * pz + s_tr[2];
+            px = rx; py = ry; pz = rz;
+        }
+        float nx = static_cast<float>(px);
+        float ny = static_cast<float>(py);
+        float nz = static_cast<float>(pz);
+        if (noise_std > 0.0) {
+            double z0, z1, z2, z3;
+            philox_normal2_f64(step, 2u, static_cast<uint32_t>(i), 0u, sseed, z0, z1);
+            philox_normal2_f64(step, 2u, static_cast<uint32_t>(i), 1u, sseed, z2, z3);
+            nx += static_cast<float>(noise_std * z0);
+            ny += static_cast<float>(noise_std * z1);
+            nz += static_cast<float>(noise_std * z2);
+        }
+        xb[i * 3 + 0] = nx;
+        xb[i * 3 + 1] = ny;
+        xb[i * 3 + 2] = nz;
+        rb[i * 3 + 0] = nx * c_in;
+        rb[i * 3 + 1] = ny * c_in;
+        rb[i * 3 + 2] = nz * c_in;
+    }
+}
+
+__device__ __forceinline__ void jacobi_sym3_dev(double A[3][3], double V[3][3], double d[3]) {
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            V[i][j] = (i == j) ? 1.0 : 0.0;
+    for (int sweep = 0; sweep < 32; ++sweep) {
+        int p = 0, q = 1;
+        double max_off = fabs(A[0][1]);
+        if (fabs(A[0][2]) > max_off) { max_off = fabs(A[0][2]); p = 0; q = 2; }
+        if (fabs(A[1][2]) > max_off) { max_off = fabs(A[1][2]); p = 1; q = 2; }
+        if (max_off < 1e-15) break;
+        double diff = A[q][q] - A[p][p];
+        double apq = A[p][q];
+        double t;
+        if (fabs(apq) < 1e-30) {
+            t = 0.0;
+        } else {
+            double tau = diff / (2.0 * apq);
+            t = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                             : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+        }
+        double c = 1.0 / sqrt(1.0 + t * t);
+        double s = t * c;
+        double app = A[p][p], aqq = A[q][q];
+        A[p][p] = app - t * apq;
+        A[q][q] = aqq + t * apq;
+        A[p][q] = A[q][p] = 0.0;
+        int r = 3 - p - q;
+        double arp = A[r][p], arq = A[r][q];
+        A[r][p] = A[p][r] = c * arp - s * arq;
+        A[r][q] = A[q][r] = s * arp + c * arq;
+        for (int k = 0; k < 3; ++k) {
+            double vp = V[k][p], vq = V[k][q];
+            V[k][p] = c * vp - s * vq;
+            V[k][q] = s * vp + c * vq;
+        }
+    }
+    for (int i = 0; i < 3; ++i) d[i] = A[i][i];
+}
+
+// Per-step GPU post-processing: x_den = c_skip*x + c_out*r_out, optional FP64 Kabsch alignment,
+// and Euler step x_next = x_aligned + coeff * (x_aligned - x_den).
+// Grid: B_samp blocks of 256 threads (zero atomicAdd, 100% bit-exact deterministic!).
+__global__ void edm_post_step_kabsch_euler_kernel(float* __restrict__ x,
+                                                  const float* __restrict__ r_out,
+                                                  const float* __restrict__ mask,
+                                                  int M, float c_skip, float c_out,
+                                                  float coeff, bool do_kabsch) {
+    int bs = blockIdx.x;
+    int tid = threadIdx.x;
+    float* xb = x + static_cast<size_t>(bs) * M * 3;
+    const float* rob = r_out + static_cast<size_t>(bs) * M * 3;
+
+    if (!do_kabsch) {
+        for (int i = tid; i < M * 3; i += blockDim.x) {
+            float xv = xb[i];
+            float xden = c_skip * xv + c_out * rob[i];
+            xb[i] = xv + coeff * (xv - xden);
+        }
+        return;
+    }
+
+    __shared__ double s_red[256];
+    __shared__ double s_cm[3], s_ct[3];
+    __shared__ double s_R[3][3];
+    __shared__ bool s_valid;
+
+    auto block_sum = [&](double v) -> double {
+        s_red[tid] = v;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            __syncthreads();
+        }
+        double res = s_red[0];
+        __syncthreads();
+        return res;
+    };
+
+    double lw = 0.0, lm0 = 0.0, lm1 = 0.0, lm2 = 0.0, lt0 = 0.0, lt1 = 0.0, lt2 = 0.0;
+    for (int i = tid; i < M; i += blockDim.x) {
+        double w = static_cast<double>(mask[i]);
+        if (w <= 0.0) continue;
+        float x0 = xb[i * 3 + 0], x1 = xb[i * 3 + 1], x2 = xb[i * 3 + 2];
+        float d0 = c_skip * x0 + c_out * rob[i * 3 + 0];
+        float d1 = c_skip * x1 + c_out * rob[i * 3 + 1];
+        float d2 = c_skip * x2 + c_out * rob[i * 3 + 2];
+        lw += w;
+        lm0 += w * x0; lm1 += w * x1; lm2 += w * x2;
+        lt0 += w * d0; lt1 += w * d1; lt2 += w * d2;
+    }
+    double wsum = block_sum(lw);
+    double cm0 = block_sum(lm0), cm1 = block_sum(lm1), cm2 = block_sum(lm2);
+    double ct0 = block_sum(lt0), ct1 = block_sum(lt1), ct2 = block_sum(lt2);
+    if (tid == 0) {
+        s_valid = (wsum >= 3.0);
+        if (s_valid) {
+            s_cm[0] = cm0 / wsum; s_cm[1] = cm1 / wsum; s_cm[2] = cm2 / wsum;
+            s_ct[0] = ct0 / wsum; s_ct[1] = ct1 / wsum; s_ct[2] = ct2 / wsum;
+        }
+    }
+    __syncthreads();
+
+    if (!s_valid) {
+        for (int i = tid; i < M * 3; i += blockDim.x) {
+            float xv = xb[i];
+            float xden = c_skip * xv + c_out * rob[i];
+            xb[i] = xv + coeff * (xv - xden);
+        }
+        return;
+    }
+
+    double m0 = s_cm[0], m1 = s_cm[1], m2 = s_cm[2];
+    double t0 = s_ct[0], t1 = s_ct[1], t2 = s_ct[2];
+    double lC[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = tid; i < M; i += blockDim.x) {
+        double w = static_cast<double>(mask[i]);
+        if (w <= 0.0) continue;
+        float x0 = xb[i * 3 + 0], x1 = xb[i * 3 + 1], x2 = xb[i * 3 + 2];
+        float d0 = c_skip * x0 + c_out * rob[i * 3 + 0];
+        float d1 = c_skip * x1 + c_out * rob[i * 3 + 1];
+        float d2 = c_skip * x2 + c_out * rob[i * 3 + 2];
+        double p0 = x0 - m0, p1 = x1 - m1, p2 = x2 - m2;
+        double q0 = d0 - t0, q1 = d1 - t1, q2 = d2 - t2;
+        lC[0] += w * q0 * p0; lC[1] += w * q0 * p1; lC[2] += w * q0 * p2;
+        lC[3] += w * q1 * p0; lC[4] += w * q1 * p1; lC[5] += w * q1 * p2;
+        lC[6] += w * q2 * p0; lC[7] += w * q2 * p1; lC[8] += w * q2 * p2;
+    }
+    double C[3][3];
+    for (int rc = 0; rc < 9; ++rc) {
+        C[rc / 3][rc % 3] = block_sum(lC[rc]);
+    }
+    if (tid == 0) {
+        double CtC[3][3] = {};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                for (int k = 0; k < 3; ++k)
+                    CtC[i][j] += C[k][i] * C[k][j];
+        double V[3][3], evals[3];
+        jacobi_sym3_dev(CtC, V, evals);
+        int ord[3] = {0, 1, 2};
+        for (int a = 0; a < 3; ++a)
+            for (int b = a + 1; b < 3; ++b)
+                if (evals[ord[b]] > evals[ord[a]]) { int tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp; }
+        double Vs[3][3], sig[3];
+        for (int col = 0; col < 3; ++col) {
+            sig[col] = sqrt(evals[ord[col]] > 0.0 ? evals[ord[col]] : 0.0);
+            for (int row = 0; row < 3; ++row) Vs[row][col] = V[row][ord[col]];
+        }
+        double detV = Vs[0][0] * (Vs[1][1] * Vs[2][2] - Vs[1][2] * Vs[2][1])
+                    - Vs[0][1] * (Vs[1][0] * Vs[2][2] - Vs[1][2] * Vs[2][0])
+                    + Vs[0][2] * (Vs[1][0] * Vs[2][1] - Vs[1][1] * Vs[2][0]);
+        if (detV < 0.0) {
+            for (int row = 0; row < 3; ++row) Vs[row][2] = -Vs[row][2];
+        }
+        double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        if (sig[0] > 1e-6 && sig[1] > 1e-6) {
+            double Us[3][3] = {};
+            for (int col = 0; col < 2; ++col) {
+                for (int row = 0; row < 3; ++row) {
+                    double s = 0.0;
+                    for (int k = 0; k < 3; ++k) s += C[row][k] * Vs[k][col];
+                    Us[row][col] = s / sig[col];
+                }
+            }
+            Us[0][2] = Us[1][0] * Us[2][1] - Us[2][0] * Us[1][1];
+            Us[1][2] = Us[2][0] * Us[0][1] - Us[0][0] * Us[2][1];
+            Us[2][2] = Us[0][0] * Us[1][1] - Us[1][0] * Us[0][1];
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) {
+                    double s = 0.0;
+                    for (int k = 0; k < 3; ++k) s += Us[i][k] * Vs[j][k];
+                    R[i][j] = s;
+                }
+        }
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                s_R[i][j] = R[i][j];
+    }
+    __syncthreads();
+
+    for (int i = tid; i < M; i += blockDim.x) {
+        float x0 = xb[i * 3 + 0], x1 = xb[i * 3 + 1], x2 = xb[i * 3 + 2];
+        float d0 = c_skip * x0 + c_out * rob[i * 3 + 0];
+        float d1 = c_skip * x1 + c_out * rob[i * 3 + 1];
+        float d2 = c_skip * x2 + c_out * rob[i * 3 + 2];
+        double px = x0 - m0, py = x1 - m1, pz = x2 - m2;
+        float a0 = static_cast<float>(s_R[0][0] * px + s_R[0][1] * py + s_R[0][2] * pz + t0);
+        float a1 = static_cast<float>(s_R[1][0] * px + s_R[1][1] * py + s_R[1][2] * pz + t1);
+        float a2 = static_cast<float>(s_R[2][0] * px + s_R[2][1] * py + s_R[2][2] * pz + t2);
+        xb[i * 3 + 0] = a0 + coeff * (a0 - d0);
+        xb[i * 3 + 1] = a1 + coeff * (a1 - d1);
+        xb[i * 3 + 2] = a2 + coeff * (a2 - d2);
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -391,6 +640,9 @@ void BoltzGenEngine::free_design_buffers() {
     freep(d_atom_enc_bias_);
     freep(d_atom_dec_bias_);
     freep(d_tok_trans_bias_);
+    freep(d_atom_enc_bias_h16_);
+    freep(d_atom_dec_bias_h16_);
+    freep(d_tok_trans_bias_h16_);
     freep(d_atom_mask_);
     freep(d_atom_mask_k_);
     freep(d_tok_mask_);
@@ -401,6 +653,10 @@ void BoltzGenEngine::free_design_buffers() {
     freep(d_step_r_in_);
     freep(d_step_c_noise_);
     freep(d_step_r_out_);
+    freep(d_sampler_x_);
+    freep(d_atom_cond_slab_);
+    atom_enc_cond_.clear();
+    atom_dec_cond_.clear();
     step_batch_cap_ = 0;
     cur_M_ = 0;
     cur_N_ = 0;
@@ -421,9 +677,13 @@ void BoltzGenEngine::alloc_design_buffers(int M, int N) {
     CUDA_CHECK(cudaMalloc(&d_s_base_, static_cast<size_t>(N) * cfg_.tfmr_s * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_dc_q_, static_cast<size_t>(M) * cfg_.atom_s * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_dc_c_, static_cast<size_t>(M) * cfg_.atom_s * sizeof(float)));
+    int N_pad8 = ((N + 7) / 8) * 8;
     CUDA_CHECK(cudaMalloc(&d_atom_enc_bias_, num_pairs * cfg_.atom_encoder_depth * cfg_.atom_encoder_heads * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_atom_dec_bias_, num_pairs * cfg_.atom_decoder_depth * cfg_.atom_decoder_heads * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_tok_trans_bias_, static_cast<size_t>(NN) * cfg_.token_transformer_depth * cfg_.token_transformer_heads * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_atom_enc_bias_h16_, num_pairs * cfg_.atom_encoder_depth * cfg_.atom_encoder_heads * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_atom_dec_bias_h16_, num_pairs * cfg_.atom_decoder_depth * cfg_.atom_decoder_heads * sizeof(__half)));
+    CUDA_CHECK(cudaMalloc(&d_tok_trans_bias_h16_, static_cast<size_t>(cfg_.token_transformer_depth) * cfg_.token_transformer_heads * N * N_pad8 * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&d_atom_mask_, M * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_atom_mask_k_, static_cast<size_t>(K_win) * 128 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_tok_mask_, N * sizeof(float)));
@@ -434,6 +694,10 @@ void BoltzGenEngine::alloc_design_buffers(int M, int N) {
     CUDA_CHECK(cudaMalloc(&d_step_r_in_, static_cast<size_t>(M) * 3 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_step_c_noise_, sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_step_r_out_, static_cast<size_t>(M) * 3 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sampler_x_, static_cast<size_t>(M) * 3 * sizeof(float)));
+    int n_atom_layers = cfg_.atom_encoder_depth + cfg_.atom_decoder_depth;
+    size_t cond_elems = static_cast<size_t>(n_atom_layers) * 6ULL * static_cast<size_t>(M) * cfg_.atom_s;
+    CUDA_CHECK(cudaMalloc(&d_atom_cond_slab_, cond_elems * sizeof(float)));
     step_batch_cap_ = 1;
 
     cur_M_ = M;
@@ -449,18 +713,22 @@ void BoltzGenEngine::ensure_step_buffers(int B_samp) {
         diff_graph_scratch_base_ = nullptr;
         if (d_step_r_in_) { cudaFree(d_step_r_in_); d_step_r_in_ = nullptr; }
         if (d_step_r_out_) { cudaFree(d_step_r_out_); d_step_r_out_ = nullptr; }
+        if (d_sampler_x_) { cudaFree(d_sampler_x_); d_sampler_x_ = nullptr; }
         size_t bytes = static_cast<size_t>(B_samp) * cur_M_ * 3 * sizeof(float);
         CUDA_CHECK(cudaMalloc(&d_step_r_in_, bytes));
         CUDA_CHECK(cudaMalloc(&d_step_r_out_, bytes));
+        CUDA_CHECK(cudaMalloc(&d_sampler_x_, bytes));
         step_batch_cap_ = B_samp;
     }
-    // Ensure scratch arena can hold peak batched diffusion activations without mid-capture reallocation
+    // Ensure scratch arena can hold peak batched diffusion activations (exact & fast) without mid-capture reallocation
     size_t Bz = static_cast<size_t>(B_samp);
     size_t Mz = static_cast<size_t>(cur_M_);
     size_t Nz = static_cast<size_t>(cur_N_);
-    size_t peak_atom = Bz * Mz * (24ULL * cfg_.atom_s + static_cast<size_t>(cfg_.tfmr_s)) * sizeof(float);
+    size_t peak_atom = (Bz * Mz * 24ULL * cfg_.atom_s
+                      + (Bz + 2ULL) * Nz * static_cast<size_t>(cfg_.tfmr_s)
+                      + 2ULL * Mz * static_cast<size_t>(cfg_.atom_s)) * sizeof(float);
     size_t peak_tok = (Bz * Mz * static_cast<size_t>(cfg_.atom_s)
-                     + Nz * static_cast<size_t>(cfg_.tfmr_s)
+                     + 3ULL * Nz * static_cast<size_t>(cfg_.tfmr_s)
                      + Bz * (Nz * 16ULL * cfg_.tfmr_s
                              + Nz * Nz * (static_cast<size_t>(cfg_.token_transformer_heads) * 2ULL))) * sizeof(float);
     size_t need = std::max(peak_atom, peak_tok) + 64ULL * 1024 * 1024;
@@ -504,8 +772,8 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
         }
     }
     if (fast_mode_) {
-        run_transition_bf16(cublas_, stream_, d_z_cond, w_.dc_pw_trans[0], shadow_, d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
-        run_transition_bf16(cublas_, stream_, d_z_cond, w_.dc_pw_trans[1], shadow_, d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
+        run_transition_bf16(cublas_, stream_, d_z_cond, w_.dc_pw_trans[0], shadow_, d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f, &trans_cache_);
+        run_transition_bf16(cublas_, stream_, d_z_cond, w_.dc_pw_trans[1], shadow_, d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f, &trans_cache_);
     } else {
         run_transition_f32(cublas_, stream_, d_z_cond, w_.dc_pw_trans[0], d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
         run_transition_f32(cublas_, stream_, d_z_cond, w_.dc_pw_trans[1], d_z_cond, NN, cfg_.token_z, 2 * cfg_.token_z, cfg_.token_z, scratch_, 1.0f);
@@ -572,6 +840,7 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
         float* d_p_ln = scratch_.alloc<float>(num_pairs * cfg_.atom_z);
         float* d_sub = scratch_.alloc<float>(num_pairs * cfg_.atom_encoder_heads);
         int tot_enc_h = cfg_.atom_encoder_depth * cfg_.atom_encoder_heads;
+        size_t enc_layer_h16 = num_pairs * cfg_.atom_encoder_heads;
         for (int l = 0; l < cfg_.atom_encoder_depth; ++l) {
             launch_layernorm_f32(d_p, w_.dc_atom_enc_proj_z[l].ln_w, w_.dc_atom_enc_proj_z[l].ln_b,
                                  d_p_ln, static_cast<int>(num_pairs), cfg_.atom_z, stream_);
@@ -580,8 +849,11 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
             size_t t = num_pairs * cfg_.atom_encoder_heads;
             write_strided_cols_kernel<<<(t + 255) / 256, 256, 0, stream_>>>(
                 d_sub, d_atom_enc_bias_, num_pairs, cfg_.atom_encoder_heads, tot_enc_h, l * cfg_.atom_encoder_heads);
+            launch_pack_bias_log2e_f16(d_sub, d_atom_enc_bias_h16_ + l * enc_layer_h16,
+                                       K_win, 32, 128, 128, cfg_.atom_encoder_heads, false, stream_);
         }
         int tot_dec_h = cfg_.atom_decoder_depth * cfg_.atom_decoder_heads;
+        size_t dec_layer_h16 = num_pairs * cfg_.atom_decoder_heads;
         for (int l = 0; l < cfg_.atom_decoder_depth; ++l) {
             launch_layernorm_f32(d_p, w_.dc_atom_dec_proj_z[l].ln_w, w_.dc_atom_dec_proj_z[l].ln_b,
                                  d_p_ln, static_cast<int>(num_pairs), cfg_.atom_z, stream_);
@@ -590,6 +862,8 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
             size_t t = num_pairs * cfg_.atom_decoder_heads;
             write_strided_cols_kernel<<<(t + 255) / 256, 256, 0, stream_>>>(
                 d_sub, d_atom_dec_bias_, num_pairs, cfg_.atom_decoder_heads, tot_dec_h, l * cfg_.atom_decoder_heads);
+            launch_pack_bias_log2e_f16(d_sub, d_atom_dec_bias_h16_ + l * dec_layer_h16,
+                                       K_win, 32, 128, 128, cfg_.atom_decoder_heads, false, stream_);
         }
     }
     {
@@ -597,6 +871,8 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
         float* d_z_ln = scratch_.alloc<float>(static_cast<size_t>(NN) * cfg_.token_z);
         float* d_sub = scratch_.alloc<float>(static_cast<size_t>(NN) * cfg_.token_transformer_heads);
         int tot_tok_h = cfg_.token_transformer_depth * cfg_.token_transformer_heads;
+        int N_pad8 = ((N + 7) / 8) * 8;
+        size_t tok_layer_h16 = static_cast<size_t>(cfg_.token_transformer_heads) * N * N_pad8;
         for (int l = 0; l < cfg_.token_transformer_depth; ++l) {
             if (fast_mode_) {
                 __nv_bfloat16* d_z_ln_b = reinterpret_cast<__nv_bfloat16*>(d_z_ln);
@@ -613,6 +889,8 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
             size_t t = static_cast<size_t>(NN) * cfg_.token_transformer_heads;
             write_strided_cols_kernel<<<(t + 255) / 256, 256, 0, stream_>>>(
                 d_sub, d_tok_trans_bias_, NN, cfg_.token_transformer_heads, tot_tok_h, l * cfg_.token_transformer_heads);
+            launch_pack_bias_log2e_f16(d_sub, d_tok_trans_bias_h16_ + l * tok_layer_h16,
+                                       1, N, N, N_pad8, cfg_.token_transformer_heads, false, stream_);
         }
     }
 
@@ -626,6 +904,45 @@ void BoltzGenEngine::run_diffusion_conditioning_on_device(const BoltzGenHostInpu
             d_s_trunk_, d_s_inputs_, d_cat, N, cfg_.token_s, cfg_.token_s);
         launch_layernorm_f32(d_cat, w_.sc_norm_w, w_.sc_norm_b, d_ln, N, cfg_.tfmr_s, stream_);
         linear_f32(cublas_, stream_, d_ln, w_.sc_embed_w, w_.sc_embed_b, d_s_base_, N, cfg_.tfmr_s, cfg_.tfmr_s);
+    }
+
+    // 5. Precompute step-invariant AtomEncoder & AtomDecoder AdaLN + out_gate tensors (d_dc_c_ is constant!)
+    // Eliminates 36 GEMMs + 12 LayerNorms per EDM step (= 18,000 GEMMs over 500 steps!) with zero math error!
+    {
+        ArenaScope ac(scratch_);
+        size_t ma_elems = static_cast<size_t>(M) * cfg_.atom_s;
+        float* d_c_norm = scratch_.alloc<float>(ma_elems);
+        float* cur = d_atom_cond_slab_;
+        auto precompute_layer = [&](const DiffTransformerLayerWeights& lw) -> PrecomputedLayerCond {
+            PrecomputedLayerCond pc;
+            float* a_sc = cur; cur += ma_elems;
+            float* a_bi = cur; cur += ma_elems;
+            float* a_gt = cur; cur += ma_elems;
+            float* t_sc = cur; cur += ma_elems;
+            float* t_bi = cur; cur += ma_elems;
+            float* t_gt = cur; cur += ma_elems;
+            launch_layernorm_f32(d_dc_c_, lw.adaln.s_norm_w, nullptr, d_c_norm, M, cfg_.atom_s, stream_);
+            linear_f32(cublas_, stream_, d_c_norm, lw.adaln.s_scale_w, lw.adaln.s_scale_b, a_sc, M, cfg_.atom_s, cfg_.atom_s);
+            linear_f32(cublas_, stream_, d_c_norm, lw.adaln.s_bias_w, nullptr, a_bi, M, cfg_.atom_s, cfg_.atom_s);
+            linear_f32(cublas_, stream_, d_dc_c_, lw.out_proj_w, lw.out_proj_b, a_gt, M, cfg_.atom_s, cfg_.atom_s);
+
+            launch_layernorm_f32(d_dc_c_, lw.transition.adaln.s_norm_w, nullptr, d_c_norm, M, cfg_.atom_s, stream_);
+            linear_f32(cublas_, stream_, d_c_norm, lw.transition.adaln.s_scale_w, lw.transition.adaln.s_scale_b, t_sc, M, cfg_.atom_s, cfg_.atom_s);
+            linear_f32(cublas_, stream_, d_c_norm, lw.transition.adaln.s_bias_w, nullptr, t_bi, M, cfg_.atom_s, cfg_.atom_s);
+            linear_f32(cublas_, stream_, d_dc_c_, lw.transition.out_proj_w, lw.transition.out_proj_b, t_gt, M, cfg_.atom_s, cfg_.atom_s);
+
+            pc.attn_scale = a_sc; pc.attn_bias = a_bi; pc.attn_gate = a_gt;
+            pc.trans_scale = t_sc; pc.trans_bias = t_bi; pc.trans_gate = t_gt;
+            return pc;
+        };
+        atom_enc_cond_.resize(cfg_.atom_encoder_depth);
+        for (int l = 0; l < cfg_.atom_encoder_depth; ++l) {
+            atom_enc_cond_[l] = precompute_layer(w_.dm_atom_enc_layers[l]);
+        }
+        atom_dec_cond_.resize(cfg_.atom_decoder_depth);
+        for (int l = 0; l < cfg_.atom_decoder_depth; ++l) {
+            atom_dec_cond_[l] = precompute_layer(w_.dm_atom_dec_layers[l]);
+        }
     }
 
     if (dbg) {
@@ -687,6 +1004,8 @@ void BoltzGenEngine::run_score_model_on_device(int B_samp) {
 
     // 2. AtomAttentionEncoder(structure_prediction=True): q = tile(dc_q) + r_to_q(r_in) -> 3x AtomTransformer -> pool to a [B*N, 768]
     float* d_q = scratch_.alloc<float>(static_cast<size_t>(BM) * D_a);
+    {
+    CUDESIGN_PROF_SCOPE("bg.edm.atom_enc", stream_);
     if (B_samp == 1) {
         CUDA_CHECK(cudaMemcpyAsync(d_q, d_dc_q_, static_cast<size_t>(M) * D_a * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
     } else {
@@ -697,18 +1016,21 @@ void BoltzGenEngine::run_score_model_on_device(int B_samp) {
     linear_f32(cublas_, stream_, d_step_r_in_, w_.dm_r_to_q_w, nullptr, d_q, BM, D_a, 3, /*beta=*/1.0f);
 
     int tot_enc_h = cfg_.atom_encoder_depth * cfg_.atom_encoder_heads;
+    size_t enc_layer_h16 = static_cast<size_t>(K_win) * 32 * 128 * cfg_.atom_encoder_heads;
     for (int l = 0; l < cfg_.atom_encoder_depth; ++l) {
         if (fast_mode_) {
             run_diff_transformer_layer_bf16(
                 cublas_, stream_, d_q, d_dc_c_, d_dc_c_bf16, d_atom_enc_bias_, d_atom_mask_k_,
                 w_.dm_atom_enc_layers[l], shadow_, K_win, 32, 128, D_a, D_a, cfg_.atom_encoder_heads,
-                tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_, B_samp);
+                tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_, B_samp,
+                &atom_enc_cond_[l], &attn_cache_, d_atom_enc_bias_h16_ + l * enc_layer_h16, 128, &cond_trans_cache_);
         } else {
             run_diff_transformer_layer_f32(
                 cublas_, stream_, d_q, d_dc_c_, d_atom_enc_bias_, d_atom_mask_k_, w_.dm_atom_enc_layers[l],
                 K_win, 32, 128, D_a, D_a, cfg_.atom_encoder_heads,
                 tot_enc_h, l * cfg_.atom_encoder_heads, /*windowed_atom_keys=*/true, scratch_, B_samp);
         }
+    }
     }
 
     float* d_a = scratch_.alloc<float>(static_cast<size_t>(BN) * D_t);
@@ -746,19 +1068,25 @@ void BoltzGenEngine::run_score_model_on_device(int B_samp) {
     }
 
     // 3. 24-layer DiffusionTransformer(dim=768, heads=16)
+    {
+    CUDESIGN_PROF_SCOPE("bg.edm.dit_24L", stream_);
     int tot_tok_h = cfg_.token_transformer_depth * cfg_.token_transformer_heads;
+    int N_pad8 = ((N + 7) / 8) * 8;
+    size_t tok_layer_h16 = static_cast<size_t>(cfg_.token_transformer_heads) * N * N_pad8;
     for (int l = 0; l < cfg_.token_transformer_depth; ++l) {
         if (fast_mode_) {
             run_diff_transformer_layer_bf16(
                 cublas_, stream_, d_a, d_s, d_s_bf16, d_tok_trans_bias_, d_tok_mask_,
                 w_.dm_token_layers[l], shadow_, 1, N, N, D_t, D_t, cfg_.token_transformer_heads,
-                tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_, B_samp);
+                tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_, B_samp,
+                nullptr, &attn_cache_, d_tok_trans_bias_h16_ + l * tok_layer_h16, N_pad8, &cond_trans_cache_);
         } else {
             run_diff_transformer_layer_f32(
                 cublas_, stream_, d_a, d_s, d_tok_trans_bias_, d_tok_mask_, w_.dm_token_layers[l],
                 1, N, N, D_t, D_t, cfg_.token_transformer_heads,
                 tot_tok_h, l * cfg_.token_transformer_heads, /*windowed_atom_keys=*/false, scratch_, B_samp);
         }
+    }
     }
 
     // 4. a_norm -> AtomAttentionDecoder: q += broadcast(a_to_q(a_norm)) -> 3x AtomTransformer -> LN -> Linear(128->3)
@@ -779,13 +1107,17 @@ void BoltzGenEngine::run_score_model_on_device(int B_samp) {
             d_q, d_a2q, d_atom_to_tok_, B_samp, M, N, D_a);
     }
 
+    {
+    CUDESIGN_PROF_SCOPE("bg.edm.atom_dec", stream_);
     int tot_dec_h = cfg_.atom_decoder_depth * cfg_.atom_decoder_heads;
+    size_t dec_layer_h16 = static_cast<size_t>(K_win) * 32 * 128 * cfg_.atom_decoder_heads;
     for (int l = 0; l < cfg_.atom_decoder_depth; ++l) {
         if (fast_mode_) {
             run_diff_transformer_layer_bf16(
                 cublas_, stream_, d_q, d_dc_c_, d_dc_c_bf16, d_atom_dec_bias_, d_atom_mask_k_,
                 w_.dm_atom_dec_layers[l], shadow_, K_win, 32, 128, D_a, D_a, cfg_.atom_decoder_heads,
-                tot_dec_h, l * cfg_.atom_decoder_heads, /*windowed_atom_keys=*/true, scratch_, B_samp);
+                tot_dec_h, l * cfg_.atom_decoder_heads, /*windowed_atom_keys=*/true, scratch_, B_samp,
+                &atom_dec_cond_[l], &attn_cache_, d_atom_dec_bias_h16_ + l * dec_layer_h16, 128, &cond_trans_cache_);
         } else {
             run_diff_transformer_layer_f32(
                 cublas_, stream_, d_q, d_dc_c_, d_atom_dec_bias_, d_atom_mask_k_, w_.dm_atom_dec_layers[l],
@@ -797,6 +1129,7 @@ void BoltzGenEngine::run_score_model_on_device(int B_samp) {
     float* d_q_ln = scratch_.alloc<float>(static_cast<size_t>(BM) * D_a);
     launch_layernorm_f32(d_q, w_.dm_pos_ln_w, w_.dm_pos_ln_b, d_q_ln, BM, D_a, stream_);
     linear_f32(cublas_, stream_, d_q_ln, w_.dm_pos_lin_w, nullptr, d_step_r_out_, BM, 3, D_a);
+    }
 }
 
 void BoltzGenEngine::denoise_step(const float* h_r_noisy, float sigma, bool use_cuda_graph,
@@ -875,97 +1208,81 @@ void BoltzGenEngine::sample_trajectories_batched(int B_samp, const BoltzGenSampl
     if (B_samp <= 0) throw std::runtime_error("BoltzGenEngine::sample_trajectories_batched: B_samp must be > 0");
     ensure_step_buffers(B_samp);
     int M = cur_M_;
-    size_t stride = static_cast<size_t>(M) * 3;
+    size_t n_floats = static_cast<size_t>(B_samp) * M * 3;
     auto sigmas = build_sigma_schedule(params);
     int n_steps = params.num_sampling_steps;
+    double sd = cfg_.sigma_data;
 
-    // Independent per-sample RNG + normal_distribution states (sample 0 uses exact `seed`
-    // and never shares Box-Muller spare variates across samples, so B=1 and sample 0 of B>1 match!)
-    std::vector<std::mt19937_64> rngs(static_cast<size_t>(B_samp));
-    std::vector<std::normal_distribution<double>> norms(static_cast<size_t>(B_samp));
-    for (int bs = 0; bs < B_samp; ++bs) {
-        rngs[bs].seed(seed + static_cast<uint64_t>(bs) * 0x9E3779B97F4A7C15ULL);
+    // 1. Initialize noisy coordinates directly on GPU (zero host RNG or H2D copy!)
+    dim3 init_grid((M + 255) / 256, B_samp);
+    edm_init_noise_kernel<<<init_grid, 256, 0, stream_>>>(d_sampler_x_, B_samp, M, sigmas[0], seed);
+
+    // 2. Capture CUDA Graph once before the async 500-step loop if needed
+    if (use_cuda_graph) {
+        if (!diff_graph_exec_ || graph_M_ != M || graph_N_ != cur_N_ || graph_B_ != B_samp ||
+            diff_graph_scratch_base_ != scratch_.base()) {
+            if (diff_graph_exec_) { cudaGraphExecDestroy(diff_graph_exec_); diff_graph_exec_ = nullptr; }
+            if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
+            // Seed valid finite inputs for warmup/capture
+            CUDA_CHECK(cudaMemsetAsync(d_step_r_in_, 0, n_floats * sizeof(float), stream_));
+            float init_cn = 0.0f;
+            CUDA_CHECK(cudaMemcpyAsync(d_step_c_noise_, &init_cn, sizeof(float), cudaMemcpyHostToDevice, stream_));
+            run_score_model_on_device(B_samp);
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            {
+                StreamCaptureGuard guard(stream_);
+                run_score_model_on_device(B_samp);
+                guard.end(&diff_graph_);
+            }
+            CUDA_CHECK(cudaGraphInstantiate(&diff_graph_exec_, diff_graph_, nullptr, nullptr, 0));
+            graph_M_ = M;
+            graph_N_ = cur_N_;
+            graph_B_ = B_samp;
+            diff_graph_scratch_base_ = scratch_.base();
+        }
     }
 
-    std::vector<float> x(static_cast<size_t>(B_samp) * stride);
-    for (int bs = 0; bs < B_samp; ++bs) {
-        float* xb = x.data() + static_cast<size_t>(bs) * stride;
-        for (size_t i = 0; i < stride; ++i) xb[i] = static_cast<float>(sigmas[0] * norms[bs](rngs[bs]));
-    }
-
-    std::vector<float> x_denoised;
+    // 3. 100% GPU-resident asynchronous reverse EDM loop (ZERO host-device syncs across all steps!)
     for (int step = 0; step < n_steps; ++step) {
         float sigma_tm = sigmas[step];
         float sigma_t = sigmas[step + 1];
 
-        // Per-sample centering, random SO(3) augmentation, and churn/noise injection
         float gamma = (sigma_t > params.gamma_min) ? params.gamma_0 : 0.0f;
         float t_hat = sigma_tm * (1.0f + gamma);
         double ns = static_cast<double>(params.noise_scale);
         double noise_var = ns * ns * std::max(0.0, static_cast<double>(t_hat) * t_hat - static_cast<double>(sigma_tm) * sigma_tm);
         double noise_std = ns * std::sqrt(noise_var);
 
-        for (int bs = 0; bs < B_samp; ++bs) {
-            float* xb = x.data() + static_cast<size_t>(bs) * stride;
-            auto& rng = rngs[bs];
-            auto& norm01 = norms[bs];
-
-            double mean[3] = {0, 0, 0}, wsum = 0.0;
-            for (int i = 0; i < M; ++i) {
-                if (h_atom_mask_[i] > 0.5f) {
-                    wsum += 1.0;
-                    for (int c = 0; c < 3; ++c) mean[c] += xb[i * 3 + c];
-                }
-            }
-            if (wsum > 0.0) {
-                for (int c = 0; c < 3; ++c) mean[c] /= wsum;
-                for (int i = 0; i < M; ++i)
-                    for (int c = 0; c < 3; ++c)
-                        xb[i * 3 + c] -= static_cast<float>(mean[c]);
-            }
-
-            if (params.coordinate_augmentation) {
-                double q[4] = {norm01(rng), norm01(rng), norm01(rng), norm01(rng)};
-                double qn = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) + 1e-12;
-                for (int k = 0; k < 4; ++k) q[k] /= qn;
-                double r = q[0], a = q[1], b = q[2], c = q[3];
-                double R[3][3] = {
-                    {1 - 2 * (b * b + c * c), 2 * (a * b - c * r),     2 * (a * c + b * r)},
-                    {2 * (a * b + c * r),     1 - 2 * (a * a + c * c), 2 * (b * c - a * r)},
-                    {2 * (a * c - b * r),     2 * (b * c + a * r),     1 - 2 * (a * a + b * b)},
-                };
-                double tr[3] = {norm01(rng), norm01(rng), norm01(rng)};
-                for (int i = 0; i < M; ++i) {
-                    double px = xb[i * 3 + 0], py = xb[i * 3 + 1], pz = xb[i * 3 + 2];
-                    xb[i * 3 + 0] = static_cast<float>(R[0][0] * px + R[0][1] * py + R[0][2] * pz + tr[0]);
-                    xb[i * 3 + 1] = static_cast<float>(R[1][0] * px + R[1][1] * py + R[1][2] * pz + tr[1]);
-                    xb[i * 3 + 2] = static_cast<float>(R[2][0] * px + R[2][1] * py + R[2][2] * pz + tr[2]);
-                }
-            }
-
-            for (size_t i = 0; i < stride; ++i) {
-                xb[i] += static_cast<float>(noise_std * norm01(rng));
-            }
-        }
-
-        denoise_step_batched(B_samp, x.data(), t_hat, use_cuda_graph, x_denoised);
-
-        if (params.alignment_reverse_diff) {
-            for (int bs = 0; bs < B_samp; ++bs) {
-                kabsch_align_host(x.data() + static_cast<size_t>(bs) * stride,
-                                  x_denoised.data() + static_cast<size_t>(bs) * stride,
-                                  h_atom_mask_.data(), M);
-            }
-        }
-
-        // Euler step: x_next = x + step_scale * (sigma_t - t_hat) * (x - x_denoised) / t_hat
+        double sig = static_cast<double>(t_hat);
+        double denom = sig * sig + sd * sd;
+        float c_skip = static_cast<float>((sd * sd) / denom);
+        float c_out = static_cast<float>((sig * sd) / std::sqrt(denom));
+        float c_in = static_cast<float>(1.0 / std::sqrt(denom));
+        float c_noise = static_cast<float>(0.25 * std::log(sig / sd));
         float coeff = params.step_scale * (sigma_t - t_hat) / t_hat;
-        for (size_t i = 0; i < x.size(); ++i) {
-            x[i] = x[i] + coeff * (x[i] - x_denoised[i]);
+
+        edm_pre_step_kernel<<<B_samp, 256, 0, stream_>>>(
+            d_sampler_x_, d_step_r_in_, d_step_c_noise_, d_atom_mask_,
+            M, static_cast<uint32_t>(step), seed, noise_std, c_in, c_noise,
+            params.coordinate_augmentation);
+
+        if (use_cuda_graph) {
+            CUDA_CHECK(cudaGraphLaunch(diff_graph_exec_, stream_));
+        } else {
+            run_score_model_on_device(B_samp);
         }
+
+        edm_post_step_kabsch_euler_kernel<<<B_samp, 256, 0, stream_>>>(
+            d_sampler_x_, d_step_r_out_, d_atom_mask_,
+            M, c_skip, c_out, coeff, params.alignment_reverse_diff);
     }
-    out_coords = std::move(x);
+
+    // 4. Single D2H copy at the end of the entire trajectory!
+    out_coords.resize(n_floats);
+    CUDA_CHECK(cudaMemcpyAsync(out_coords.data(), d_sampler_x_, n_floats * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
+
 
 } // namespace boltzgen
 } // namespace cudesign

@@ -34,6 +34,7 @@ def list_available_binaries() -> dict[str, Path | None]:
         "cudesign-test-se3",
         "cudesign-boltzif",
         "cudesign-boltzgen",
+        "cudesign-relax",
     )
     return {n: find_native_binary(n) for n in names}
 
@@ -46,5 +47,7 @@ def run_native_binary(name: str, args: list[str], check: bool = False) -> int:
             f"Native binary '{name}' not found. Build with `cmake -S . -B build && cmake --build build -j` "
             f"or set CUDESIGN_BIN_DIR."
         )
-    proc = subprocess.run([str(bin_path), *args], check=check)
+    from cudesign.runtime import native_library_env
+
+    proc = subprocess.run([str(bin_path), *args], check=check, env=native_library_env())
     return int(proc.returncode)

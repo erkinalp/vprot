@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     std::string cmd = (argc >= 2) ? argv[1] : "";
     std::string weights_path, fix_dir, out_dir;
     int L = 0, steps = 50;
-    bool use_graph = false, fast_mode = false;
+    bool use_graph = false, fast_mode = true;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--weights" && i + 1 < argc) weights_path = argv[++i];

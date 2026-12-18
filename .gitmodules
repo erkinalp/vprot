@@ -11,3 +11,9 @@
 [submodule "third_party/BindCraft2"]
 	path = third_party/BindCraft2
 	url = https://github.com/PacesaLab/BindCraft2.git
+[submodule "third_party/germinal"]
+	path = third_party/germinal
+	url = https://github.com/SantiagoMille/germinal.git
+[submodule "third_party/germinal-multi"]
+	path = third_party/germinal-multi
+	url = https://github.com/twidatalla/germinal-multi.git

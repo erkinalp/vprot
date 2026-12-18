@@ -46,3 +46,46 @@ def detect_gpus() -> list[GpuInfo]:
 
 def default_cache_dir() -> str:
     return os.environ.get("CUDESIGN_CACHE_DIR", os.path.abspath("weights"))
+
+
+def discover_nvidia_lib_dirs() -> list[str]:
+    """Locate pip-installed NVIDIA shared library directories (e.g. nvidia/cublas/lib).
+
+    Allows prebuilt native binaries (`cudesign-rfab`, `cudesign-boltzgen`, `cudesign-mpnn`, etc.)
+    to find `libcublas.so.*` / `libcublasLt.so.*` on machines without a system CUDA toolkit.
+    """
+    import importlib.util
+    from pathlib import Path
+
+    dirs: list[str] = []
+    seen: set[str] = set()
+    for pkg in ("nvidia.cublas", "nvidia.cuda_runtime", "nvidia.cudnn", "nvidia.cusolver", "nvidia.cusparse"):
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except Exception:
+            spec = None
+        if spec is None or not spec.submodule_search_locations:
+            continue
+        for loc in spec.submodule_search_locations:
+            lib_dir = Path(loc) / "lib"
+            if lib_dir.is_dir():
+                s = str(lib_dir)
+                if s not in seen:
+                    seen.add(s)
+                    dirs.append(s)
+    return dirs
+
+
+def native_library_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return process environment with pip-installed NVIDIA lib dirs appended to LD_LIBRARY_PATH."""
+    env = dict(os.environ if base_env is None else base_env)
+    extra = discover_nvidia_lib_dirs()
+    if not extra:
+        return env
+    cur = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
+    merged: list[str] = list(cur)
+    for d in extra:
+        if d not in merged:
+            merged.append(d)
+    env["LD_LIBRARY_PATH"] = ":".join(merged)
+    return env

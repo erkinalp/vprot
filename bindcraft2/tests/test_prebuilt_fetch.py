@@ -81,6 +81,37 @@ class PrebuiltFetchTests(unittest.TestCase):
     def test_dry_run_cli_succeeds(self) -> None:
         rc = fetch_prebuilt.main(["--dry-run", "--cuda", "cuda12", "--arch", "x86_64", "--with-cf-af2"])
         self.assertEqual(rc, 0)
+        rc_all = fetch_prebuilt.main(["--dry-run", "--all", "--cuda", "cuda13", "--arch", "aarch64"])
+        self.assertEqual(rc_all, 0)
+        rc_bins = fetch_prebuilt.main(["--dry-run", "--bins-only", "--cuda", "cuda12", "--arch", "x86_64"])
+        self.assertEqual(rc_bins, 0)
+
+    def test_extract_verified_bundle_allowlist_and_traversal_guard(self) -> None:
+        import io
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            good_tar = Path(td) / "good.tar.gz"
+            with tarfile.open(good_tar, "w:gz") as tf:
+                for rel in ("build/cudesign-mpnn", "build/cudesign-relax", "third_party/colabfold-cuda/cf-af3"):
+                    data = f"bin:{rel}".encode("utf-8")
+                    info = tarfile.TarInfo(name=rel)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            extracted = fetch_prebuilt.extract_verified_bundle(good_tar, repo_root=root)
+            self.assertEqual(len(extracted), 3)
+            self.assertEqual((root / "build/cudesign-relax").read_bytes(), b"bin:build/cudesign-relax")
+
+            bad_tar = Path(td) / "bad.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                data = b"evil"
+                info = tarfile.TarInfo(name="../escape.bin")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            with self.assertRaises(RuntimeError):
+                fetch_prebuilt.extract_verified_bundle(bad_tar, repo_root=root)
 
 
 if __name__ == "__main__":
