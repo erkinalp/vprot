@@ -202,11 +202,12 @@ def _run_upstream_stage1(
         af_model.opt["weights"]["i_ptm"] = 0.7 if preset == "vhh" else 0.85
 
         af_model.restart(seed=42)
+        af_model.set_opt(soft=0.5, temp=1.0, hard=False)
         init_sec = time.perf_counter() - t_init0
 
         # Warmup + compile (step 0)
         t_w0 = time.perf_counter()
-        af_model.step(models=[0], num_recycles=recycles, soft=0.5, temp=1.0, hard=False, backprop=True, verbose=False)
+        af_model.run(models=[0], num_recycles=recycles, backprop=True)
         jax.block_until_ready(af_model.aux["loss"])
         warmup_ms = (time.perf_counter() - t_w0) * 1000.0
 
@@ -214,7 +215,7 @@ def _run_upstream_stage1(
         times_ms: list[float] = []
         for _ in range(n_steps):
             t0 = time.perf_counter()
-            af_model.step(models=[0], num_recycles=recycles, soft=0.5, temp=1.0, hard=False, backprop=True, verbose=False)
+            af_model.run(models=[0], num_recycles=recycles, backprop=True)
             jax.block_until_ready(af_model.aux["loss"])
             times_ms.append((time.perf_counter() - t0) * 1000.0)
 
@@ -471,7 +472,11 @@ def _invoke_isolated(worker: str, *, preset: str = "vhh", recycles: int = 3, ste
         "--recycles", str(recycles),
         "--steps", str(steps),
     ]
-    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Worker {worker} failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
     for line in proc.stdout.splitlines():
         if line.startswith("BENCH_JSON:"):
             return json.loads(line[len("BENCH_JSON:") :])
