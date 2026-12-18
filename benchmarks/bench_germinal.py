@@ -27,19 +27,29 @@ ABMPNN_CUDW = ROOT / "weights" / "germinal" / "abmpnn.cudw"
 
 
 def _make_complex_pdb(target_pdb: Path, framework_pdb: Path, out_pdb: Path) -> Path:
-    """Concatenate target (chain A) + framework (relabelled chain B, translated +40 A) into one complex PDB."""
+    """Concatenate target (chain A) + framework (relabelled chain B, translated +40 A) heavy atoms into one PDB."""
     lines: list[str] = []
-    # Keep chain A from target
+    # Keep heavy atoms (altloc ''/'A') of chain A from target
     for raw in target_pdb.read_text(encoding="utf-8", errors="ignore").splitlines():
         if raw.startswith("ATOM  ") and len(raw) >= 54:
+            alt = raw[16]
+            elem = raw[76:78].strip() if len(raw) >= 78 else ""
+            aname = raw[12:16].strip()
+            if alt not in (" ", "A", "1") or elem == "H" or aname.startswith("H") or aname == "OXT":
+                continue
             if raw[21] == "A":
-                lines.append(raw[:21] + "A" + raw[22:])
+                lines.append(raw[:16] + " " + raw[17:21] + "A" + raw[22:])
     lines.append("TER")
-    # Re-chain framework to B with slight translation to avoid starting overlap
+    # Re-chain framework heavy atoms to B with slight translation to avoid starting overlap
     res_seen: dict[tuple[str, int, str], int] = {}
     serial = len(lines) + 1
     for raw in framework_pdb.read_text(encoding="utf-8", errors="ignore").splitlines():
         if raw.startswith("ATOM  ") and len(raw) >= 54:
+            alt = raw[16]
+            elem = raw[76:78].strip() if len(raw) >= 78 else ""
+            aname = raw[12:16].strip()
+            if alt not in (" ", "A", "1") or elem == "H" or aname.startswith("H") or aname == "OXT":
+                continue
             key = (raw[21], int(raw[22:26]), raw[26])
             if key not in res_seen:
                 res_seen[key] = len(res_seen) + 1
@@ -48,7 +58,7 @@ def _make_complex_pdb(target_pdb: Path, framework_pdb: Path, out_pdb: Path) -> P
             y = float(raw[38:46])
             z = float(raw[46:54])
             lines.append(
-                f"ATOM  {serial:5d}{raw[11:21]}B{rnum:4d} {raw[27:30]}"
+                f"ATOM  {serial:5d}{raw[11:16]} {raw[17:21]}B{rnum:4d} {raw[27:30]}"
                 f"{x:8.3f}{y:8.3f}{z:8.3f}{raw[54:]}"
             )
             serial += 1
@@ -61,6 +71,7 @@ def _make_complex_pdb(target_pdb: Path, framework_pdb: Path, out_pdb: Path) -> P
 def _install_colabdesign_stubs() -> None:
     """Stub optional AbLM/cvxopt imports and JAX 0.11 compat shims for upstream ColabDesign."""
     import jax
+    import jax.numpy as jnp
     import jax.tree_util as _jtu
 
     for _attr in ("tree_map", "tree_leaves", "tree_flatten", "tree_unflatten", "tree_structure"):
@@ -74,6 +85,22 @@ def _install_colabdesign_stubs() -> None:
             jax.linear_util = _jlu
         except Exception:
             pass
+    if not hasattr(jax, "util"):
+        try:
+            import jax._src.util as _jutil
+            jax.util = _jutil
+        except Exception:
+            import functools
+            jax.util = types.SimpleNamespace(wraps=lambda fn, **_: functools.wraps(fn))
+    # JAX 0.11 removed deprecated a_min/a_max kwargs from jnp.clip
+    _orig_clip = jnp.clip
+
+    def _compat_clip(arr, a_min=None, a_max=None, *, min=None, max=None):
+        lo = min if min is not None else a_min
+        hi = max if max is not None else a_max
+        return _orig_clip(arr, min=lo, max=hi)
+
+    jnp.clip = _compat_clip
 
     sys.path.insert(0, str(ROOT / "third_party" / "germinal" / "colabdesign"))
     sys.path.insert(0, str(ROOT / "third_party" / "germinal"))

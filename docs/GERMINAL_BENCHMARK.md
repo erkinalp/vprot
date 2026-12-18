@@ -49,6 +49,33 @@ Measured on full-atom `pdl1.pdb` (`NVIDIA RTX PRO 6000 Blackwell`):
 
 ---
 
+## Paired Apples-to-Apples Speedups vs Upstream `Germinal` (`NVIDIA RTX PRO 6000 Blackwell`)
+
+Measured via [benchmarks/bench_germinal.py](../benchmarks/bench_germinal.py) in isolated subprocesses on the exact same GPU, same AF2-Multimer weights (`model_1_multimer_v3`), same target/framework complexes, and same Germinal loss formulation (median of 5 steady-state steps after warmup):
+
+### Stage 1 — AF2-Multimer Differentiable Hallucination (`val_and_grad`)
+
+| Workload | Upstream `Germinal` (ColabDesign JAX) | `cuDesign` `--fast` (Native CUDA BF16) | **Speedup vs Upstream** | Projected 105-Step Trajectory (`60+35+10`) |
+|---|---:|---:|---:|---|
+| **`VHH -> PD-L1` (`L=246`, `rec=3`, default)** | `1,776.0 ms/step` | **`520.6 ms/step`** | **`3.41×`** | **`186.5 s` → `54.7 s`** (`-2.2 min/traj`) |
+| **`VHH -> PD-L1` (`L=246`, `rec=1`)** | `1,101.2 ms/step` | **`358.2 ms/step`** | **`3.07×`** | **`115.6 s` → `37.6 s`** |
+| **`scFv -> EGFR` (`L=431`, `rec=3`, default)** | `9,319.2 ms/step` | **`1,995.1 ms/step`** | **`4.67×`** | **`978.5 s` (16.3 min) → `209.5 s` (3.5 min)** |
+
+*(At `L=246, rec=3`, `cuDesign --exact` FP32 measures `2,094.7 ms/step`, giving **`4.02×`** `--fast` vs `--exact`.)*
+
+### Stage 2 — `AbMPNN` CDR Redesign (`PD-L1 + VHH`, 37 CDR positions)
+
+Upstream `third_party/germinal` spawns a fresh `abmpnn_worker` per trajectory (`mk_mpnn_model` cold init + JIT + sample):
+
+| Batch Size (`num_seqs`) | Upstream JAX `AbMPNN` (cold per-traj) | `cuDesign` `cudesign-mpnn` (e2e w/ weight load) | **Speedup vs Upstream** |
+|---:|---:|---:|---:|
+| **`B = 16`** *(Germinal default)* | `3,846.7 ms` | **`292.4 ms`** | **`13.16×`** |
+| **`B = 64`** | `3,174.4 ms` | **`316.5 ms`** | **`10.03×`** |
+
+*(For a warm already-JIT-compiled JAX session, `m.sample` runs in `29.4–38.5 ms`, while `cudesign-mpnn`'s `~290 ms` subprocess wall time is dominated by CUDA context init + weight load.)*
+
+---
+
 ## End-to-End 3-Stage GPU Verification (`NVIDIA RTX PRO 6000 Blackwell`)
 
 Verified via `tests/germinal_gpu_verify.py` (default `--fast` mode, zero PyRosetta, full `cudesign_run.json` & `germinal_results.json` output):
