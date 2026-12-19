@@ -4,6 +4,7 @@
 #include "boltz_ops.cuh"
 #include "fused_transition.cuh"
 #include "fused_trimul.cuh"
+#include "graph_pool.cuh"
 
 #include <cstdint>
 #include <string>
@@ -308,6 +309,14 @@ public:
     static std::vector<float> build_sigma_schedule(const BoltzGenSamplerParams& params);
 
     cudaStream_t stream() const { return stream_; }
+    VmmStats vmm_stats() const { return scratch_.stats(); }
+    GraphPoolStats diff_graph_stats() const { return diff_graph_pool_.stats(); }
+    GraphPoolStats pf_graph_stats() const { return pf_graph_pool_.stats(); }
+    size_t trim_scratch() {
+        destroy_diff_graph();
+        scratch_.reset();
+        return scratch_.trim_physical(0);
+    }
 
 private:
     cudaStream_t stream_ = nullptr;
@@ -362,18 +371,8 @@ private:
     std::vector<PrecomputedLayerCond> atom_enc_cond_;
     std::vector<PrecomputedLayerCond> atom_dec_cond_;
 
-    cudaGraph_t diff_graph_ = nullptr;
-    cudaGraphExec_t diff_graph_exec_ = nullptr;
-    int graph_M_ = 0;
-    int graph_N_ = 0;
-    int graph_B_ = 0;
-
-    cudaGraph_t pf_graph_ = nullptr;
-    cudaGraphExec_t pf_graph_exec_ = nullptr;
-    int pf_graph_N_ = 0;
-    size_t pf_graph_scratch_used_ = 0;
-    const void* pf_graph_scratch_base_ = nullptr;
-    const void* diff_graph_scratch_base_ = nullptr;
+    LruGraphPool diff_graph_pool_{16};
+    LruGraphPool pf_graph_pool_{8};
 
     void destroy_diff_graph();
     void ensure_fused_caches();

@@ -13,11 +13,11 @@
 
 ---
 
-## `v0.2` — Resident Multi-Model Serving (`vprot serve`) & Virtualized GPU Memory
-- **CUDA VMM Virtualized Memory Pool (`csrc/common/vmm_arena.cuh`)**: `cuMemAddressReserve` / `cuMemCreate` / `cuMemMap` 2 MiB physical pages enabling growable `O(L²)` pair-scratch arenas without breaking captured CUDA Graphs, plus zero-fragmentation multi-model VRAM residency.
-- **Persistent Resident Daemons**: Keep `mpnn`, `boltzif`, `relax`, `rfab`, `boltzgen`, `af2`, and `boltz2` resident in VRAM with LRU eviction (`--gpu-memory-utilization`), cutting MPNN/relax latency from `~250 ms` subprocess cold starts to **`~15–60 ms`**.
-- **Continuous Length-Bucketed Batcher & CUDA Graph Pool**: Coalesce incoming requests by `(model, L_bucket)` and dispatch cached CUDA Graphs.
-- **Standard REST / SSE API & Python SDK**: `POST /v1/fold`, `/v1/inverse-fold`, `/v1/design`, `/v1/relax`, `GET /v1/models`, `GET /health`, and `VProtClient`.
+## `v0.2.0` — Resident Multi-Model Serving (`vprot serve`) & Virtualized GPU Memory (Shipped)
+- **CUDA VMM Virtualized Memory Pool (`csrc/common/vmm_arena.cuh`)**: `cuMemAddressReserve` / `cuMemCreate` / `cuMemMap` 2 MiB physical pages (via dynamic `libcuda.so.1` resolution, preserving static `libcudart` portability) enabling in-place growable `O(L²)` pair-scratch arenas with **bit-exact `0.0` CUDA Graph replay** after `4 → 128 MiB` growth and **100% physical VRAM reclamation** (`1,364 MiB` reclaimed on idle resident daemons via `POST /v1/models/trim`).
+- **Persistent Resident Daemons**: Native JSON-over-stdio `--serve` mode across `cudesign-mpnn`, `cudesign-boltzif`, `cudesign-relax`, `cudesign-rfab`, and `cudesign-boltzgen` + `cf-af2`/`cf-af3 --model=boltz2` with VRAM-budgeted LRU eviction (`--gpu-memory-utilization`), cutting cold latencies (`321–353 ms`) to **`13.5–18.2 ms` (`18×–26×` on MPNN/AbMPNN/BoltzIF)** and **`93.2 ms` (`3.56×` on Amber99SB relax)**.
+- **Continuous Length-Bucketed Batcher & LRU CUDA Graph Pool (`csrc/common/graph_pool.cuh`)**: Coalesces concurrent requests by `(model, L_bucket)` (`8/8` coalescing verified on burst traffic) and caches CUDA Graphs across variable lengths (`15/15` RFdiff + `2/2` RF2 cache hits on `L=369 → 373 → 369`, `2.02×` BoltzGen cached `B=4` replay).
+- **Standard REST / SSE API & Python SDK**: Zero-dependency async HTTP/1.1 + SSE `vprot serve` (`POST /v1/fold`, `/v1/inverse-fold`, `/v1/design`, `/v1/relax`, `POST /v1/models/{load,unload,trim}`, `GET /v1/models`, `GET /health`, `GET /metrics`, `GET /openapi.json`), Bearer auth + path containment, and `VProtClient`.
 
 ---
 

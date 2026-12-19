@@ -1,5 +1,6 @@
 #include "mpnn.cuh"
 #include "pdb_quiver.hpp"
+#include "serve_ipc.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -51,7 +52,8 @@ void print_usage() {
         "  cudesign-mpnn multistate --weights <abmpnn.cudw> --pdbs <s0.pdb,s1.pdb,...> --binder-chain <B> "
         "--design-positions <1-based ranges, e.g. 26-36,54-61> --out-json <out.json> "
         "[--state-weights 1.0,1.0] [--num-seqs 16] [--temp 0.1] [--omit CX] [--seed 42] [--greedy]\n"
-        "  cudesign-mpnn multistate-verify --weights <file.cudw> --fixture-dir <dir> --num-states <S> --G <G> --B <B> [--temp 0.1] [--greedy]\n");
+        "  cudesign-mpnn multistate-verify --weights <file.cudw> --fixture-dir <dir> --num-states <S> --G <G> --B <B> [--temp 0.1] [--greedy]\n"
+        "  cudesign-mpnn serve      --weights <file.cudw> [--K 48] [--model-name mpnn]\n");
 }
 
 int run_verify(int argc, char** argv) {
@@ -373,15 +375,30 @@ std::vector<std::string> split_csv(const std::string& s) {
 
 // Parse 1-based binder residue positions & ranges like "26-36,54-61,100" -> sorted unique 0-based indices
 std::vector<int> parse_design_positions_1based(const std::string& spec) {
+    constexpr int kMaxResIdx = 100000;
+    constexpr size_t kMaxExpanded = 16384;
     std::vector<int> out;
     for (const auto& tok : split_csv(spec)) {
         size_t dash = tok.find('-');
         if (dash != std::string::npos) {
-            int lo = std::stoi(tok.substr(0, dash));
-            int hi = std::stoi(tok.substr(dash + 1));
-            for (int r = lo; r <= hi; ++r) out.push_back(r - 1);
+            int64_t lo = std::stoll(tok.substr(0, dash));
+            int64_t hi = std::stoll(tok.substr(dash + 1));
+            if (lo < 1 || hi < lo || hi > kMaxResIdx) {
+                throw std::runtime_error("Invalid design_positions range: " + tok);
+            }
+            if (out.size() + static_cast<size_t>(hi - lo + 1) > kMaxExpanded) {
+                throw std::runtime_error("design_positions exceeds maximum 16384 residues");
+            }
+            for (int64_t r = lo; r <= hi; ++r) out.push_back(static_cast<int>(r - 1));
         } else {
-            out.push_back(std::stoi(tok) - 1);
+            int64_t v = std::stoll(tok);
+            if (v < 1 || v > kMaxResIdx) {
+                throw std::runtime_error("Invalid design_positions index: " + tok);
+            }
+            if (out.size() >= kMaxExpanded) {
+                throw std::runtime_error("design_positions exceeds maximum 16384 residues");
+            }
+            out.push_back(static_cast<int>(v - 1));
         }
     }
     std::sort(out.begin(), out.end());
@@ -651,6 +668,432 @@ int run_multistate_verify(int argc, char** argv) {
     return 0;
 }
 
+std::vector<std::string> split_lines_keep_nl(const std::string& text) {
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) {
+            lines.push_back(text.substr(pos) + "\n");
+            break;
+        }
+        lines.push_back(text.substr(pos, nl - pos + 1));
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+std::string run_single_mpnn_design_json(ProteinMPNNEngine& eng,
+                                        const cudesign::serve::JsonValue& req,
+                                        const std::string& req_id) {
+    using namespace cudesign::serve;
+    auto t0 = std::chrono::high_resolution_clock::now();
+
+    std::string pdb_text = req.get_string("pdb", "");
+    std::string pdb_path = req.get_string("pdb_path", "");
+    BackbonePose pose;
+    if (!pdb_text.empty()) {
+        pose = parse_hlt_pdblines(split_lines_keep_nl(pdb_text), "inline");
+    } else if (!pdb_path.empty()) {
+        pose = parse_hlt_pdb(pdb_path);
+    } else {
+        throw std::runtime_error("mpnn design requires 'pdb' or 'pdb_path'");
+    }
+
+    int L = pose.length();
+    if (L <= 0) throw std::runtime_error("Parsed PDB has zero CA residues");
+
+    std::string loops = req.get_string("loops", "H1,H2,H3,L1,L2,L3");
+    std::string chains_spec = req.get_string("chains_to_design", "");
+    std::string design_pos_spec = req.get_string("design_positions", "");
+    std::string binder_chain_str = req.get_string("binder_chain", "");
+    std::string omit_str = req.get_string("omit", "CX");
+    int num_seqs = req.get_int("num_seqs", 1);
+    float temp = static_cast<float>(req.get_double("temp", 0.1));
+    int seed = req.get_int("seed", 42);
+    bool greedy = req.get_bool("greedy", temp <= 1e-5f);
+    if (num_seqs < 1 || num_seqs > 512) throw std::runtime_error("num_seqs must be in [1, 512]");
+    if (!greedy && !(temp > 0.0f)) throw std::runtime_error("temp must be > 0 when greedy=false");
+    if (L > 4096) throw std::runtime_error("PDB length L exceeds maximum 4096");
+
+    std::vector<float> X, mask, cm1;
+    std::vector<int32_t> res_idx, chain_lbl, S1;
+    build_pose_features(pose, loops, X, mask, res_idx, chain_lbl, S1, cm1);
+
+    // Override design mask when chains_to_design or design_positions is explicitly specified
+    if (!design_pos_spec.empty()) {
+        cm1.assign(L, 0.0f);
+        char bch = binder_chain_str.empty() ? (pose.chain.empty() ? 'A' : pose.chain.back()) : binder_chain_str[0];
+        std::vector<int> b_indices;
+        for (int i = 0; i < L; ++i) {
+            if (pose.chain[i] == bch) b_indices.push_back(i);
+        }
+        auto pos0 = parse_design_positions_1based(design_pos_spec);
+        for (int p : pos0) {
+            if (p >= 0 && p < static_cast<int>(b_indices.size())) {
+                cm1[b_indices[p]] = 1.0f;
+            }
+        }
+    } else if (!chains_spec.empty()) {
+        cm1.assign(L, 0.0f);
+        auto chs = split_csv(chains_spec);
+        for (int i = 0; i < L; ++i) {
+            for (const auto& c : chs) {
+                if (!c.empty() && pose.chain[i] == c[0]) {
+                    cm1[i] = 1.0f;
+                    break;
+                }
+            }
+        }
+    }
+
+    int num_designable = 0;
+    for (int i = 0; i < L; ++i) {
+        if (cm1[i] > 0.5f) ++num_designable;
+    }
+    // If PDB has no HLT loop remarks and caller didn't specify chains, design all residues
+    if (num_designable == 0) {
+        cm1.assign(L, 1.0f);
+        num_designable = L;
+    }
+
+    MpnnSampleOptions opts;
+    opts.temperature = temp;
+    opts.greedy = greedy;
+    opts.omit_AAs[20] = 1.0f;
+    for (char c : omit_str) {
+        int idx = aa1_to_mpnn(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        if (idx >= 0 && idx < 21) opts.omit_AAs[idx] = 1.0f;
+    }
+
+    eng.encode_backbone(L, X.data(), mask.data(), res_idx.data(), chain_lbl.data());
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+
+    int B = num_seqs;
+    std::vector<int32_t> S_true(static_cast<size_t>(B) * L);
+    std::vector<float> cm(static_cast<size_t>(B) * L);
+    std::vector<int32_t> order(static_cast<size_t>(B) * L);
+    std::vector<float> uniforms(static_cast<size_t>(B) * L);
+    for (int b = 0; b < B; ++b) {
+        std::vector<std::pair<float, int32_t>> keys(L);
+        for (int i = 0; i < L; ++i) {
+            S_true[static_cast<size_t>(b) * L + i] = S1[i];
+            cm[static_cast<size_t>(b) * L + i] = cm1[i];
+            keys[i] = {(cm1[i] + 0.0001f) * std::fabs(nd(rng)), i};
+            uniforms[static_cast<size_t>(b) * L + i] = ud(rng);
+        }
+        std::sort(keys.begin(), keys.end());
+        for (int i = 0; i < L; ++i) order[static_cast<size_t>(b) * L + i] = keys[i].second;
+    }
+
+    std::vector<int32_t> S_out(static_cast<size_t>(B) * L);
+    std::vector<float> probs_out(static_cast<size_t>(B) * L * 21);
+    eng.sample_batched(B, S_true.data(), cm.data(), order.data(), opts,
+                       opts.greedy ? nullptr : uniforms.data(),
+                       S_out.data(), probs_out.data());
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    std::string native_full(L, 'X');
+    for (int i = 0; i < L; ++i) native_full[i] = MPNN_ALPHABET[S1[i]];
+
+    std::ostringstream oss;
+    oss << "{\"id\":" << json_escape(req_id)
+        << ",\"ok\":true,\"L\":" << L
+        << ",\"num_designable\":" << num_designable
+        << ",\"num_seqs\":" << B
+        << ",\"temperature\":" << fmt_double(temp, 6)
+        << ",\"elapsed_ms\":" << fmt_double(ms, 3)
+        << ",\"native_seq\":" << json_escape(native_full)
+        << ",\"sequences\":[";
+    for (int b = 0; b < B; ++b) {
+        std::string full_seq(L, 'X');
+        double nll_sum = 0.0;
+        int match_cnt = 0;
+        for (int i = 0; i < L; ++i) {
+            int aa = S_out[static_cast<size_t>(b) * L + i];
+            full_seq[i] = MPNN_ALPHABET[aa];
+            if (cm1[i] > 0.5f) {
+                if (aa == S1[i]) ++match_cnt;
+                float p = probs_out[(static_cast<size_t>(b) * L + i) * 21 + aa];
+                nll_sum += -std::log(std::max(p, 1e-8f));
+            }
+        }
+        double score = num_designable > 0 ? (nll_sum / num_designable) : 0.0;
+        double seqid = num_designable > 0 ? (static_cast<double>(match_cnt) / num_designable) : 1.0;
+        if (b > 0) oss << ",";
+        oss << "{\"sample\":" << b
+            << ",\"seq\":" << json_escape(full_seq)
+            << ",\"score\":" << fmt_double(score, 5)
+            << ",\"seqid\":" << fmt_double(seqid, 5) << "}";
+    }
+    oss << "]}";
+    return oss.str();
+}
+
+int run_serve(int argc, char** argv) {
+    using namespace cudesign::serve;
+    std::string weights_path;
+    std::string model_name = "mpnn";
+    int K = 48;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--weights" && i + 1 < argc) weights_path = argv[++i];
+        else if (a == "--K" && i + 1 < argc) K = std::atoi(argv[++i]);
+        else if (a == "--model-name" && i + 1 < argc) model_name = argv[++i];
+    }
+    if (weights_path.empty()) {
+        fprintf(stderr, "serve requires --weights <file.cudw>\n");
+        return 1;
+    }
+
+    MpnnConfig cfg;
+    cfg.top_k = K;
+    ProteinMPNNEngine eng;
+    eng.load_weights(weights_path, cfg);
+
+    auto ev = eng.enc_vmm_stats();
+    auto dv = eng.dec_vmm_stats();
+    emit_ready_banner(model_name, ev.vmm_active || dv.vmm_active,
+                      (ev.physical_mapped_bytes + dv.physical_mapped_bytes) / (1024.0 * 1024.0));
+
+    uint64_t req_count = 0;
+    std::string line;
+    bool overflow = false;
+    while (read_json_line(std::cin, line, overflow)) {
+        if (overflow) {
+            if (!emit_error_reply("", "Request line exceeds 64 MiB limit")) break;
+            continue;
+        }
+        if (line.empty()) continue;
+        std::string req_id;
+        try {
+            JsonValue req = parse_json(line);
+            req_id = req.get_id_string("id");
+            std::string op = req.get_string("op", "design");
+
+            if (op == "quit") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"event\":\"bye\"}";
+                emit_json_line(oss.str());
+                break;
+            }
+            if (op == "ping") {
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                auto es = eng.enc_vmm_stats();
+                auto ds = eng.dec_vmm_stats();
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"model\":" << json_escape(model_name)
+                    << ",\"requests\":" << req_count
+                    << ",\"vmm_active\":" << ((es.vmm_active || ds.vmm_active) ? "true" : "false")
+                    << ",\"vmm_mapped_mb\":"
+                    << fmt_double((es.physical_mapped_bytes + ds.physical_mapped_bytes) / (1024.0 * 1024.0), 2)
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2)
+                    << ",\"vram_free_mb\":" << fmt_double(free_mb, 2)
+                    << ",\"vram_total_mb\":" << fmt_double(total_mb, 2) << "}";
+                emit_json_line(oss.str());
+                continue;
+            }
+            if (op == "trim") {
+                size_t reclaimed = eng.trim_scratch();
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"reclaimed_mb\":" << fmt_double(reclaimed / (1024.0 * 1024.0), 2)
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2) << "}";
+                emit_json_line(oss.str());
+                continue;
+            }
+            if (op == "design") {
+                std::string reply = run_single_mpnn_design_json(eng, req, req_id);
+                ++req_count;
+                emit_json_line(reply);
+                continue;
+            }
+            if (op == "design_batch") {
+                const auto& items = req.at("items");
+                if (!items.is_array()) throw std::runtime_error("design_batch 'items' must be an array");
+                if (items.arr.size() > 128) throw std::runtime_error("design_batch exceeds maximum 128 items");
+                auto tb0 = std::chrono::high_resolution_clock::now();
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"batch_size\":"
+                    << items.arr.size() << ",\"results\":[";
+                for (size_t idx = 0; idx < items.arr.size(); ++idx) {
+                    if (idx > 0) oss << ",";
+                    std::string item_id = items.arr[idx].get_id_string("id");
+                    if (item_id.empty()) item_id = req_id + "_" + std::to_string(idx);
+                    try {
+                        oss << run_single_mpnn_design_json(eng, items.arr[idx], item_id);
+                    } catch (const std::exception& ie) {
+                        oss << "{\"id\":" << json_escape(item_id) << ",\"ok\":false,\"error\":"
+                            << json_escape(ie.what()) << "}";
+                    }
+                    ++req_count;
+                }
+                auto tb1 = std::chrono::high_resolution_clock::now();
+                double batch_ms = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+                oss << "],\"elapsed_ms\":" << fmt_double(batch_ms, 3) << "}";
+                if (!emit_json_line(oss.str())) break;
+                continue;
+            }
+            if (op == "multistate") {
+                auto t0 = std::chrono::high_resolution_clock::now();
+                const auto& pdbs_val = req.at("pdbs");
+                if (!pdbs_val.is_array() || pdbs_val.arr.empty() || pdbs_val.arr.size() > 32) {
+                    throw std::runtime_error("multistate requires 'pdbs' array with 1..32 states");
+                }
+                std::string design_pos_spec = req.get_string("design_positions", "");
+                if (design_pos_spec.empty()) throw std::runtime_error("multistate requires 'design_positions'");
+                std::string bch_str = req.get_string("binder_chain", "B");
+                char binder_chain = bch_str.empty() ? 'B' : bch_str[0];
+                int num_seqs = req.get_int("num_seqs", 16);
+                float temp = static_cast<float>(req.get_double("temp", 0.1));
+                std::string omit_str = req.get_string("omit", "CX");
+                int seed = req.get_int("seed", 42);
+                bool greedy = req.get_bool("greedy", false);
+                if (num_seqs < 1 || num_seqs > 512) throw std::runtime_error("num_seqs must be in [1, 512]");
+                if (!greedy && !(temp > 0.0f)) throw std::runtime_error("temp must be > 0 when greedy=false");
+
+                auto design_pos0 = parse_design_positions_1based(design_pos_spec);
+                int S_states = static_cast<int>(pdbs_val.arr.size());
+                std::vector<float> state_w(S_states, 1.0f);
+                if (req.has("state_weights") && req.at("state_weights").is_array()) {
+                    const auto& sw = req.at("state_weights").arr;
+                    if (static_cast<int>(sw.size()) != S_states) {
+                        throw std::runtime_error("state_weights length mismatch");
+                    }
+                    for (int s = 0; s < S_states; ++s) {
+                        if (!sw[s].is_number() || !std::isfinite(sw[s].num)) {
+                            throw std::runtime_error("state_weights entries must be finite numbers");
+                        }
+                        state_w[s] = static_cast<float>(sw[s].num);
+                    }
+                }
+
+                struct StateData {
+                    BackbonePose pose;
+                    std::vector<float> X, mask;
+                    std::vector<int32_t> res_idx, chain_lbl, S_true;
+                    std::vector<int> binder_indices;
+                };
+                std::vector<StateData> sdata(S_states);
+                std::vector<MultistateBackbone> backbones(S_states);
+                int binder_len = -1;
+                for (int s = 0; s < S_states; ++s) {
+                    if (!pdbs_val.arr[s].is_string()) {
+                        throw std::runtime_error("multistate 'pdbs' entries must be strings");
+                    }
+                    const std::string& pentry = pdbs_val.arr[s].str;
+                    if (pentry.find('\n') != std::string::npos) {
+                        sdata[s].pose = parse_hlt_pdblines(split_lines_keep_nl(pentry), "state_" + std::to_string(s));
+                    } else {
+                        sdata[s].pose = parse_hlt_pdb(pentry);
+                    }
+                    int Ls = sdata[s].pose.length();
+                    std::vector<float> cm_unused;
+                    build_pose_features(sdata[s].pose, "", sdata[s].X, sdata[s].mask,
+                                        sdata[s].res_idx, sdata[s].chain_lbl, sdata[s].S_true, cm_unused);
+                    for (int i = 0; i < Ls; ++i) {
+                        if (sdata[s].pose.chain[i] == binder_chain) sdata[s].binder_indices.push_back(i);
+                    }
+                    if (sdata[s].binder_indices.empty()) {
+                        throw std::runtime_error("Binder chain not found in state " + std::to_string(s));
+                    }
+                    if (binder_len < 0) binder_len = static_cast<int>(sdata[s].binder_indices.size());
+                    else if (static_cast<int>(sdata[s].binder_indices.size()) != binder_len) {
+                        throw std::runtime_error("Binder chain length mismatch across states");
+                    }
+                    backbones[s] = {Ls, sdata[s].X.data(), sdata[s].mask.data(),
+                                    sdata[s].res_idx.data(), sdata[s].chain_lbl.data(),
+                                    sdata[s].S_true.data(), state_w[s]};
+                }
+                std::vector<std::vector<int32_t>> tied_groups;
+                for (int bp : design_pos0) {
+                    if (bp < 0 || bp >= binder_len) throw std::runtime_error("design_position out of binder range");
+                    std::vector<int32_t> grp(S_states);
+                    for (int s = 0; s < S_states; ++s) grp[s] = sdata[s].binder_indices[bp];
+                    tied_groups.push_back(std::move(grp));
+                }
+                int G = static_cast<int>(tied_groups.size());
+                MpnnSampleOptions opts;
+                opts.temperature = temp;
+                opts.greedy = greedy || (temp <= 1e-5f);
+                opts.omit_AAs[20] = 1.0f;
+                for (char c : omit_str) {
+                    int idx = aa1_to_mpnn(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+                    if (idx >= 0 && idx < 21) opts.omit_AAs[idx] = 1.0f;
+                }
+                std::mt19937 rng(seed);
+                std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+                std::vector<int32_t> group_order(static_cast<size_t>(num_seqs) * G);
+                std::vector<float> uniforms(static_cast<size_t>(num_seqs) * G);
+                for (int b = 0; b < num_seqs; ++b) {
+                    std::vector<int32_t> perm(G);
+                    for (int g = 0; g < G; ++g) {
+                        perm[g] = g;
+                        uniforms[static_cast<size_t>(b) * G + g] = ud(rng);
+                    }
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    for (int g = 0; g < G; ++g) group_order[static_cast<size_t>(b) * G + g] = perm[g];
+                }
+                auto res = eng.sample_multistate(num_seqs, backbones, tied_groups, opts,
+                                                 group_order.data(), opts.greedy ? nullptr : uniforms.data());
+                auto t1 = std::chrono::high_resolution_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+                std::string native_seq(binder_len, 'X');
+                for (int i = 0; i < binder_len; ++i) {
+                    native_seq[i] = MPNN_ALPHABET[sdata[0].S_true[sdata[0].binder_indices[i]]];
+                }
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"num_states\":" << S_states
+                    << ",\"binder_len\":" << binder_len
+                    << ",\"num_designable\":" << G
+                    << ",\"num_seqs\":" << num_seqs
+                    << ",\"temperature\":" << fmt_double(temp, 6)
+                    << ",\"elapsed_ms\":" << fmt_double(ms, 3)
+                    << ",\"native_seq\":" << json_escape(native_seq)
+                    << ",\"sequences\":[";
+                for (int b = 0; b < num_seqs; ++b) {
+                    std::string bseq(binder_len, 'X');
+                    int same_cnt = 0;
+                    for (int i = 0; i < binder_len; ++i) {
+                        int pos0 = sdata[0].binder_indices[i];
+                        int aa = res.state_S[0][static_cast<size_t>(b) * sdata[0].pose.length() + pos0];
+                        bseq[i] = MPNN_ALPHABET[aa];
+                        if (bseq[i] == native_seq[i]) ++same_cnt;
+                    }
+                    double seqid = binder_len > 0 ? static_cast<double>(same_cnt) / binder_len : 0.0;
+                    if (b > 0) oss << ",";
+                    oss << "{\"sample\":" << b << ",\"seq\":" << json_escape(bseq)
+                        << ",\"score\":" << fmt_double(res.combined_scores[b], 5)
+                        << ",\"seqid\":" << fmt_double(seqid, 5) << ",\"state_scores\":[";
+                    for (int s = 0; s < S_states; ++s) {
+                        if (s > 0) oss << ",";
+                        oss << fmt_double(res.state_scores[s][b], 5);
+                    }
+                    oss << "]}";
+                }
+                oss << "]}";
+                ++req_count;
+                emit_json_line(oss.str());
+                continue;
+            }
+            emit_error_reply(req_id, "Unknown op for mpnn daemon: " + op);
+        } catch (const std::exception& e) {
+            emit_error_reply(req_id, e.what());
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -664,6 +1107,7 @@ int main(int argc, char** argv) {
     if (cmd == "design") return run_design(argc, argv);
     if (cmd == "multistate") return run_multistate(argc, argv);
     if (cmd == "multistate-verify") return run_multistate_verify(argc, argv);
+    if (cmd == "serve" || cmd == "--serve") return run_serve(argc, argv);
     print_usage();
     return 1;
 }

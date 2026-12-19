@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_utils.cuh"
+#include "graph_pool.cuh"
 #include "rf2_ops.cuh"
 #include "se3.cuh"
 
@@ -196,6 +197,14 @@ public:
 
     const RF2Config& config() const { return cfg_; }
     cudaStream_t stream() const { return stream_; }
+    VmmStats vmm_stats() const { return scratch_.stats(); }
+    GraphPoolStats graph_stats() const { return trunk_graph_pool_.stats(); }
+    size_t trim_scratch() {
+        destroy_graph();
+        ws_L_ = 0;
+        scratch_.reset();
+        return scratch_.trim_physical(0);
+    }
 
 private:
     const BF16Shadow* opt_bf16() const { return (fast_mode_ && shadow_.active()) ? &shadow_ : nullptr; }
@@ -253,11 +262,7 @@ private:
     float *d_R_ = nullptr, *d_T_ = nullptr, *d_xyz_in_ = nullptr, *d_xyz_cur_ = nullptr;
     float *d_alpha_ = nullptr, *d_logits_pae_ = nullptr, *d_logits_lddt_ = nullptr;
 
-    cudaGraph_t trunk_graph_ = nullptr;
-    cudaGraphExec_t trunk_graph_exec_ = nullptr;
-    int graph_L_ = 0;
-    bool graph_fast_ = false;
-    const void* graph_scratch_base_ = nullptr;
+    LruGraphPool trunk_graph_pool_{16};
 };
 
 } // namespace rfantibody

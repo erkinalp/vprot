@@ -1,5 +1,7 @@
 #pragma once
 
+#include "vmm_arena.cuh"
+
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -100,21 +102,28 @@ public:
 
     void load(const std::string& path, cudaStream_t stream = nullptr) {
         release();
-        std::ifstream f(path, std::ios::binary);
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) {
             throw std::runtime_error("Failed to open weight pack: " + path);
         }
+        std::streamoff file_size_off = f.tellg();
+        if (file_size_off < 24) {
+            throw std::runtime_error("Weight pack too small or unreadable: " + path);
+        }
+        uint64_t file_size = static_cast<uint64_t>(file_size_off);
+        f.seekg(0, std::ios::beg);
+
         char magic[4];
         f.read(magic, 4);
-        if (std::string(magic, 4) != "CUDW") {
+        if (!f || std::string(magic, 4) != "CUDW") {
             throw std::runtime_error("Invalid weight pack magic in: " + path);
         }
         uint32_t version = 0, num_tensors = 0, reserved = 0;
         f.read(reinterpret_cast<char*>(&version), 4);
         f.read(reinterpret_cast<char*>(&num_tensors), 4);
         f.read(reinterpret_cast<char*>(&reserved), 4);
-        if (version != 1) {
-            throw std::runtime_error("Unsupported weight pack version: " + std::to_string(version));
+        if (!f || version != 1 || num_tensors > 1000000u) {
+            throw std::runtime_error("Unsupported or invalid weight pack header in: " + path);
         }
 
         std::vector<TensorView> entries(num_tensors);
@@ -122,23 +131,36 @@ public:
         for (uint32_t i = 0; i < num_tensors; ++i) {
             uint32_t name_len = 0;
             f.read(reinterpret_cast<char*>(&name_len), 4);
+            if (!f || name_len > 4096u) {
+                throw std::runtime_error("Invalid tensor name length in: " + path);
+            }
             entries[i].name.resize(name_len);
             f.read(entries[i].name.data(), name_len);
             uint32_t ndim = 0;
             f.read(reinterpret_cast<char*>(&ndim), 4);
+            if (!f || ndim > 16u) {
+                throw std::runtime_error("Invalid tensor ndim in: " + path);
+            }
             entries[i].shape.resize(ndim);
             if (ndim > 0) {
-                f.read(reinterpret_cast<char*>(entries[i].shape.data()), ndim * sizeof(int64_t));
+                f.read(reinterpret_cast<char*>(entries[i].shape.data()),
+                       static_cast<std::streamsize>(static_cast<size_t>(ndim) * sizeof(int64_t)));
             }
             f.read(reinterpret_cast<char*>(&entries[i].dtype), 4);
             f.read(reinterpret_cast<char*>(&entries[i].offset), 8);
             f.read(reinterpret_cast<char*>(&entries[i].nbytes), 8);
+            if (!f || entries[i].offset > file_size || entries[i].nbytes > file_size - entries[i].offset) {
+                throw std::runtime_error("Tensor offset/size out of bounds in: " + path);
+            }
             uint64_t end = entries[i].offset + entries[i].nbytes;
             if (end > max_end) max_end = end;
         }
 
         uint64_t data_offset = 0;
         f.read(reinterpret_cast<char*>(&data_offset), 8);
+        if (!f || max_end == 0 || data_offset > file_size || max_end > file_size - data_offset) {
+            throw std::runtime_error("Invalid weight pack data slab bounds in: " + path);
+        }
         f.seekg(static_cast<std::streamoff>(data_offset), std::ios::beg);
 
         std::vector<uint8_t> host_buf(max_end);
@@ -225,64 +247,19 @@ private:
     std::unordered_map<std::string, TensorView> tensors_;
 };
 
-// Simple bump-pointer GPU scratch arena with 256-byte alignment.
-class DeviceArena {
-public:
-    DeviceArena() = default;
-    ~DeviceArena() { release(); }
-
-    DeviceArena(const DeviceArena&) = delete;
-    DeviceArena& operator=(const DeviceArena&) = delete;
-
-    void reserve(size_t bytes) {
-        if (bytes <= capacity_) return;
-        release();
-        CUDA_CHECK(cudaMalloc(&base_, bytes));
-        capacity_ = bytes;
-        offset_ = 0;
-    }
-
-    void reset() { offset_ = 0; }
-    void set_used(size_t pos) { offset_ = pos; }
-
-    template <typename T>
-    T* alloc(size_t count) {
-        size_t bytes = count * sizeof(T);
-        size_t aligned = (offset_ + 255) & ~size_t(255);
-        if (aligned + bytes > capacity_) {
-            fprintf(stderr, "DeviceArena overflow: need %zu bytes, capacity %zu bytes\n",
-                    aligned + bytes, capacity_);
-            std::exit(EXIT_FAILURE);
-        }
-        T* ptr = reinterpret_cast<T*>(static_cast<uint8_t*>(base_) + aligned);
-        offset_ = aligned + bytes;
-        return ptr;
-    }
-
-    size_t used() const { return offset_; }
-    size_t capacity() const { return capacity_; }
-    const void* base() const { return base_; }
-
-    void release() {
-        if (base_) {
-            cudaFree(base_);
-            base_ = nullptr;
-        }
-        capacity_ = 0;
-        offset_ = 0;
-    }
-
-private:
-    void* base_ = nullptr;
-    size_t capacity_ = 0;
-    size_t offset_ = 0;
-};
+// Virtualized bump-pointer GPU scratch arena (2 MiB CUDA VMM pages, 256-byte alignment,
+// non-relocating base pointer for CUDA Graph longevity, with automatic cudaMalloc fallback).
+using DeviceArena = VmmArena;
 
 struct ArenaScope {
     DeviceArena& arena;
     size_t saved;
     explicit ArenaScope(DeviceArena& a) : arena(a), saved(a.used()) {}
     ~ArenaScope() { arena.set_used(saved); }
+    ArenaScope(const ArenaScope&) = delete;
+    ArenaScope& operator=(const ArenaScope&) = delete;
+    ArenaScope(ArenaScope&&) = delete;
+    ArenaScope& operator=(ArenaScope&&) = delete;
 };
 
 struct StreamCaptureGuard {

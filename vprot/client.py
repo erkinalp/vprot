@@ -1,0 +1,294 @@
+"""Zero-dependency Python SDK client (`VProtClient`) for `vprot serve`."""
+from __future__ import annotations
+
+import http.client
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Iterator
+
+
+class VProtClientError(RuntimeError):
+    """Raised when a `vprot serve` HTTP call returns a non-2xx status."""
+
+    def __init__(self, status: int, message: str, body: Any = None) -> None:
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+        self.message = message
+        self.body = body
+
+
+class VProtClient:
+    """Thin typed Python client for a running `vprot serve` daemon.
+
+    Example:
+        >>> with VProtClient("http://127.0.0.1:8000") as client:
+        ...     print(client.health()["loaded_models"])
+        ...     res = client.inverse_fold(pdb_path="vhh.pdb", model="mpnn", num_seqs=8)
+    """
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8000",
+        *,
+        timeout_s: float = 300.0,
+        api_key: str | None = None,
+    ) -> None:
+        parsed = urllib.parse.urlsplit(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"base_url must use http:// or https:// scheme, got {base_url!r}")
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = float(timeout_s)
+        self.api_key = api_key
+
+    def __enter__(self) -> VProtClient:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        return None
+
+    def _headers(self, *, accept: str = "application/json") -> dict[str, str]:
+        hdrs = {"Content-Type": "application/json", "Accept": accept}
+        if self.api_key:
+            hdrs["Authorization"] = f"Bearer {self.api_key}"
+        return hdrs
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        data = json.dumps(payload, allow_nan=False).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s or self.timeout_s) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+                msg = str(parsed.get("error", raw)) if isinstance(parsed, dict) else raw
+            except json.JSONDecodeError:
+                parsed = raw
+                msg = raw or str(exc)
+            raise VProtClientError(int(exc.code), msg, parsed) from exc
+
+    def stream_post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        timeout_s: float | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """POST with `stream=True` and yield parsed Server-Sent Events `{"event": ..., "data": ...}`."""
+        parsed_url = urllib.parse.urlsplit(f"{self.base_url}{path}")
+        host = parsed_url.hostname or "127.0.0.1"
+        port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+        conn_cls = http.client.HTTPSConnection if parsed_url.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=timeout_s or self.timeout_s)
+        try:
+            body_obj = dict(payload)
+            body_obj["stream"] = True
+            body_bytes = json.dumps(body_obj, allow_nan=False).encode("utf-8")
+            req_path = parsed_url.path + (f"?{parsed_url.query}" if parsed_url.query else "")
+            conn.request("POST", req_path, body=body_bytes, headers=self._headers(accept="text/event-stream"))
+            resp = conn.getresponse()
+            if resp.status != 200:
+                err_raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(err_raw)
+                    msg = str(parsed.get("error", err_raw)) if isinstance(parsed, dict) else err_raw
+                except json.JSONDecodeError:
+                    parsed = err_raw
+                    msg = err_raw
+                raise VProtClientError(int(resp.status), msg, parsed)
+
+            event_name = "message"
+            data_lines: list[str] = []
+
+            def _make_event(ev: str, dlines: list[str]) -> dict[str, Any]:
+                joined = "\n".join(dlines)
+                try:
+                    data_val: Any = json.loads(joined)
+                except json.JSONDecodeError:
+                    data_val = joined
+                return {"event": ev, "data": data_val}
+
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    if data_lines:
+                        yield _make_event(event_name, data_lines)
+                    break
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    if data_lines:
+                        yield _make_event(event_name, data_lines)
+                    event_name = "message"
+                    data_lines = []
+                elif line.startswith(":"):
+                    continue  # SSE comment / keepalive
+                elif line.startswith("event:"):
+                    val = line[len("event:") :]
+                    event_name = val[1:] if val.startswith(" ") else val
+                elif line.startswith("data:"):
+                    val = line[len("data:") :]
+                    data_lines.append(val[1:] if val.startswith(" ") else val)
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # High-level endpoints
+    # ------------------------------------------------------------------
+    def health(self) -> dict[str, Any]:
+        return self._request_json("GET", "/health")
+
+    def models(self) -> dict[str, Any]:
+        return self._request_json("GET", "/v1/models")
+
+    def metrics_text(self) -> str:
+        url = f"{self.base_url}/metrics"
+        req = urllib.request.Request(url, headers=self._headers(accept="text/plain"), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                return resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            raise VProtClientError(int(exc.code), raw or str(exc), raw) from exc
+
+    def load_model(self, model: str) -> dict[str, Any]:
+        return self._request_json("POST", f"/v1/models/{urllib.parse.quote(model, safe='')}/load", {})
+
+    def unload_model(self, model: str, *, force: bool = False) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            f"/v1/models/{urllib.parse.quote(model, safe='')}/unload",
+            {"force": force},
+        )
+
+    def trim_vmm(self) -> dict[str, Any]:
+        return self._request_json("POST", "/v1/models/trim", {})
+
+    def relax(
+        self,
+        *,
+        pdb: str | None = None,
+        pdb_path: str | Path | None = None,
+        out_path: str | Path | None = None,
+        n_relax: int = 1,
+        seed: int = 0,
+        score: bool = False,
+        target_chain: str = "A",
+        binder_chain: str = "B",
+        amber_de: bool = False,
+        return_pdb: bool | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "n_relax": n_relax,
+            "seed": seed,
+            "score": score,
+            "target_chain": target_chain,
+            "binder_chain": binder_chain,
+            "amber_de": amber_de,
+            **extra,
+        }
+        if pdb is not None:
+            payload["pdb"] = pdb
+        if pdb_path is not None:
+            payload["pdb_path"] = str(pdb_path)
+        if out_path is not None:
+            payload["out_path"] = str(out_path)
+        if return_pdb is not None:
+            payload["return_pdb"] = return_pdb
+        return self._request_json("POST", "/v1/relax", payload)
+
+    def inverse_fold(
+        self,
+        *,
+        model: str = "mpnn",
+        pdb: str | None = None,
+        pdb_path: str | Path | None = None,
+        pdbs: list[str | Path] | None = None,
+        num_seqs: int = 1,
+        temp: float = 0.1,
+        omit: str = "CX",
+        seed: int = 42,
+        greedy: bool | None = None,
+        loops: str | None = None,
+        chains_to_design: str | None = None,
+        design_positions: str | None = None,
+        binder_chain: str | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "num_seqs": num_seqs,
+            "temp": temp,
+            "omit": omit,
+            "seed": seed,
+            **extra,
+        }
+        if pdb is not None:
+            payload["pdb"] = pdb
+        if pdb_path is not None:
+            payload["pdb_path"] = str(pdb_path)
+        if pdbs is not None:
+            payload["pdbs"] = [str(p) for p in pdbs]
+        if greedy is not None:
+            payload["greedy"] = greedy
+        if loops is not None:
+            payload["loops"] = loops
+        if chains_to_design is not None:
+            payload["chains_to_design"] = chains_to_design
+        if design_positions is not None:
+            payload["design_positions"] = design_positions
+        if binder_chain is not None:
+            payload["binder_chain"] = binder_chain
+        return self._request_json("POST", "/v1/inverse-fold", payload)
+
+    def fold(
+        self,
+        *,
+        model: str = "boltz2",
+        sequences: list[dict[str, Any]] | None = None,
+        pdb: str | None = None,
+        pdb_path: str | Path | None = None,
+        recycles: int = 3,
+        seed: int = 42,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"model": model, "recycles": recycles, "seed": seed, **extra}
+        if sequences is not None:
+            payload["sequences"] = sequences
+        if pdb is not None:
+            payload["pdb"] = pdb
+        if pdb_path is not None:
+            payload["pdb_path"] = str(pdb_path)
+        return self._request_json("POST", "/v1/fold", payload)
+
+    def design(
+        self,
+        *,
+        engine: str = "rfantibody",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._request_json("POST", "/v1/design", {"engine": engine, **kwargs})
+
+    def design_stream(
+        self,
+        *,
+        engine: str = "rfantibody",
+        **kwargs: Any,
+    ) -> Iterator[dict[str, Any]]:
+        return self.stream_post("/v1/design", {"engine": engine, **kwargs})

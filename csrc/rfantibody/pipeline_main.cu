@@ -3,6 +3,7 @@
 #include "pdb_quiver.hpp"
 #include "rf2_engine.cuh"
 #include "rfdiff_engine.cuh"
+#include "serve_ipc.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1021,6 +1022,380 @@ int run_all(int argc, char** argv) {
     return 0;
 }
 
+std::vector<std::string> split_pdb_text_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) {
+            lines.push_back(text.substr(pos));
+            break;
+        }
+        std::string ln = text.substr(pos, nl - pos);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        lines.push_back(std::move(ln));
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+int run_serve(int argc, char** argv) {
+    using namespace cudesign::serve;
+    std::string rfdiff_w, mpnn_w, rf2_w;
+    bool fast_mode = true;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--rfdiff-weights" && i + 1 < argc) rfdiff_w = argv[++i];
+        else if (a == "--mpnn-weights" && i + 1 < argc) mpnn_w = argv[++i];
+        else if (a == "--rf2-weights" && i + 1 < argc) rf2_w = argv[++i];
+        else if (a == "--fast") fast_mode = true;
+        else if (a == "--exact") fast_mode = false;
+    }
+    if (rf2_w.empty()) {
+        fprintf(stderr, "Usage: cudesign-rfab serve --rf2-weights <rf2.cudw> [--rfdiff-weights <rfd.cudw> --mpnn-weights <mpnn.cudw>] [--fast|--exact]\n");
+        return 1;
+    }
+
+    RF2AbEngine rf2;
+    rf2.load_weights(rf2_w, RF2Config{}, fast_mode);
+    RFdiffAbEngine rfdiff;
+    bool has_rfdiff = !rfdiff_w.empty();
+    if (has_rfdiff) rfdiff.load_weights(rfdiff_w, RFdiffConfig{}, fast_mode);
+    ProteinMPNNEngine mpnn;
+    bool has_mpnn = !mpnn_w.empty();
+    if (has_mpnn) mpnn.load_weights(mpnn_w, MpnnConfig{});
+
+    auto v2 = rf2.vmm_stats();
+    emit_ready_banner("rfab", v2.vmm_active, v2.physical_mapped_bytes / (1024.0 * 1024.0),
+                      std::string("\"has_rfdiff\":") + (has_rfdiff ? "true" : "false") +
+                      ",\"has_mpnn\":" + (has_mpnn ? "true" : "false") +
+                      ",\"mode\":" + json_escape(fast_mode ? "bf16-fast" : "fp32-exact"));
+
+    uint64_t req_count = 0;
+    std::string line;
+    bool overflow = false;
+    while (read_json_line(std::cin, line, overflow)) {
+        if (overflow) {
+            if (!emit_error_reply("", "Request line exceeds 64 MiB limit")) break;
+            continue;
+        }
+        if (line.empty()) continue;
+        std::string req_id;
+        try {
+            JsonValue req = parse_json(line);
+            req_id = req.get_id_string("id");
+            std::string op = req.get_string("op", "design");
+
+            if (op == "quit") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"event\":\"bye\"}";
+                emit_json_line(oss.str());
+                break;
+            }
+            if (op == "ping") {
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                auto s2 = rf2.vmm_stats();
+                auto g2 = rf2.graph_stats();
+                auto sd = has_rfdiff ? rfdiff.vmm_stats() : VmmStats{};
+                auto gd = has_rfdiff ? rfdiff.graph_stats() : GraphPoolStats{};
+                size_t mpnn_mapped = 0;
+                if (has_mpnn) {
+                    mpnn_mapped = mpnn.enc_vmm_stats().physical_mapped_bytes +
+                                  mpnn.dec_vmm_stats().physical_mapped_bytes;
+                }
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"model\":\"rfab\",\"requests\":" << req_count
+                    << ",\"vmm_active\":" << (s2.vmm_active ? "true" : "false")
+                    << ",\"vmm_mapped_mb\":"
+                    << fmt_double((s2.physical_mapped_bytes + sd.physical_mapped_bytes + mpnn_mapped) / (1024.0 * 1024.0), 2)
+                    << ",\"rf2_graph_hits\":" << g2.hits
+                    << ",\"rf2_graph_misses\":" << g2.misses
+                    << ",\"rfdiff_graph_hits\":" << gd.hits
+                    << ",\"rfdiff_graph_misses\":" << gd.misses
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2)
+                    << ",\"vram_free_mb\":" << fmt_double(free_mb, 2)
+                    << ",\"vram_total_mb\":" << fmt_double(total_mb, 2) << "}";
+                emit_json_line(oss.str());
+                continue;
+            }
+            if (op == "trim") {
+                size_t reclaimed = rf2.trim_scratch();
+                if (has_rfdiff) reclaimed += rfdiff.trim_scratch();
+                if (has_mpnn) reclaimed += mpnn.trim_scratch();
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"reclaimed_mb\":" << fmt_double(reclaimed / (1024.0 * 1024.0), 2)
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2) << "}";
+                emit_json_line(oss.str());
+                continue;
+            }
+            if (op == "rf2" || op == "fold") {
+                auto t0 = std::chrono::high_resolution_clock::now();
+                std::string pdb_text = req.get_string("pdb", "");
+                std::string pdb_path = req.get_string("pdb_path", "");
+                std::string out_pdb = req.get_string("out_pdb", "");
+                int recycles = req.get_int("recycles", 10);
+                int seed = req.get_int("seed", 42);
+                bool use_graph = req.get_bool("use_cuda_graph", true);
+                bool return_pdb = req.get_bool("return_pdb", out_pdb.empty());
+                if (recycles < 0 || recycles > 50) {
+                    throw std::runtime_error("rf2 recycles must be in [0, 50]");
+                }
+
+                BackbonePose pose;
+                if (!pdb_text.empty()) {
+                    pose = parse_hlt_pdblines(split_pdb_text_lines(pdb_text), "inline");
+                } else if (!pdb_path.empty()) {
+                    pose = parse_hlt_pdb(pdb_path);
+                } else {
+                    throw std::runtime_error("rf2 op requires 'pdb' or 'pdb_path'");
+                }
+                int L = pose.length();
+                if (L <= 0 || L > 2048) {
+                    throw std::runtime_error("rf2 parsed PDB length L must be in [1, 2048] (got " + std::to_string(L) + ")");
+                }
+                auto rf2_buf = build_rf2_inputs_resident(pose, pose.seq_mpnn, seed, rf2.stream());
+                int best_cyc = 0;
+                auto cyc_res = rf2.predict(rf2_buf.as_inputs(), recycles, best_cyc, nullptr, use_graph);
+                const auto& best = cyc_res[best_cyc];
+
+                BackbonePose out_pose = pose;
+                for (int p = 0; p < L; ++p) {
+                    int orig = rf2_buf.thl_order[p];
+                    for (int a = 0; a < 3; ++a) {
+                        out_pose.xyz[orig][a] = {
+                            best.xyz_bb[p * 9 + a * 3 + 0],
+                            best.xyz_bb[p * 9 + a * 3 + 1],
+                            best.xyz_bb[p * 9 + a * 3 + 2],
+                        };
+                    }
+                }
+                reconstruct_carbonyl_o(out_pose, false);
+                auto lines = pose_to_pdblines(out_pose);
+                std::ostringstream pdb_ss;
+                for (const auto& l : lines) {
+                    pdb_ss << l;
+                    if (l.empty() || l.back() != '\n') pdb_ss << '\n';
+                }
+                std::string out_text = pdb_ss.str();
+                if (!out_pdb.empty()) {
+                    std::ofstream of(out_pdb);
+                    if (!of || !(of << out_text)) throw std::runtime_error("Cannot write out_pdb: " + out_pdb);
+                }
+                auto t1 = std::chrono::high_resolution_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                auto g2 = rf2.graph_stats();
+
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"L\":" << L
+                    << ",\"plddt\":" << fmt_double(best.mean_plddt, 5)
+                    << ",\"i_pae\":" << fmt_double(best.i_pae, 5)
+                    << ",\"best_cycle\":" << best_cyc
+                    << ",\"elapsed_ms\":" << fmt_double(ms, 2)
+                    << ",\"rf2_graph_hits\":" << g2.hits;
+                if (!out_pdb.empty()) oss << ",\"out_pdb\":" << json_escape(out_pdb);
+                if (return_pdb) oss << ",\"pdb\":" << json_escape(out_text);
+                oss << "}";
+                ++req_count;
+                emit_json_line(oss.str());
+                continue;
+            }
+            if (op == "design") {
+                if (!has_rfdiff || !has_mpnn) {
+                    throw std::runtime_error("rfab serve was started without --rfdiff-weights / --mpnn-weights");
+                }
+                auto t0 = std::chrono::high_resolution_clock::now();
+                std::string target_pdb = req.get_string("target", "");
+                std::string framework_pdb = req.get_string("framework", "");
+                std::string design_loops = req.get_string("design_loops", "");
+                std::string hotspots_csv = req.get_string("hotspots", "");
+                std::string forced_csv = req.get_string("forced_lengths", "");
+                std::string out_qv = req.get_string("out_quiver", "");
+                std::string omit_str = req.get_string("omit", "CX");
+                int num_designs = req.get_int("num_designs", 1);
+                int seqs_per_design = req.get_int("seqs_per_design", 1);
+                int T = req.get_int("steps", 50);
+                int recycles = req.get_int("recycles", 10);
+                float temp = static_cast<float>(req.get_double("temp", 1e-6));
+                int seed = req.get_int("seed", 42);
+                bool use_graph = req.get_bool("use_cuda_graph", true);
+
+                if (target_pdb.empty() || framework_pdb.empty() || design_loops.empty()) {
+                    throw std::runtime_error("rfab design requires target, framework, and design_loops");
+                }
+                if (T < 15 || T > 200) throw std::runtime_error("rfab steps (T) must be in [15, 200]");
+                if (recycles < 0 || recycles > 50) throw std::runtime_error("rfab recycles must be in [0, 50]");
+                if (num_designs < 1 || num_designs > 256) throw std::runtime_error("rfab num_designs must be in [1, 256]");
+                if (seqs_per_design < 1 || seqs_per_design > 64) throw std::runtime_error("rfab seqs_per_design must be in [1, 64]");
+                if (!(temp >= 0.0f)) throw std::runtime_error("rfab temp must be >= 0");
+
+                AbPose ab_pose;
+                ab_pose.load_framework_hlt(framework_pdb);
+                ab_pose.load_target_hlt(target_pdb);
+                auto forced_lengths = parse_forced_lengths_csv(forced_csv);
+                std::string mpnn_loops = derive_mpnn_loops_from_design_spec(design_loops);
+
+                MpnnSampleOptions opts;
+                opts.temperature = temp;
+                opts.greedy = (temp <= 1e-5f);
+                opts.omit_AAs[20] = 1.0f;
+                for (char c : omit_str) {
+                    int idx = aa1_to_mpnn(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+                    if (idx >= 0 && idx < 21) opts.omit_AAs[idx] = 1.0f;
+                }
+
+                std::mt19937 rng(seed);
+                std::normal_distribution<float> nd(0.0f, 1.0f);
+                std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+                ReverseDiffuserParams dparams;
+                dparams.T = T;
+
+                std::vector<QuiverRecord> out_recs;
+                std::vector<std::string> score_lines;
+                std::ostringstream cands_json;
+                cands_json << "[";
+                bool first_cand = true;
+                double rfdiff_ms = 0.0, mpnn_ms = 0.0, rf2_ms = 0.0;
+
+                for (int d = 0; d < num_designs; ++d) {
+                    AbDiffusionInit init = ab_pose.build_diffusion_init(
+                        design_loops, hotspots_csv, dparams,
+                        static_cast<uint64_t>(seed) + static_cast<uint64_t>(d) * 7919ULL,
+                        forced_lengths.empty() ? nullptr : &forced_lengths);
+                    int L = init.L;
+                    std::vector<float> gen_bb;
+                    float rfdiff_plddt = 0.0f;
+                    auto td0 = std::chrono::high_resolution_clock::now();
+                    rfdiff.sample_trajectory(
+                        init.xyz_true_bb.data(), init.xyz_init_bb.data(), init.seq_T_onehot.data(),
+                        init.idx.data(), init.loop_mask.data(), init.target_mask.data(),
+                        init.interchain_mask.data(), init.diffusion_mask.data(),
+                        init.hotspots.data(), init.alpha_t_init.data(), L,
+                        dparams, static_cast<uint64_t>(seed) + d * 1009ULL, use_graph,
+                        gen_bb, rfdiff_plddt);
+                    auto td1 = std::chrono::high_resolution_clock::now();
+                    rfdiff_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+
+                    BackbonePose des_pose = init.template_pose;
+                    for (int i = 0; i < L; ++i) {
+                        for (int a = 0; a < 3; ++a) {
+                            des_pose.xyz[i][a] = {
+                                gen_bb[i * 9 + a * 3 + 0],
+                                gen_bb[i * 9 + a * 3 + 1],
+                                gen_bb[i * 9 + a * 3 + 2],
+                            };
+                        }
+                    }
+                    reconstruct_carbonyl_o(des_pose);
+
+                    int B = seqs_per_design;
+                    std::vector<float> X, mask, cm1;
+                    std::vector<int32_t> res_idx, chain_lbl, S1;
+                    build_mpnn_features(des_pose, mpnn_loops, X, mask, res_idx, chain_lbl, S1, cm1);
+                    auto tm0 = std::chrono::high_resolution_clock::now();
+                    mpnn.encode_backbone(L, X.data(), mask.data(), res_idx.data(), chain_lbl.data());
+                    std::vector<int32_t> S_true(static_cast<size_t>(B) * L), order(static_cast<size_t>(B) * L);
+                    std::vector<float> cm(static_cast<size_t>(B) * L), uniforms(static_cast<size_t>(B) * L);
+                    for (int b = 0; b < B; ++b) {
+                        std::vector<std::pair<float, int32_t>> keys(L);
+                        for (int i = 0; i < L; ++i) {
+                            S_true[b * L + i] = S1[i];
+                            cm[b * L + i] = cm1[i];
+                            uniforms[b * L + i] = ud(rng);
+                            keys[i] = {(cm1[i] + 0.0001f) * std::fabs(nd(rng)), i};
+                        }
+                        std::stable_sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                        for (int i = 0; i < L; ++i) order[b * L + i] = keys[i].second;
+                    }
+                    std::vector<int32_t> S_out(static_cast<size_t>(B) * L);
+                    mpnn.sample_batched(B, S_true.data(), cm.data(), order.data(), opts,
+                                        opts.greedy ? nullptr : uniforms.data(), S_out.data(), nullptr);
+                    auto tm1 = std::chrono::high_resolution_clock::now();
+                    mpnn_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+
+                    for (int b = 0; b < B; ++b) {
+                        std::vector<int32_t> seq_b(S_out.begin() + b * L, S_out.begin() + (b + 1) * L);
+                        auto tr0 = std::chrono::high_resolution_clock::now();
+                        auto rf2_buf = build_rf2_inputs_resident(des_pose, seq_b, seed + d * 10000 + b, rf2.stream());
+                        int best_cyc = 0;
+                        auto cyc_res = rf2.predict(rf2_buf.as_inputs(), recycles, best_cyc, nullptr, use_graph);
+                        auto tr1 = std::chrono::high_resolution_clock::now();
+                        rf2_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+
+                        const auto& best = cyc_res[best_cyc];
+                        BackbonePose out_pose = des_pose;
+                        out_pose.seq_mpnn = seq_b;
+                        for (int p = 0; p < L; ++p) {
+                            int orig = rf2_buf.thl_order[p];
+                            for (int a = 0; a < 3; ++a) {
+                                out_pose.xyz[orig][a] = {
+                                    best.xyz_bb[p * 9 + a * 3 + 0],
+                                    best.xyz_bb[p * 9 + a * 3 + 1],
+                                    best.xyz_bb[p * 9 + a * 3 + 2],
+                                };
+                            }
+                        }
+                        reconstruct_carbonyl_o(out_pose, false);
+                        std::string tag = "design_" + std::to_string(d) + "_seq_" + std::to_string(b);
+                        out_recs.push_back(QuiverRecord{tag, "", pose_to_pdblines(out_pose)});
+                        char sbuf[160];
+                        std::snprintf(sbuf, sizeof(sbuf), "rfdiff_plddt=%.4f|plddt=%.4f|i_pae=%.4f|best_cycle=%d",
+                                      rfdiff_plddt, best.mean_plddt, best.i_pae, best_cyc);
+                        score_lines.emplace_back(sbuf);
+
+                        std::string ab_seq;
+                        for (int i = 0; i < L; ++i) {
+                            if (out_pose.chain[i] != 'T') ab_seq.push_back(MPNN_ALPHABET[seq_b[i]]);
+                        }
+                        if (!first_cand) cands_json << ",";
+                        first_cand = false;
+                        cands_json << "{\"tag\":" << json_escape(tag)
+                                   << ",\"L\":" << L
+                                   << ",\"sequence\":" << json_escape(ab_seq)
+                                   << ",\"rfdiff_plddt\":" << fmt_double(rfdiff_plddt, 4)
+                                   << ",\"plddt\":" << fmt_double(best.mean_plddt, 4)
+                                   << ",\"i_pae\":" << fmt_double(best.i_pae, 4)
+                                   << ",\"best_cycle\":" << best_cyc << "}";
+                    }
+                }
+                cands_json << "]";
+                if (!out_qv.empty()) {
+                    write_scored_quiver(out_qv, out_recs, score_lines);
+                }
+                auto t1 = std::chrono::high_resolution_clock::now();
+                double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                auto g2 = rf2.graph_stats();
+                auto gd = rfdiff.graph_stats();
+
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"num_candidates\":" << out_recs.size()
+                    << ",\"out_quiver\":" << json_escape(out_qv)
+                    << ",\"timing_ms\":{\"rfdiff\":" << fmt_double(rfdiff_ms, 2)
+                    << ",\"mpnn\":" << fmt_double(mpnn_ms, 2)
+                    << ",\"rf2\":" << fmt_double(rf2_ms, 2)
+                    << ",\"total\":" << fmt_double(total_ms, 2) << "}"
+                    << ",\"elapsed_ms\":" << fmt_double(total_ms, 2)
+                    << ",\"rf2_graph_hits\":" << g2.hits
+                    << ",\"rfdiff_graph_hits\":" << gd.hits
+                    << ",\"candidates\":" << cands_json.str() << "}";
+                ++req_count;
+                emit_json_line(oss.str());
+                continue;
+            }
+            emit_error_reply(req_id, "Unknown op for rfab daemon: " + op);
+        } catch (const std::exception& e) {
+            emit_error_reply(req_id, e.what());
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1029,12 +1404,14 @@ int main(int argc, char** argv) {
         if (cmd == "run-mpnn-rf2") return run_mpnn_rf2(argc, argv);
         if (cmd == "run-all") return run_all(argc, argv);
         if (cmd == "featurize-verify") return run_featurize_verify(argc, argv);
+        if (cmd == "serve" || cmd == "--serve") return run_serve(argc, argv);
         fprintf(stderr,
                 "cudesign-rfab: Resident single-process zero-DGL RFantibody pipeline\n"
                 "Subcommands:\n"
                 "  run-all           Full 3-stage AbPose -> RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab -> .qv\n"
                 "  run-mpnn-rf2      Resident 2-stage ProteinMPNN -> RF2_Ab -> .qv\n"
-                "  featurize-verify  CPU-only native AbPose featurizer verification dump\n");
+                "  featurize-verify  CPU-only native AbPose featurizer verification dump\n"
+                "  serve             Persistent resident JSON-over-stdio RFantibody / RF2 daemon\n");
         return (cmd == "-h" || cmd == "--help") ? 0 : 1;
     } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());

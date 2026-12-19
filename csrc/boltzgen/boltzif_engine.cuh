@@ -147,6 +147,11 @@ public:
                         const float* forced_uniforms = nullptr);   // [B, num_design] in [0, 1)
 
     cudaStream_t stream() const { return stream_; }
+    VmmStats vmm_stats() const { return scratch_.stats(); }
+    size_t trim_scratch() {
+        scratch_.reset();
+        return scratch_.trim_physical(0);
+    }
 
 private:
     cudaStream_t stream_ = nullptr;

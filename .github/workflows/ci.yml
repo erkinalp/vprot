@@ -32,7 +32,7 @@ jobs:
         env:
           JAX_PLATFORMS: cpu
         run: |
-          pytest -v tests/test_smoke.py tests/test_hub.py tests/test_germinal.py tests/test_weights.py \
+          pytest -v tests/test_smoke.py tests/test_hub.py tests/test_germinal.py tests/test_weights.py tests/test_serve.py \
             bindcraft2/tests/test_prebuilt_fetch.py \
             bindcraft2/tests/test_weight_mapping.py \
             bindcraft2/tests/test_benchmark_metadata.py
@@ -41,6 +41,7 @@ jobs:
         run: |
           vprot --version
           vprot info
+          vprot serve --help
           vprot engines --json
           vprot weights status
           vprot weights setup --engine all --dry-run

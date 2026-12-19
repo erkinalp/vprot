@@ -163,6 +163,15 @@ public:
     const EncodedBackbone& encoded() const { return enc_state_; }
     const MpnnConfig& config() const { return cfg_; }
     cudaStream_t stream() const { return stream_; }
+    VmmStats enc_vmm_stats() const { return enc_arena_.stats(); }
+    VmmStats dec_vmm_stats() const { return dec_arena_.stats(); }
+    size_t trim_scratch() {
+        enc_arena_.reset();
+        dec_arena_.reset();
+        enc_cap_L_ = 0; enc_cap_K_ = 0;
+        dec_cap_B_ = 0; dec_cap_L_ = 0; dec_cap_K_ = 0;
+        return enc_arena_.trim_physical(0) + dec_arena_.trim_physical(0);
+    }
 
     // Dump encoded h_V [L, H], h_E [L, K, H], E_idx [L, K] to host for layer-by-layer parity checks
     void copy_encoded_to_host(std::vector<float>& h_V,

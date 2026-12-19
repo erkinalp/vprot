@@ -37,6 +37,7 @@ CUDESIGN_BUNDLE_FILES: frozenset[str] = frozenset(
         "build/cudesign-rfdiff",
         "build/cudesign-rfab",
         "build/cudesign-test-se3",
+        "build/cudesign-test-vmm",
         "build/cudesign-boltzif",
         "build/cudesign-boltzgen",
         "build/cudesign-relax",

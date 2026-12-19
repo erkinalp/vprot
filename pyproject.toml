@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vprot"
-version = "0.1.0"
+version = "0.2.0"
 description = "A high-throughput, memory-efficient GPU inference and design engine for protein foundation models (RFantibody, BoltzGen, BindCraft2, Germinal, ProteinMPNN, AlphaFold2, Boltz-2)"
 readme = "README.md"
 license-files = ["LICENSE", "NOTICE", "LICENSES/*"]

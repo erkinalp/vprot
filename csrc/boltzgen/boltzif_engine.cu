@@ -381,9 +381,37 @@ void BoltzIFEngine::load_weights(const std::string& cudw_path, const BoltzIFConf
 void BoltzIFEngine::encode(const BoltzIFHostInputs& in, BoltzIFEncodedState* debug_out) {
     int M = in.M;
     int N = in.N;
-    if (M <= 0 || M % 32 != 0 || N <= 0) {
+    if (M <= 0 || M % 32 != 0 || N <= 0 || N > 4096 || M > 131072) {
         throw std::runtime_error("BoltzIFEngine::encode: invalid M=" + std::to_string(M) + " N=" + std::to_string(N));
     }
+    auto chk = [](size_t got, size_t need, const char* name) {
+        if (got != need) {
+            throw std::runtime_error(std::string("BoltzIFEngine::encode: size mismatch for ") + name +
+                                     " (got " + std::to_string(got) + ", expected " + std::to_string(need) + ")");
+        }
+    };
+    const size_t Mz = static_cast<size_t>(M);
+    const size_t Nz = static_cast<size_t>(N);
+    chk(in.atom_feats.size(), Mz * 388, "atom_feats");
+    chk(in.ref_pos.size(), Mz * 3, "ref_pos");
+    chk(in.atom_pad_mask.size(), Mz, "atom_pad_mask");
+    chk(in.ref_space_uid.size(), Mz, "ref_space_uid");
+    chk(in.atom_to_tok_idx.size(), Mz, "atom_to_tok_idx");
+    chk(in.res_type.size(), Nz * 33, "res_type");
+    chk(in.profile_del.size(), Nz * 34, "profile_del");
+    chk(in.method_feature.size(), Nz, "method_feature");
+    chk(in.modified.size(), Nz, "modified");
+    chk(in.cyclic.size(), Nz, "cyclic");
+    chk(in.mol_type.size(), Nz, "mol_type");
+    chk(in.valid_mask.size(), Nz, "valid_mask");
+    chk(in.center_coords.size(), Nz * 3, "center_coords");
+    chk(in.bb4_coords.size(), Nz * 12, "bb4_coords");
+    chk(in.asym_id.size(), Nz, "asym_id");
+    chk(in.res_index.size(), Nz, "res_index");
+    chk(in.token_bonds.size(), Nz * Nz, "token_bonds");
+    chk(in.type_bonds.size(), Nz * Nz, "type_bonds");
+    chk(in.design_mask.size(), Nz, "design_mask");
+    chk(in.res_type_clone.size(), Nz, "res_type_clone");
 
     // 1. Compact valid_mask & build exact top-k Euclidean k-NN graph on host (<0.2 ms for N~500)
     valid_to_orig_.clear();

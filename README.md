@@ -4,11 +4,11 @@
 
 `vProt` replaces fragile Python/PyTorch/JAX/DGL/PyRosetta stacks with resident-weight native C++/CUDA engines, whole-step CUDA Graphs, shared Tensor Core micro-kernels, and zero-copy memory arenas — delivering multi-× speedups and major VRAM reductions with **strict numerical parity** against upstream PyTorch/JAX oracles across Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_120`), and DGX Spark (`sm_121`).
 
-> **Note:** Both the `vprot` CLI (`import vprot`) and legacy `cudesign` CLI (`import cudesign`) aliases are supported seamlessly. See [ROADMAP.md](ROADMAP.md) for the upcoming `v0.2` resident serving daemon (`vprot serve`), CUDA VMM memory pool, target prefix caching, and protein language model support, and [CONTRIBUTING.md](CONTRIBUTING.md) to get involved.
+> **Note:** Both the `vprot` CLI (`import vprot`) and legacy `cudesign` CLI (`import cudesign`) aliases are supported seamlessly. **`vProt v0.2.0`** ships resident multi-model GPU serving (`vprot serve`), CUDA VMM virtualized arenas (`csrc/common/vmm_arena.cuh`), LRU CUDA Graph pools, continuous length-bucketed batching, and the `VProtClient` Python SDK — see [docs/SERVING_ARCHITECTURE.md](docs/SERVING_ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Supported Engines (`v0.1.0`)
+## Supported Engines (`v0.2.0`)
 
-Every engine below is **GPU-verified, audited, Hub-integrated (`vprot run`), and shipping in the `v0.1.0` prebuilt release** with default `--fast` (Tensor Core) and opt-in `--exact` (strict IEEE FP32 lossless) modes:
+Every engine below is **GPU-verified, audited, Hub-integrated (`vprot run`), and servable via persistent VRAM daemons (`vprot serve`)** with default `--fast` (Tensor Core) and opt-in `--exact` (strict IEEE FP32 lossless) modes:
 
 | Engine | Upstream Reference | Scope | Status & Verified Highlights |
 |---|---|---|---|
@@ -87,6 +87,36 @@ vprot relax --pdb complex.pdb --out complex_relaxed.pdb --score --amber-de
 #   import vprot
 #   res = vprot.run("germinal-multi", out_dir="out_gmulti", targets=[...], framework=..., hotspots="A43,A98,A133")
 ```
+
+## Resident Multi-Model Serving (`vprot serve` & `VProtClient` — `v0.2.0`)
+
+Keep ProteinMPNN, AbMPNN, BoltzIF, Amber99SB relax, RFantibody, BoltzGen-1, RF2_Ab, Boltz-2, and AlphaFold2 resident in GPU VRAM behind a zero-dependency async HTTP/1.1 + SSE API backed by 2 MiB **CUDA VMM** virtualized arenas (`1,364 MiB` reclaimable physical scratch via `POST /v1/models/trim`), **LRU CUDA Graph Pools** (`15/15` cross-length RFdiff + `2/2` RF2 cache hits), and **continuous length-bucketed batching**:
+
+```bash
+# Start resident serving daemon with MPNN & Amber99SB relax preloaded
+vprot serve --host 127.0.0.1 --port 8000 \
+  --gpu-memory-utilization 0.85 \
+  --preload mpnn,relax \
+  --batch-wait-ms 15 --max-batch-size 16
+```
+
+```python
+from vprot import VProtClient
+
+with VProtClient("http://127.0.0.1:8000") as client:
+    # 13.5–18.2 ms warm GPU inverse folding (18×–26× faster than cold CLI subprocess)
+    mpnn = client.inverse_fold(pdb_path="vhh.pdb", model="mpnn", num_seqs=8, temp=0.1)
+    ab   = client.inverse_fold(pdbs=["wt.pdb", "mut.pdb"], model="abmpnn", binder_chain="B", design_positions="26-36")
+
+    # 93 ms warm Amber99SB GPU relaxation + PyRosetta-free biophysics (3.56× faster than cold CLI)
+    rel  = client.relax(pdb_path="complex.pdb", score=True)
+
+    # Streaming RFantibody / BoltzGen design over Server-Sent Events (SSE)
+    for ev in client.design_stream(engine="rfantibody", target="rsv.pdb", framework="vhh.pdb", design_loops="H1:7,H2:6,H3:10-14"):
+        print(ev["event"], ev["data"])
+```
+
+See [docs/SERVING_ARCHITECTURE.md](docs/SERVING_ARCHITECTURE.md) for the full API reference, VMM/GraphPool design, security flags (`--api-key`, `--allow-read-root`), and verified RTX PRO 6000 Blackwell benchmarks.
 
 ## Quick Start — Zero-DGL `RFantibody` & `ProteinMPNN`
 

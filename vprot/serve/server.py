@@ -1,0 +1,1092 @@
+"""Zero-dependency async HTTP/1.1 + SSE serving daemon for `vprot serve`."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import re
+import signal
+import tempfile
+import time
+import urllib.parse
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from cudesign import __version__
+from cudesign.runtime import detect_gpus
+from vprot.serve.batcher import (
+    DEFAULT_L_BUCKETS,
+    LengthBucketedBatcher,
+    estimate_pdb_length,
+    estimate_sequences_length,
+)
+from vprot.serve.vram_manager import ModelPool, VramBudgetError, resolve_model_name
+from vprot.serve.workers import WorkerError, build_default_worker_factory
+
+_MAX_HEADER_BYTES = 64 * 1024
+_MAX_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB for large multi-chain complexes
+_CONTENT_LEN_RE = re.compile(r"^[0-9]+$")
+_DRAIN_TIMEOUT_S = 30.0
+
+_STATUS_TEXT = {
+    200: "OK",
+    204: "No Content",
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    408: "Request Timeout",
+    413: "Payload Too Large",
+    422: "Unprocessable Entity",
+    500: "Internal Server Error",
+    501: "Not Implemented",
+    503: "Service Unavailable",
+}
+
+# Explicit allowlist of kwargs permitted to reach cudesign.hub.run() via HTTP /v1/design
+_HUB_DESIGN_ALLOWED_KWARGS: frozenset[str] = frozenset(
+    {
+        "target",
+        "targets",
+        "framework",
+        "design_loops",
+        "hotspots",
+        "forced_lengths",
+        "num_designs",
+        "seqs_per_design",
+        "steps",
+        "recycles",
+        "temp",
+        "seed",
+        "preset",
+        "target_chain",
+        "framework_chain",
+        "binder_chain",
+        "cdr_lengths",
+        "fw_lengths",
+        "logits_steps",
+        "softmax_steps",
+        "search_steps",
+        "ablm_model",
+        "grad_merge_method",
+        "multi_grad_merge_method",
+        "max_mpnn_sequences",
+        "refold_backend",
+        "relax",
+        "n_relax",
+        "compute_amber_dE",
+        "batch_size",
+        "greedy",
+        "refold",
+        "refold_seeds",
+        "M",
+        "N",
+        "S_msa",
+        "fixture",
+        "yaml_path",
+        "settings",
+    }
+)
+
+
+def _reject_nan_constant(tok: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {tok!r}")
+
+
+def _escape_prom_label(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+@dataclass
+class ServeConfig:
+    host: str = "127.0.0.1"
+    port: int = 8000
+    gpu_memory_utilization: float = 0.85
+    vram_budget_mb: float | None = None
+    total_vram_mb: float | None = None
+    batch_wait_ms: float = 15.0
+    max_batch_size: int = 16
+    preload: list[str] = field(default_factory=list)
+    weights_dir: Path | None = None
+    precision: str = "fast"
+    work_root: Path | None = None
+    request_timeout_s: float = 600.0
+    api_key: str | None = None
+    allow_read_roots: list[Path] = field(default_factory=list)
+    allow_write_roots: list[Path] = field(default_factory=list)
+    cors_allow_origin: str | None = None
+    max_connections: int = 128
+
+
+def _build_openapi_spec() -> dict[str, Any]:
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "vProt Serving API",
+            "version": __version__,
+            "description": "High-throughput resident GPU inference & design server for protein foundation models.",
+        },
+        "paths": {
+            "/health": {"get": {"summary": "Liveness, GPU VRAM, resident models, and batcher stats"}},
+            "/metrics": {"get": {"summary": "Prometheus text telemetry"}},
+            "/v1/models": {"get": {"summary": "List available and resident models"}},
+            "/v1/models/{model}/load": {"post": {"summary": "Preload a resident GPU model daemon"}},
+            "/v1/models/{model}/unload": {"post": {"summary": "Unload a resident GPU model daemon"}},
+            "/v1/models/trim": {"post": {"summary": "Trim VMM physical scratch pages across idle daemons"}},
+            "/v1/relax": {"post": {"summary": "Native CUDA Amber99SB GPU relaxation + optional interface scoring"}},
+            "/v1/inverse-fold": {"post": {"summary": "ProteinMPNN / SolubleMPNN / AbMPNN / BoltzIF inverse folding"}},
+            "/v1/fold": {"post": {"summary": "Structure prediction via resident RF2_Ab, Boltz-2, or AlphaFold2"}},
+            "/v1/design": {"post": {"summary": "Binder design via RFantibody, BoltzGen, BindCraft2, Germinal, or Germinal-multi"}},
+        },
+    }
+
+
+class _PathPolicyError(PermissionError):
+    """Raised when a client-supplied path violates configured filesystem containment roots."""
+
+
+class VProtServer:
+    """Async multi-model resident GPU inference server with length-bucketed batching and SSE."""
+
+    def __init__(
+        self,
+        config: ServeConfig | None = None,
+        *,
+        worker_factory: Callable[[str], Any] | None = None,
+    ) -> None:
+        self.config = config or ServeConfig()
+        factory = worker_factory or build_default_worker_factory(
+            weights_dir=self.config.weights_dir,
+            precision=self.config.precision,
+            work_root=self.config.work_root,
+        )
+        self.pool = ModelPool(
+            factory,
+            gpu_memory_utilization=self.config.gpu_memory_utilization,
+            total_vram_mb=self.config.total_vram_mb,
+            vram_budget_mb=self.config.vram_budget_mb,
+        )
+        self.batcher = LengthBucketedBatcher(
+            self._execute_batch,
+            batch_wait_ms=self.config.batch_wait_ms,
+            max_batch_size=self.config.max_batch_size,
+            buckets=DEFAULT_L_BUCKETS,
+        )
+        self._server: asyncio.AbstractServer | None = None
+        self._conn_sem = asyncio.Semaphore(max(1, int(self.config.max_connections)))
+        self._gpu_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self.bound_host: str = self.config.host
+        self.bound_port: int = self.config.port
+        self.started_at: float = 0.0
+        self._req_total: int = 0
+        self._err_total: int = 0
+        self._endpoint_counts: dict[str, int] = {}
+        self._endpoint_latency_ms: dict[str, float] = {}
+
+        self._read_roots = [Path(r).resolve() for r in self.config.allow_read_roots]
+        self._write_roots = [Path(r).resolve() for r in self.config.allow_write_roots]
+
+    def _validate_read_path(self, raw: str | Path, label: str) -> str:
+        s = str(raw)
+        if "\x00" in s:
+            raise ValueError(f"Invalid NUL byte in {label}")
+        if not self._read_roots:
+            return s
+        resolved = Path(s).resolve()
+        for root in self._read_roots:
+            try:
+                resolved.relative_to(root)
+                return str(resolved)
+            except ValueError:
+                continue
+        raise _PathPolicyError(f"{label} {s!r} is outside allowed read roots")
+
+    def _validate_write_path(self, raw: str | Path, label: str) -> str:
+        s = str(raw)
+        if "\x00" in s:
+            raise ValueError(f"Invalid NUL byte in {label}")
+        if not self._write_roots:
+            return s
+        resolved = Path(s).resolve()
+        for root in self._write_roots:
+            try:
+                resolved.relative_to(root)
+                return str(resolved)
+            except ValueError:
+                continue
+        raise _PathPolicyError(f"{label} {s!r} is outside allowed write roots")
+
+    async def start(self) -> None:
+        self.started_at = time.time()
+        try:
+            for m in self.config.preload:
+                m_clean = m.strip()
+                if m_clean:
+                    await self.pool.load(m_clean)
+
+            self._server = await asyncio.start_server(
+                self._handle_connection,
+                host=self.config.host,
+                port=self.config.port,
+            )
+            socks = self._server.sockets
+            if socks:
+                addr = socks[0].getsockname()
+                self.bound_host = str(addr[0])
+                self.bound_port = int(addr[1])
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        await self.batcher.shutdown()
+        await self.pool.shutdown_all()
+
+    async def serve_forever(self) -> None:
+        await self.start()
+        assert self._server is not None
+        stop_ev = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_ev.set)
+            except NotImplementedError:
+                pass
+        print(
+            f"[vprot serve] Listening on http://{self.bound_host}:{self.bound_port} "
+            f"(budget={self.pool.vram_budget_mb:.0f}/{self.pool.total_vram_mb:.0f} MiB, "
+            f"batch_wait={self.config.batch_wait_ms:.0f}ms, max_batch={self.config.max_batch_size})",
+            flush=True,
+        )
+        try:
+            await stop_ev.wait()
+        finally:
+            await self.stop()
+
+    async def _execute_batch(
+        self,
+        model_name: str,
+        op: str,
+        l_bucket: int,
+        payloads: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Dispatch a coalesced `(model, op, L_bucket)` batch onto a resident GPU daemon."""
+        canonical, worker, gen = await self.pool.acquire(model_name)
+        try:
+            if len(payloads) > 1 and canonical in ("mpnn", "solublempnn", "abmpnn") and op == "design":
+                batch_req = {"op": "design_batch", "items": payloads}
+                resp = await worker.call(batch_req, timeout_s=self.config.request_timeout_s)
+                results = resp.get("results")
+                if not isinstance(results, list) or len(results) != len(payloads):
+                    raise WorkerError(f"Malformed design_batch reply from {canonical}")
+                for r in results:
+                    r.setdefault("model", canonical)
+                    r.setdefault("l_bucket", l_bucket)
+                    r.setdefault("coalesced_batch_size", len(payloads))
+                return results
+
+            out: list[dict[str, Any]] = []
+            for p in payloads:
+                req = dict(p)
+                req.setdefault("op", op)
+                r = await worker.call(req, timeout_s=self.config.request_timeout_s)
+                r.setdefault("model", canonical)
+                r.setdefault("l_bucket", l_bucket)
+                r.setdefault("coalesced_batch_size", len(payloads))
+                out.append(r)
+            return out
+        finally:
+            await self.pool.release(canonical, generation=gen, count_request=True)
+
+    # ------------------------------------------------------------------
+    # Endpoint handlers
+    # ------------------------------------------------------------------
+    async def handle_relax(self, body: dict[str, Any]) -> dict[str, Any]:
+        pdb_text = body.get("pdb")
+        pdb_path = body.get("pdb_path")
+        if not pdb_text and not pdb_path:
+            raise ValueError("POST /v1/relax requires 'pdb' (inline text) or 'pdb_path'")
+        if pdb_path:
+            pdb_path = self._validate_read_path(pdb_path, "pdb_path")
+
+        out_path = body.get("out_path")
+        if out_path:
+            out_path = self._validate_write_path(out_path, "out_path")
+
+        n_relax = int(body.get("n_relax", 1))
+        if n_relax < 1 or n_relax > 16:
+            raise ValueError("n_relax must be in [1, 16]")
+        base_seed = int(body.get("seed", 0))
+        want_score = bool(body.get("score", False))
+        # Ensure relaxed PDB is returned whenever needed for multi-run out_path write or scoring
+        need_inline_pdb = bool(body.get("return_pdb", want_score or not out_path))
+        if (n_relax > 1 and out_path) or (want_score and not out_path):
+            need_inline_pdb = True
+
+        length = await asyncio.to_thread(estimate_pdb_length, pdb_text=pdb_text, pdb_path=pdb_path)
+
+        best_resp: dict[str, Any] | None = None
+        for r_idx in range(n_relax):
+            req: dict[str, Any] = {
+                "op": "relax",
+                "seed": base_seed + r_idx,
+                "max_outer": int(body.get("max_outer", 3)),
+                "max_iterations": int(body.get("max_iterations", 0)),
+                "tolerance": float(body.get("tolerance", 9.99976)),
+                "return_pdb": need_inline_pdb,
+            }
+            if pdb_text:
+                req["pdb"] = str(pdb_text)
+            else:
+                req["pdb_path"] = str(pdb_path)
+            if out_path and n_relax == 1:
+                req["out_path"] = str(out_path)
+            resp = await self.batcher.submit("relax", "relax", req, length=length, coalesce=False)
+            if best_resp is None or float(resp.get("final_energy", 1e30)) < float(best_resp.get("final_energy", 1e30)):
+                best_resp = resp
+
+        assert best_resp is not None
+        if out_path and n_relax > 1:
+            if not best_resp.get("relaxed_pdb"):
+                raise RuntimeError("Internal error: missing relaxed_pdb for multi-run out_path write")
+            await asyncio.to_thread(Path(out_path).write_text, str(best_resp["relaxed_pdb"]), encoding="utf-8")
+            best_resp["out_path"] = str(out_path)
+
+        if want_score:
+            from cudesign.relax.biophysics import score_interface_pyrosetta_free
+
+            target_chain = str(body.get("target_chain", "A"))
+            binder_chain = str(body.get("binder_chain", "B"))
+            if out_path and Path(out_path).is_file():
+                score_pdb_path = Path(out_path)
+                cleanup = False
+            else:
+                wroot = self.config.work_root or (Path.cwd() / "tmp" / "vprot_serve")
+
+                def _write_tmp(txt: str) -> Path:
+                    wroot.mkdir(parents=True, exist_ok=True)
+                    tf = tempfile.NamedTemporaryFile(
+                        mode="w", suffix=".pdb", dir=str(wroot), delete=False, encoding="utf-8"
+                    )
+                    tf.write(txt)
+                    tf.close()
+                    return Path(tf.name)
+
+                score_pdb_path = await asyncio.to_thread(_write_tmp, str(best_resp.get("relaxed_pdb", "")))
+                cleanup = True
+            try:
+                scores = await asyncio.to_thread(
+                    score_interface_pyrosetta_free,
+                    score_pdb_path,
+                    target_chain=target_chain,
+                    binder_chain=binder_chain,
+                    relax=False,
+                    compute_amber_dE=bool(body.get("amber_de", False)),
+                )
+                best_resp["biophysics"] = scores
+            finally:
+                if cleanup:
+                    score_pdb_path.unlink(missing_ok=True)
+
+        return best_resp
+
+    async def handle_inverse_fold(self, body: dict[str, Any]) -> dict[str, Any]:
+        model_raw = str(body.get("model", "mpnn"))
+        canonical = resolve_model_name(model_raw)
+        if canonical not in ("mpnn", "solublempnn", "abmpnn", "boltzif"):
+            raise ValueError(f"Unsupported inverse-fold model: {model_raw!r}")
+
+        num_seqs = int(body.get("num_seqs", body.get("B", 1)))
+        if num_seqs < 1 or num_seqs > 512:
+            raise ValueError("num_seqs must be in [1, 512]")
+
+        if canonical == "boltzif":
+            fixture_dir = body.get("fixture_dir")
+            M = int(body.get("M", 0))
+            N = int(body.get("N", 0))
+            if not fixture_dir or M <= 0 or N <= 0:
+                raise ValueError("boltzif inverse-fold requires fixture_dir, M > 0, and N > 0")
+            fixture_dir = self._validate_read_path(fixture_dir, "fixture_dir")
+            req = {
+                "op": "ifold",
+                "fixture_dir": fixture_dir,
+                "M": M,
+                "N": N,
+                "num_seqs": num_seqs,
+                "temp": float(body.get("temp", 0.1)),
+                "greedy": bool(body.get("greedy", False)),
+                "seed": int(body.get("seed", 42)),
+            }
+            return await self.batcher.submit("boltzif", "ifold", req, length=N, coalesce=False)
+
+        if body.get("pdbs"):
+            pdbs = body["pdbs"]
+            if not isinstance(pdbs, list) or not pdbs or len(pdbs) > 32:
+                raise ValueError("multistate inverse-fold requires 'pdbs' list with 1..32 entries")
+            validated_pdbs: list[str] = []
+            for p in pdbs:
+                ps = str(p)
+                if "\n" not in ps:
+                    ps = self._validate_read_path(ps, "pdbs[]")
+                validated_pdbs.append(ps)
+            first = validated_pdbs[0]
+            length = await asyncio.to_thread(
+                estimate_pdb_length,
+                pdb_text=first if "\n" in first else None,
+                pdb_path=None if "\n" in first else first,
+            )
+            req = {
+                "op": "multistate",
+                "pdbs": validated_pdbs,
+                "design_positions": str(body.get("design_positions", "")),
+                "binder_chain": str(body.get("binder_chain", "B")),
+                "num_seqs": num_seqs,
+                "temp": float(body.get("temp", 0.1)),
+                "omit": str(body.get("omit", "CX")),
+                "seed": int(body.get("seed", 42)),
+                "greedy": bool(body.get("greedy", False)),
+            }
+            if body.get("state_weights"):
+                req["state_weights"] = [float(x) for x in body["state_weights"]]
+            return await self.batcher.submit(canonical, "multistate", req, length=length, coalesce=False)
+
+        pdb_text = body.get("pdb")
+        pdb_path = body.get("pdb_path")
+        if not pdb_text and not pdb_path:
+            raise ValueError("POST /v1/inverse-fold requires 'pdb', 'pdb_path', or 'pdbs'")
+        if pdb_path:
+            pdb_path = self._validate_read_path(pdb_path, "pdb_path")
+        length = await asyncio.to_thread(estimate_pdb_length, pdb_text=pdb_text, pdb_path=pdb_path)
+        req = {
+            "op": "design",
+            "num_seqs": num_seqs,
+            "temp": float(body.get("temp", 0.1)),
+            "omit": str(body.get("omit", "CX")),
+            "seed": int(body.get("seed", 42)),
+        }
+        if "greedy" in body:
+            req["greedy"] = bool(body["greedy"])
+        if pdb_text:
+            req["pdb"] = str(pdb_text)
+        else:
+            req["pdb_path"] = str(pdb_path)
+        for opt_key in ("loops", "chains_to_design", "design_positions", "binder_chain"):
+            if body.get(opt_key):
+                req[opt_key] = str(body[opt_key])
+        return await self.batcher.submit(canonical, "design", req, length=length, coalesce=True)
+
+    async def handle_fold(self, body: dict[str, Any]) -> dict[str, Any]:
+        model_raw = str(body.get("model", "boltz2"))
+        canonical = resolve_model_name(model_raw)
+        if canonical == "rf2":
+            pdb_text = body.get("pdb")
+            pdb_path = body.get("pdb_path")
+            if not pdb_text and not pdb_path:
+                raise ValueError("RF2_Ab fold requires 'pdb' or 'pdb_path' (HLT antibody-antigen complex)")
+            if pdb_path:
+                pdb_path = self._validate_read_path(pdb_path, "pdb_path")
+            out_pdb = body.get("out_pdb")
+            if out_pdb:
+                out_pdb = self._validate_write_path(out_pdb, "out_pdb")
+            recycles = int(body.get("recycles", 10))
+            if recycles < 0 or recycles > 50:
+                raise ValueError("recycles must be in [0, 50]")
+            length = await asyncio.to_thread(estimate_pdb_length, pdb_text=pdb_text, pdb_path=pdb_path)
+            req: dict[str, Any] = {
+                "op": "rf2",
+                "recycles": recycles,
+                "seed": int(body.get("seed", 42)),
+                "use_cuda_graph": bool(body.get("use_cuda_graph", True)),
+                "return_pdb": bool(body.get("return_pdb", not out_pdb)),
+            }
+            if pdb_text:
+                req["pdb"] = str(pdb_text)
+            else:
+                req["pdb_path"] = str(pdb_path)
+            if out_pdb:
+                req["out_pdb"] = out_pdb
+            return await self.batcher.submit("rf2", "rf2", req, length=length, coalesce=False)
+
+        if canonical in ("boltz2", "af2"):
+            seqs = body.get("sequences") or body.get("chains")
+            if not seqs or not isinstance(seqs, list):
+                raise ValueError(f"POST /v1/fold with model='{canonical}' requires a non-empty 'sequences' list")
+            out_path = body.get("out_path")
+            if out_path:
+                out_path = self._validate_write_path(out_path, "out_path")
+            length = estimate_sequences_length(seqs)
+            req = {
+                "op": "fold",
+                "sequences": seqs,
+                "name": body.get("name"),
+                "seed": int(body.get("seed", 42)),
+                "recycles": int(body.get("recycles", 3)),
+                "samples": int(body.get("samples", 1)),
+                "steps": int(body.get("steps", 200)),
+                "return_structure": body.get("return_structure", not out_path),
+            }
+            if out_path:
+                req["out_path"] = out_path
+            if body.get("seeds"):
+                req["seeds"] = [int(s) for s in body["seeds"]]
+            if body.get("checkpoint"):
+                req["checkpoint"] = str(body["checkpoint"])
+            return await self.batcher.submit(canonical, "fold", req, length=length, coalesce=False)
+
+        raise ValueError(f"Model {model_raw!r} does not support /v1/fold (use rf2, boltz2, or af2)")
+
+    async def handle_design(self, body: dict[str, Any]) -> dict[str, Any]:
+        engine_raw = str(body.get("engine", body.get("model", "rfantibody"))).strip().lower()
+        if engine_raw in ("rfantibody", "rfab"):
+            target = body.get("target")
+            framework = body.get("framework")
+            design_loops = body.get("design_loops")
+            if not target or not framework or not design_loops:
+                raise ValueError("RFantibody design requires 'target', 'framework', and 'design_loops'")
+            target = self._validate_read_path(target, "target")
+            framework = self._validate_read_path(framework, "framework")
+            out_quiver = body.get("out_quiver", "")
+            if out_quiver:
+                out_quiver = self._validate_write_path(out_quiver, "out_quiver")
+
+            num_designs = int(body.get("num_designs", 1))
+            seqs_per_design = int(body.get("seqs_per_design", 1))
+            steps = int(body.get("steps", 50))
+            recycles = int(body.get("recycles", 10))
+            if not (1 <= num_designs <= 256):
+                raise ValueError("num_designs must be in [1, 256]")
+            if not (1 <= seqs_per_design <= 64):
+                raise ValueError("seqs_per_design must be in [1, 64]")
+            if not (15 <= steps <= 200):
+                raise ValueError("RFantibody steps must be in [15, 200]")
+            if not (0 <= recycles <= 50):
+                raise ValueError("recycles must be in [0, 50]")
+
+            l_t = await asyncio.to_thread(estimate_pdb_length, pdb_path=target)
+            l_f = await asyncio.to_thread(estimate_pdb_length, pdb_path=framework)
+            req: dict[str, Any] = {
+                "op": "design",
+                "target": target,
+                "framework": framework,
+                "design_loops": str(design_loops),
+                "hotspots": str(body.get("hotspots", "")),
+                "forced_lengths": str(body.get("forced_lengths", "")),
+                "out_quiver": out_quiver,
+                "omit": str(body.get("omit", "CX")),
+                "num_designs": num_designs,
+                "seqs_per_design": seqs_per_design,
+                "steps": steps,
+                "recycles": recycles,
+                "temp": float(body.get("temp", 1e-6)),
+                "seed": int(body.get("seed", 42)),
+                "use_cuda_graph": bool(body.get("use_cuda_graph", True)),
+            }
+            return await self.batcher.submit("rfab", "design", req, length=l_t + l_f, coalesce=False)
+
+        if engine_raw in ("boltzgen", "bg", "boltzgen-1") and body.get("fixture_dir"):
+            fixture_dir = self._validate_read_path(body["fixture_dir"], "fixture_dir")
+            out_dir = body.get("out_dir", "")
+            if out_dir:
+                out_dir = self._validate_write_path(out_dir, "out_dir")
+            N = int(body.get("N", 0))
+            M = int(body.get("M", 0))
+            if M <= 0 or N <= 0:
+                raise ValueError("Resident BoltzGen design requires M > 0 and N > 0 alongside fixture_dir")
+            num_designs = int(body.get("num_designs", 1))
+            batch_size = int(body.get("batch_size", min(max(1, num_designs), 4)))
+            steps = int(body.get("steps", 50))
+            recycles = int(body.get("recycles", 3))
+            seqs_per_design = int(body.get("seqs_per_design", 2))
+            if not (1 <= num_designs <= 256):
+                raise ValueError("num_designs must be in [1, 256]")
+            if not (1 <= batch_size <= 64):
+                raise ValueError("batch_size must be in [1, 64]")
+            if not (1 <= steps <= 1000):
+                raise ValueError("steps must be in [1, 1000]")
+            if not (0 <= recycles <= 20):
+                raise ValueError("recycles must be in [0, 20]")
+            if not (0 <= seqs_per_design <= 64):
+                raise ValueError("seqs_per_design must be in [0, 64]")
+            req = {
+                "op": "design",
+                "fixture_dir": fixture_dir,
+                "out_dir": out_dir,
+                "M": M,
+                "N": N,
+                "S": int(body.get("S", 1)),
+                "recycles": recycles,
+                "steps": steps,
+                "num_designs": num_designs,
+                "batch_size": batch_size,
+                "seqs_per_design": seqs_per_design,
+                "temp": float(body.get("temp", 0.1)),
+                "greedy": bool(body.get("greedy", False)),
+                "seed": int(body.get("seed", 42)),
+                "use_cuda_graph": bool(body.get("use_cuda_graph", True)),
+            }
+            return await self.batcher.submit("boltzgen", "design", req, length=N, coalesce=False)
+
+        # Fallback to unified hub runner with strict kwargs allowlist (no CLI flag/weight injection!)
+        from cudesign.hub import normalize_engine_name, run as hub_run
+
+        canonical_eng = normalize_engine_name(engine_raw)
+        out_dir_raw = body.get("out_dir")
+        if out_dir_raw:
+            out_dir = Path(self._validate_write_path(out_dir_raw, "out_dir"))
+        else:
+            wroot = self.config.work_root or (Path.cwd() / "tmp" / "vprot_serve" / "designs")
+            wroot.mkdir(parents=True, exist_ok=True)
+            out_dir = wroot / f"{canonical_eng}_{uuid.uuid4().hex[:8]}"
+
+        kwargs: dict[str, Any] = {}
+        for k, v in body.items():
+            if k in _HUB_DESIGN_ALLOWED_KWARGS:
+                if k in ("target", "framework", "fixture", "yaml_path", "settings") and v:
+                    v = self._validate_read_path(v, k)
+                elif k == "targets" and isinstance(v, list):
+                    v = [self._validate_read_path(x, "targets[]") for x in v]
+                kwargs[k] = v
+
+        # Trim idle VMM pages before running an out-of-pool hub design job
+        await self.pool.trim_idle_vmm()
+        res = await asyncio.to_thread(
+            hub_run,
+            canonical_eng,
+            out_dir=out_dir,
+            precision=str(body.get("precision", self.config.precision)),
+            weights_dir=self.config.weights_dir,
+            **kwargs,
+        )
+        return {"ok": res.exit_code == 0, **res.to_dict()}
+
+    async def _get_gpus_cached(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        ts, cached = self._gpu_cache
+        if now - ts < 5.0 and ts > 0:
+            return cached
+        try:
+            gpus = await asyncio.wait_for(asyncio.to_thread(detect_gpus), timeout=5.0)
+            data = [
+                {
+                    "index": i,
+                    "name": g.name,
+                    "compute_cap": g.compute_cap,
+                    "memory_mib": g.memory_mib,
+                    "driver_version": g.driver_version,
+                }
+                for i, g in enumerate(gpus)
+            ]
+        except Exception:
+            data = cached
+        self._gpu_cache = (now, data)
+        return data
+
+    async def health_payload_async(self) -> dict[str, Any]:
+        gpus = await self._get_gpus_cached()
+        pool_snap = self.pool.status_snapshot()
+        return {
+            "status": "ok",
+            "version": __version__,
+            "uptime_sec": round(max(0.0, time.time() - self.started_at), 2) if self.started_at else 0.0,
+            "gpus": gpus,
+            "vram": {
+                "total_mb": pool_snap["total_vram_mb"],
+                "budget_mb": pool_snap["vram_budget_mb"],
+                "allocated_mb": pool_snap["allocated_vram_mb"],
+                "available_mb": pool_snap["available_budget_mb"],
+                "utilization_cap": pool_snap["gpu_memory_utilization"],
+                "evictions": pool_snap["evictions"],
+                "vmm_trims": pool_snap["vmm_trims"],
+                "vmm_reclaimed_mb": pool_snap["vmm_reclaimed_mb"],
+            },
+            "loaded_models": pool_snap["loaded_models"],
+            "batcher": self.batcher.stats(),
+            "requests_total": self._req_total,
+            "errors_total": self._err_total,
+        }
+
+    def prometheus_metrics(self) -> str:
+        snap = self.pool.status_snapshot()
+        bstats = self.batcher.stats()
+        lines = [
+            "# HELP vprot_requests_total Total HTTP requests handled",
+            "# TYPE vprot_requests_total counter",
+            f"vprot_requests_total {self._req_total}",
+            "# HELP vprot_errors_total Total HTTP errors",
+            "# TYPE vprot_errors_total counter",
+            f"vprot_errors_total {self._err_total}",
+            "# HELP vprot_vram_budget_mb Configured GPU VRAM budget in MiB",
+            "# TYPE vprot_vram_budget_mb gauge",
+            f"vprot_vram_budget_mb {snap['vram_budget_mb']}",
+            "# HELP vprot_vram_allocated_mb Estimated/measured resident VRAM in MiB",
+            "# TYPE vprot_vram_allocated_mb gauge",
+            f"vprot_vram_allocated_mb {snap['allocated_vram_mb']}",
+            "# HELP vprot_lru_evictions_total Total resident model LRU evictions",
+            "# TYPE vprot_lru_evictions_total counter",
+            f"vprot_lru_evictions_total {snap['evictions']}",
+            "# HELP vprot_vmm_trims_total Total VMM physical page trim operations",
+            "# TYPE vprot_vmm_trims_total counter",
+            f"vprot_vmm_trims_total {snap['vmm_trims']}",
+            "# HELP vprot_vmm_reclaimed_mb_total Cumulative VMM physical MiB reclaimed",
+            "# TYPE vprot_vmm_reclaimed_mb_total counter",
+            f"vprot_vmm_reclaimed_mb_total {snap['vmm_reclaimed_mb']}",
+            "# HELP vprot_batcher_batches_total Batches dispatched by LengthBucketedBatcher",
+            "# TYPE vprot_batcher_batches_total counter",
+            f"vprot_batcher_batches_total {bstats['batches_dispatched']}",
+            "# HELP vprot_batcher_coalesced_requests_total Requests coalesced into multi-item batches",
+            "# TYPE vprot_batcher_coalesced_requests_total counter",
+            f"vprot_batcher_coalesced_requests_total {bstats['coalesced_requests']}",
+        ]
+        for ep, cnt in sorted(self._endpoint_counts.items()):
+            safe_ep = _escape_prom_label(ep)
+            lines.append(f'vprot_endpoint_requests_total{{endpoint="{safe_ep}"}} {cnt}')
+            lines.append(
+                f'vprot_endpoint_latency_ms_sum{{endpoint="{safe_ep}"}} {self._endpoint_latency_ms.get(ep, 0.0):.2f}'
+            )
+        return "\n".join(lines) + "\n"
+
+    # ------------------------------------------------------------------
+    # Raw asyncio HTTP/1.1 + SSE transport (zero third-party deps)
+    # ------------------------------------------------------------------
+    def _cors_headers(self) -> list[str]:
+        if not self.config.cors_allow_origin:
+            return []
+        return [
+            f"Access-Control-Allow-Origin: {self.config.cors_allow_origin}",
+            "Access-Control-Allow-Headers: Content-Type, Accept, Authorization",
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS",
+        ]
+
+    async def _drain_bounded(self, writer: asyncio.StreamWriter) -> None:
+        await asyncio.wait_for(writer.drain(), timeout=_DRAIN_TIMEOUT_S)
+
+    async def _send_response(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        body_bytes: bytes,
+        *,
+        content_type: str = "application/json; charset=utf-8",
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        reason = _STATUS_TEXT.get(status, "OK")
+        hdrs = [
+            f"HTTP/1.1 {status} {reason}",
+            f"Content-Type: {content_type}",
+            f"Content-Length: {len(body_bytes)}",
+            "Connection: close",
+            *self._cors_headers(),
+        ]
+        if extra_headers:
+            for k, v in extra_headers.items():
+                hdrs.append(f"{k}: {v}")
+        raw = ("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii") + body_bytes
+        writer.write(raw)
+        await self._drain_bounded(writer)
+
+    async def _send_json(self, writer: asyncio.StreamWriter, status: int, data: Any) -> None:
+        payload = (json.dumps(data, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            await self._send_response(writer, status, payload)
+        except Exception:
+            pass
+
+    async def _send_sse_headers(self, writer: asyncio.StreamWriter) -> None:
+        hdrs = [
+            "HTTP/1.1 200 OK",
+            "Content-Type: text/event-stream; charset=utf-8",
+            "Cache-Control: no-cache",
+            "Connection: close",
+            "X-Accel-Buffering: no",
+            *self._cors_headers(),
+        ]
+        writer.write(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii"))
+        await self._drain_bounded(writer)
+
+    async def _write_sse_event(self, writer: asyncio.StreamWriter, event: str, data: Any) -> None:
+        chunk = f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode("utf-8")
+        writer.write(chunk)
+        await self._drain_bounded(writer)
+
+    def _canonical_route_label(self, path: str) -> str:
+        if path in (
+            "/health",
+            "/metrics",
+            "/openapi.json",
+            "/v1/models",
+            "/v1/models/trim",
+            "/v1/relax",
+            "/v1/inverse-fold",
+            "/v1/fold",
+            "/v1/design",
+        ):
+            return path
+        if path.startswith("/v1/models/") and path.endswith("/load"):
+            return "/v1/models/{model}/load"
+        if path.startswith("/v1/models/") and path.endswith("/unload"):
+            return "/v1/models/{model}/unload"
+        return "other"
+
+    def _check_auth(self, headers: dict[str, str], path: str) -> bool:
+        if not self.config.api_key:
+            return True
+        if path == "/health":
+            return True
+        auth = headers.get("authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        token = auth[len("Bearer ") :].strip()
+        return hmac.compare_digest(token, self.config.api_key)
+
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        async with self._conn_sem:
+            await self._handle_connection_inner(reader, writer)
+
+    async def _handle_connection_inner(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        t0 = time.monotonic()
+        route_label = ""
+        sse_started = False
+        try:
+            try:
+                raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=30.0)
+            except asyncio.TimeoutError:
+                self._err_total += 1
+                await self._send_json(writer, 408, {"error": "Timed out reading HTTP headers"})
+                return
+
+            if len(raw_hdr) > _MAX_HEADER_BYTES:
+                self._err_total += 1
+                await self._send_json(writer, 413, {"error": "Headers too large"})
+                return
+
+            header_text = raw_hdr.decode("iso-8859-1")
+            lines = header_text.split("\r\n")
+            if not lines or not lines[0]:
+                self._err_total += 1
+                await self._send_json(writer, 400, {"error": "Empty request line"})
+                return
+            parts = lines[0].split(" ")
+            if len(parts) < 2:
+                self._err_total += 1
+                await self._send_json(writer, 400, {"error": "Malformed HTTP request line"})
+                return
+            method = parts[0].upper()
+            parsed = urllib.parse.urlsplit(parts[1])
+            path = parsed.path
+
+            headers: dict[str, str] = {}
+            content_len_values: list[str] = []
+            for ln in lines[1:]:
+                if not ln:
+                    continue
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    kl = k.strip().lower()
+                    vl = v.strip()
+                    if kl == "content-length":
+                        content_len_values.append(vl)
+                    headers[kl] = vl
+
+            if method == "OPTIONS":
+                await self._send_response(writer, 204, b"", content_type="text/plain")
+                return
+
+            if "transfer-encoding" in headers:
+                self._err_total += 1
+                await self._send_json(
+                    writer,
+                    501,
+                    {"error": "Transfer-Encoding (chunked) is not supported; send explicit Content-Length"},
+                )
+                return
+
+            content_len = 0
+            if content_len_values:
+                if len(set(content_len_values)) > 1:
+                    self._err_total += 1
+                    await self._send_json(writer, 400, {"error": "Conflicting duplicate Content-Length headers"})
+                    return
+                cl_str = content_len_values[0]
+                if not _CONTENT_LEN_RE.match(cl_str):
+                    self._err_total += 1
+                    await self._send_json(writer, 400, {"error": f"Invalid Content-Length: {cl_str!r}"})
+                    return
+                content_len = int(cl_str)
+                if content_len > _MAX_BODY_BYTES:
+                    self._err_total += 1
+                    await self._send_json(writer, 413, {"error": f"Payload exceeds {_MAX_BODY_BYTES} bytes"})
+                    return
+
+            if not self._check_auth(headers, path):
+                self._err_total += 1
+                await self._send_json(writer, 401, {"error": "Unauthorized: missing or invalid Bearer token"})
+                return
+
+            raw_body = b""
+            if content_len > 0:
+                try:
+                    raw_body = await asyncio.wait_for(reader.readexactly(content_len), timeout=60.0)
+                except asyncio.TimeoutError:
+                    self._err_total += 1
+                    await self._send_json(writer, 408, {"error": "Timed out reading HTTP request body"})
+                    return
+
+            route_label = self._canonical_route_label(path)
+            self._req_total += 1
+            self._endpoint_counts[route_label] = self._endpoint_counts.get(route_label, 0) + 1
+
+            # GET routes
+            if method == "GET" and path == "/health":
+                await self._send_json(writer, 200, await self.health_payload_async())
+                return
+            if method == "GET" and path == "/v1/models":
+                snap = self.pool.status_snapshot()
+                await self._send_json(writer, 200, {"object": "list", "data": snap["models"], "vram": snap})
+                return
+            if method == "GET" and path == "/metrics":
+                await self._send_response(
+                    writer,
+                    200,
+                    self.prometheus_metrics().encode("utf-8"),
+                    content_type="text/plain; version=0.0.4; charset=utf-8",
+                )
+                return
+            if method == "GET" and path == "/openapi.json":
+                await self._send_json(writer, 200, _build_openapi_spec())
+                return
+
+            if method != "POST":
+                self._err_total += 1
+                await self._send_json(writer, 405, {"error": f"Method {method} not allowed for {path}"})
+                return
+
+            body: dict[str, Any] = {}
+            if raw_body:
+                try:
+                    parsed_body = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_nan_constant)
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                    self._err_total += 1
+                    await self._send_json(writer, 400, {"error": f"Invalid JSON body: {exc}"})
+                    return
+                if not isinstance(parsed_body, dict):
+                    self._err_total += 1
+                    await self._send_json(writer, 400, {"error": "Request body must be a JSON object"})
+                    return
+                body = parsed_body
+
+            if path == "/v1/models/trim":
+                reclaimed = await self.pool.trim_idle_vmm()
+                await self._send_json(writer, 200, {"ok": True, "reclaimed_mb": round(reclaimed, 2)})
+                return
+
+            if path.startswith("/v1/models/") and path.endswith("/load"):
+                mname = path[len("/v1/models/") : -len("/load")].strip("/")
+                res = await self.pool.load(mname)
+                await self._send_json(writer, 200, {"ok": True, **res})
+                return
+
+            if path.startswith("/v1/models/") and path.endswith("/unload"):
+                mname = path[len("/v1/models/") : -len("/unload")].strip("/")
+                res = await self.pool.unload(mname, force=bool(body.get("force", False)))
+                await self._send_json(writer, 200, {"ok": True, **res})
+                return
+
+            route_map = {
+                "/v1/relax": self.handle_relax,
+                "/v1/inverse-fold": self.handle_inverse_fold,
+                "/v1/fold": self.handle_fold,
+                "/v1/design": self.handle_design,
+            }
+            handler = route_map.get(path)
+            if handler is None:
+                self._err_total += 1
+                await self._send_json(writer, 404, {"error": f"Unknown endpoint: {path}"})
+                return
+
+            want_stream = bool(body.get("stream", False)) or ("text/event-stream" in headers.get("accept", ""))
+            req_id = f"req_{uuid.uuid4().hex[:12]}"
+
+            if want_stream:
+                sse_started = True
+                await self._send_sse_headers(writer)
+                await self._write_sse_event(
+                    writer,
+                    "started",
+                    {
+                        "request_id": req_id,
+                        "endpoint": path,
+                        "model": body.get("model") or body.get("engine") or path.split("/")[-1],
+                    },
+                )
+                try:
+                    result = await handler(body)
+                    await self._write_sse_event(writer, "result", result)
+                    await self._write_sse_event(
+                        writer,
+                        "done",
+                        {
+                            "request_id": req_id,
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                        },
+                    )
+                except Exception as exc:
+                    self._err_total += 1
+                    try:
+                        await self._write_sse_event(writer, "error", {"request_id": req_id, "error": str(exc)})
+                    except Exception:
+                        pass
+                return
+
+            result = await handler(body)
+            await self._send_json(writer, 200, result)
+
+        except asyncio.IncompleteReadError:
+            pass
+        except asyncio.LimitOverrunError:
+            self._err_total += 1
+            if not sse_started:
+                await self._send_json(writer, 413, {"error": "Request exceeds line buffer limit"})
+        except _PathPolicyError as exc:
+            self._err_total += 1
+            if not sse_started:
+                await self._send_json(writer, 403, {"error": str(exc)})
+        except VramBudgetError as exc:
+            self._err_total += 1
+            if not sse_started:
+                await self._send_json(writer, 503, {"error": str(exc), "code": "vram_budget_exhausted"})
+        except (ValueError, KeyError, TypeError) as exc:
+            self._err_total += 1
+            if not sse_started:
+                await self._send_json(writer, 400, {"error": str(exc)})
+        except FileNotFoundError as exc:
+            self._err_total += 1
+            if not sse_started:
+                await self._send_json(writer, 404, {"error": str(exc)})
+        except Exception as exc:
+            self._err_total += 1
+            if not sse_started:
+                await self._send_json(writer, 500, {"error": str(exc)})
+        finally:
+            if route_label:
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                self._endpoint_latency_ms[route_label] = self._endpoint_latency_ms.get(route_label, 0.0) + elapsed_ms
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass

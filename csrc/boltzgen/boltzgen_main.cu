@@ -1,5 +1,6 @@
 #include "boltzgen_engine.cuh"
 #include "boltzif_engine.cuh"
+#include "serve_ipc.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -61,13 +62,19 @@ template <typename T>
 std::vector<T> read_raw(const std::string& p) {
     std::ifstream f(p, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("Failed to open " + p);
-    size_t n = static_cast<size_t>(f.tellg());
+    std::streamoff pos = f.tellg();
+    if (pos < 0) throw std::runtime_error("Failed to determine file size: " + p);
+    size_t n = static_cast<size_t>(pos);
+    if (n > (1ULL << 30)) throw std::runtime_error("Input file exceeds 1 GiB limit: " + p);
     if (n % sizeof(T) != 0) {
         throw std::runtime_error("File size not divisible by element size: " + p);
     }
     f.seekg(0, std::ios::beg);
     std::vector<T> out(n / sizeof(T));
-    if (n > 0) f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(n));
+    if (n > 0) {
+        f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(n));
+        if (!f) throw std::runtime_error("Short read on " + p);
+    }
     return out;
 }
 
@@ -701,6 +708,248 @@ int run_all(int argc, char** argv) {
     return 0;
 }
 
+int run_serve(int argc, char** argv) {
+    using namespace cudesign::serve;
+    std::string weights, if_weights;
+    bool fast_mode = true;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--weights" && i + 1 < argc) weights = argv[++i];
+        else if (a == "--if-weights" && i + 1 < argc) if_weights = argv[++i];
+        else if (a == "--fast") fast_mode = true;
+        else if (a == "--exact") fast_mode = false;
+    }
+    if (weights.empty()) {
+        fprintf(stderr, "Usage: cudesign-boltzgen serve --weights <bg.cudw> [--if-weights <if.cudw>] [--fast|--exact]\n");
+        return 1;
+    }
+
+    BoltzGenEngine bg_engine;
+    bg_engine.load_weights(weights, BoltzGenConfig{}, fast_mode);
+    BoltzIFEngine bif_engine;
+    bool has_if = !if_weights.empty();
+    if (has_if) {
+        bif_engine.load_weights(if_weights);
+    }
+
+    auto vs = bg_engine.vmm_stats();
+    emit_ready_banner("boltzgen", vs.vmm_active, vs.physical_mapped_bytes / (1024.0 * 1024.0),
+                      std::string("\"has_boltzif\":") + (has_if ? "true" : "false") +
+                      ",\"mode\":" + json_escape(fast_mode ? "bf16-fast" : "fp32-exact"));
+
+    uint64_t req_count = 0;
+    std::string line;
+    bool overflow = false;
+    while (read_json_line(std::cin, line, overflow)) {
+        if (overflow) {
+            if (!emit_error_reply("", "Request line exceeds 64 MiB limit")) break;
+            continue;
+        }
+        if (line.empty()) continue;
+        std::string req_id;
+        try {
+            JsonValue req = parse_json(line);
+            req_id = req.get_id_string("id");
+            std::string op = req.get_string("op", "design");
+            if (op == "quit") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"event\":\"bye\"}";
+                emit_json_line(oss.str());
+                break;
+            }
+            if (op == "ping") {
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                auto s = bg_engine.vmm_stats();
+                auto dgs = bg_engine.diff_graph_stats();
+                auto pgs = bg_engine.pf_graph_stats();
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"model\":\"boltzgen\",\"requests\":" << req_count
+                    << ",\"has_boltzif\":" << (has_if ? "true" : "false")
+                    << ",\"vmm_active\":" << (s.vmm_active ? "true" : "false")
+                    << ",\"vmm_mapped_mb\":" << fmt_double(s.physical_mapped_bytes / (1024.0 * 1024.0), 2)
+                    << ",\"diff_graph_hits\":" << dgs.hits
+                    << ",\"diff_graph_misses\":" << dgs.misses
+                    << ",\"pf_graph_hits\":" << pgs.hits
+                    << ",\"pf_graph_misses\":" << pgs.misses
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2)
+                    << ",\"vram_free_mb\":" << fmt_double(free_mb, 2)
+                    << ",\"vram_total_mb\":" << fmt_double(total_mb, 2) << "}";
+                emit_json_line(oss.str());
+                continue;
+            }
+            if (op == "trim") {
+                size_t reclaimed = bg_engine.trim_scratch();
+                if (has_if) reclaimed += bif_engine.trim_scratch();
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"reclaimed_mb\":" << fmt_double(reclaimed / (1024.0 * 1024.0), 2)
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2) << "}";
+                emit_json_line(oss.str());
+                continue;
+            }
+            if (op == "design") {
+                std::string fixture_dir = req.get_string("fixture_dir", "");
+                std::string out_dir = req.get_string("out_dir", "");
+                int M = req.get_int("M", 0);
+                int N = req.get_int("N", 0);
+                int S_msa = req.get_int("S", 1);
+                int recycles = req.get_int("recycles", 3);
+                int steps = req.get_int("steps", 50);
+                int num_designs = req.get_int("num_designs", 1);
+                int batch_size = req.get_int("batch_size", std::min(std::max(1, num_designs), 4));
+                int seqs_per_design = req.get_int("seqs_per_design", has_if ? 2 : 0);
+                float temp = static_cast<float>(req.get_double("temp", 0.1));
+                bool greedy = req.get_bool("greedy", false);
+                bool use_graph = req.get_bool("use_cuda_graph", true);
+                uint64_t seed = static_cast<uint64_t>(req.get_int64("seed", 42));
+                if (fixture_dir.empty() || M <= 0 || M % 32 != 0 || N <= 0 || N > 4096 || S_msa < 1) {
+                    throw std::runtime_error("boltzgen design requires fixture_dir, M > 0 (multiple of 32), 0 < N <= 4096, S >= 1");
+                }
+                if (recycles < 0 || recycles > 20) throw std::runtime_error("recycles must be in [0, 20]");
+                if (steps < 1 || steps > 1000) throw std::runtime_error("steps must be in [1, 1000]");
+                if (num_designs < 1 || num_designs > 256) throw std::runtime_error("num_designs must be in [1, 256]");
+                if (batch_size < 1 || batch_size > 64) throw std::runtime_error("batch_size must be in [1, 64]");
+                if (seqs_per_design < 0 || seqs_per_design > 64) throw std::runtime_error("seqs_per_design must be in [0, 64]");
+                if (has_if && seqs_per_design > 0 && !greedy && !(temp > 0.0f)) {
+                    throw std::runtime_error("temp must be > 0 when greedy=false");
+                }
+                if (!out_dir.empty()) std::filesystem::create_directories(out_dir);
+
+                auto t0 = std::chrono::high_resolution_clock::now();
+                auto in = load_fixture(fixture_dir, M, N, S_msa);
+                bg_engine.prepare_design(in, recycles);
+                auto t1 = std::chrono::high_resolution_clock::now();
+
+                BoltzGenSamplerParams sp;
+                sp.num_sampling_steps = steps;
+                size_t stride = static_cast<size_t>(M) * 3;
+                std::vector<float> all_coords(static_cast<size_t>(num_designs) * stride);
+                int done = 0;
+                while (done < num_designs) {
+                    int cur_b = std::min(batch_size, num_designs - done);
+                    std::vector<float> batch_coords;
+                    uint64_t batch_seed = seed + static_cast<uint64_t>(done) * 0x9E3779B97F4A7C15ULL;
+                    bg_engine.sample_trajectories_batched(cur_b, sp, batch_seed, use_graph, batch_coords);
+                    std::copy(batch_coords.begin(), batch_coords.end(),
+                              all_coords.begin() + static_cast<ptrdiff_t>(done * stride));
+                    done += cur_b;
+                }
+                auto t2 = std::chrono::high_resolution_clock::now();
+
+                std::vector<int32_t> tok_to_center, tok_to_bb4;
+                std::vector<uint8_t> tok_resolved_mask, backbone_mask;
+                bool do_if = has_if && seqs_per_design > 0;
+                if (do_if) {
+                    if (std::filesystem::exists(fixture_dir + "/token_to_rep_atom.i32"))
+                        tok_to_center = read_raw<int32_t>(fixture_dir + "/token_to_rep_atom.i32");
+                    else if (std::filesystem::exists(fixture_dir + "/token_to_center_atom.i32"))
+                        tok_to_center = read_raw<int32_t>(fixture_dir + "/token_to_center_atom.i32");
+                    if (!tok_to_center.empty() && static_cast<int>(tok_to_center.size()) != N)
+                        throw std::runtime_error("token_to_rep_atom/token_to_center_atom length mismatch");
+                    if (std::filesystem::exists(fixture_dir + "/token_to_bb4_atoms.i32")) {
+                        tok_to_bb4 = read_raw<int32_t>(fixture_dir + "/token_to_bb4_atoms.i32");
+                        if (static_cast<int>(tok_to_bb4.size()) != N * 4)
+                            throw std::runtime_error("token_to_bb4_atoms.i32 length mismatch");
+                    }
+                    if (std::filesystem::exists(fixture_dir + "/token_resolved_mask.u8")) {
+                        tok_resolved_mask = read_raw<uint8_t>(fixture_dir + "/token_resolved_mask.u8");
+                        if (static_cast<int>(tok_resolved_mask.size()) != N)
+                            throw std::runtime_error("token_resolved_mask.u8 length mismatch");
+                    }
+                    if (std::filesystem::exists(fixture_dir + "/backbone_mask.u8")) {
+                        backbone_mask = read_raw<uint8_t>(fixture_dir + "/backbone_mask.u8");
+                        if (static_cast<int>(backbone_mask.size()) != M)
+                            throw std::runtime_error("backbone_mask.u8 length mismatch");
+                    }
+                }
+
+                std::ostringstream designs_json;
+                designs_json << "[";
+                for (int d = 0; d < num_designs; ++d) {
+                    if (d > 0) designs_json << ",";
+                    const float* coords_d = all_coords.data() + static_cast<size_t>(d) * stride;
+                    std::string coords_path;
+                    if (!out_dir.empty()) {
+                        char fname[64];
+                        std::snprintf(fname, sizeof(fname), "design_%04d_coords.f32", d);
+                        coords_path = out_dir + "/" + fname;
+                        std::vector<float> single(coords_d, coords_d + stride);
+                        write_raw(coords_path, single);
+                    }
+                    designs_json << "{\"design_idx\":" << d
+                                 << ",\"coords_file\":" << json_escape(coords_path)
+                                 << ",\"sequences\":[";
+                    if (do_if) {
+                        auto bif_in = build_boltzif_inputs(in, coords_d, tok_to_center, tok_to_bb4,
+                                                           tok_resolved_mask, backbone_mask);
+                        bif_engine.encode(bif_in);
+                        BoltzIFSampleOptions sopts;
+                        sopts.temperature = temp;
+                        sopts.greedy = greedy;
+                        sopts.seed = seed + static_cast<uint64_t>(d) * 1000003ULL;
+                        std::vector<int32_t> tokens;
+                        bif_engine.sample_batched(seqs_per_design, bif_in, sopts, tokens);
+                        for (int s = 0; s < seqs_per_design; ++s) {
+                            if (s > 0) designs_json << ",";
+                            std::map<int, std::string> chains;
+                            for (int t = 0; t < N; ++t) {
+                                if (in.token_pad_mask[t] <= 0.5f) continue;
+                                int32_t mt = in.mol_type[t];
+                                if (mt > 2) continue;
+                                chains[in.feature_asym_id[t]].push_back(
+                                    token_id_to_symbol(tokens[static_cast<size_t>(s) * N + t], mt));
+                            }
+                            designs_json << "{\"seq_idx\":" << s << ",\"chains\":{";
+                            size_t ci = 0;
+                            for (const auto& kv : chains) {
+                                if (ci++ > 0) designs_json << ",";
+                                designs_json << "\"" << kv.first << "\":" << json_escape(kv.second);
+                            }
+                            designs_json << "}}";
+                        }
+                    }
+                    designs_json << "]}";
+                }
+                designs_json << "]";
+                auto t3 = std::chrono::high_resolution_clock::now();
+
+                double trunk_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                double edm_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+                double bif_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+                double total_ms = std::chrono::duration<double, std::milli>(t3 - t0).count();
+                auto dgs = bg_engine.diff_graph_stats();
+                auto pgs = bg_engine.pf_graph_stats();
+
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"M\":" << M << ",\"N\":" << N
+                    << ",\"num_designs\":" << num_designs
+                    << ",\"batch_size\":" << batch_size
+                    << ",\"steps\":" << steps
+                    << ",\"timing_ms\":{\"trunk_cond\":" << fmt_double(trunk_ms, 2)
+                    << ",\"edm\":" << fmt_double(edm_ms, 2)
+                    << ",\"boltzif\":" << fmt_double(bif_ms, 2)
+                    << ",\"total\":" << fmt_double(total_ms, 2) << "}"
+                    << ",\"elapsed_ms\":" << fmt_double(total_ms, 2)
+                    << ",\"diff_graph_hits\":" << dgs.hits
+                    << ",\"pf_graph_hits\":" << pgs.hits
+                    << ",\"designs\":" << designs_json.str() << "}";
+                ++req_count;
+                emit_json_line(oss.str());
+                continue;
+            }
+            emit_error_reply(req_id, "Unknown op for boltzgen daemon: " + op);
+        } catch (const std::exception& e) {
+            emit_error_reply(req_id, e.what());
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -710,13 +959,15 @@ int main(int argc, char** argv) {
         if (cmd == "bench") return run_bench(argc, argv);
         if (cmd == "sample") return run_sample(argc, argv);
         if (cmd == "run-all") return run_all(argc, argv);
+        if (cmd == "serve" || cmd == "--serve") return run_serve(argc, argv);
         fprintf(stderr,
                 "cudesign-boltzgen: Native C++/CUDA BoltzGen-1 all-atom Pairformer + EDM + BoltzIF engine\n"
                 "Subcommands:\n"
                 "  verify   Verify stage-by-stage parity (default: --fast; pass --exact for strict FP32)\n"
                 "  bench    Benchmark trunk + batched CUDA-Graphed EDM sampling latency & VRAM\n"
                 "  sample   Generate batched all-atom coordinate trajectories on resident trunk\n"
-                "  run-all  Resident 2-stage BoltzGen-1 (batched EDM) -> BoltzIF inverse folding pipeline\n");
+                "  run-all  Resident 2-stage BoltzGen-1 (batched EDM) -> BoltzIF inverse folding pipeline\n"
+                "  serve    Persistent resident JSON-over-stdio BoltzGen-1 (+ optional BoltzIF) daemon\n");
         return (cmd == "-h" || cmd == "--help") ? 0 : 1;
     } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());

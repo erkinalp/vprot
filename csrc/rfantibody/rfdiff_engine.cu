@@ -847,17 +847,7 @@ RFdiffAbEngine::~RFdiffAbEngine() {
 }
 
 void RFdiffAbEngine::destroy_graph() {
-    if (trunk_graph_exec_) {
-        cudaGraphExecDestroy(trunk_graph_exec_);
-        trunk_graph_exec_ = nullptr;
-    }
-    if (trunk_graph_) {
-        cudaGraphDestroy(trunk_graph_);
-        trunk_graph_ = nullptr;
-    }
-    graph_L_ = 0;
-    graph_fast_ = false;
-    graph_scratch_base_ = nullptr;
+    trunk_graph_pool_.clear();
 }
 
 void RFdiffAbEngine::ensure_fused_caches() {
@@ -909,6 +899,7 @@ void RFdiffAbEngine::load_weights(const std::string& cudw_path, const RFdiffConf
     axial_cache_.clear();
     ws_L_ = 0;
     cfg_ = cfg;
+    shadow_ = BF16Shadow{};
     slab_.load(cudw_path, stream_);
     if (fast_mode) {
         slab_.build_bf16_shadow(stream_);
@@ -991,7 +982,6 @@ void RFdiffAbEngine::load_weights(const std::string& cudw_path, const RFdiffConf
 
 void RFdiffAbEngine::ensure_workspace(int L) {
     if (ws_L_ == L) return;
-    destroy_graph();
     int LL = L * L;
     int C_msa = cfg_.d_msa;
     int C_msa_full = cfg_.d_msa_full;
@@ -999,10 +989,14 @@ void RFdiffAbEngine::ensure_workspace(int L) {
     int C_state_top = cfg_.se3_topk.l0_out;
     int C_state_full = cfg_.se3_full.l0_out;
 
+    const void* old_base = scratch_.base();
     size_t scratch_bytes = std::max<size_t>(
         1024ULL * 1024 * 1024,
         static_cast<size_t>(LL) * 1600 * sizeof(float) + 512ULL * 1024 * 1024);
     scratch_.reserve(scratch_bytes);
+    if (old_base != nullptr && scratch_.base() != old_base) {
+        destroy_graph();
+    }
     scratch_.reset();
 
     // Persistent fixed-address inputs & outputs (safe for CUDA Graph capture!)
@@ -1442,23 +1436,29 @@ RFdiffStepOutput RFdiffAbEngine::forward_step(const RFdiffStepInputs& in,
         CUDA_CHECK(cudaMemsetAsync(d_motif_mask_, 0, L * sizeof(uint8_t), stream_));
     }
 
-    // Run fixed-topology trunk (optionally via captured whole-step CUDA Graph!)
+    // Run fixed-topology trunk (optionally via cached whole-step CUDA Graph!)
     if (use_cuda_graph && !(debug && debug->dump_stages)) {
-        if (!trunk_graph_exec_ || graph_L_ != L || graph_fast_ != fast_mode_ || graph_scratch_base_ != scratch_.base()) {
-            destroy_graph();
+        GraphKey gkey{
+            static_cast<uint64_t>(L),
+            static_cast<uint64_t>(fast_mode_ ? 1 : 0),
+            static_cast<uint64_t>(ws_base_offset_),
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(scratch_.base())),
+            scratch_.mapping_epoch(),
+            0ULL};
+        cudaGraphExec_t exec = trunk_graph_pool_.get(gkey);
+        if (!exec) {
             // Warm up once eagerly so cuBLAS initializes all internal plans before capture
             run_trunk_on_device(L, nullptr);
             CUDA_CHECK(cudaStreamSynchronize(stream_));
 
+            cudaGraph_t g = nullptr;
             StreamCaptureGuard cap(stream_);
             run_trunk_on_device(L, nullptr);
-            cap.end(&trunk_graph_);
-            CUDA_CHECK(cudaGraphInstantiate(&trunk_graph_exec_, trunk_graph_, nullptr, nullptr, 0));
-            graph_L_ = L;
-            graph_fast_ = fast_mode_;
-            graph_scratch_base_ = scratch_.base();
+            cap.end(&g);
+            CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+            trunk_graph_pool_.put(gkey, g, exec);
         }
-        CUDA_CHECK(cudaGraphLaunch(trunk_graph_exec_, stream_));
+        CUDA_CHECK(cudaGraphLaunch(exec, stream_));
     } else {
         run_trunk_on_device(L, debug);
     }
@@ -1632,21 +1632,27 @@ void RFdiffAbEngine::sample_trajectory(const float* xyz_true_bb,
             CUDA_CHECK(cudaMemsetAsync(d_msa_prev_, 0, L * cfg_.d_msa * sizeof(float), stream_));
         }
 
-        // Run fixed-topology trunk (CUDA Graph captured on t=T, replayed on t=T-1..1!)
+        // Run fixed-topology trunk (CUDA Graph pooled across variable L!)
         if (use_cuda_graph) {
-            if (!trunk_graph_exec_ || graph_L_ != L || graph_fast_ != fast_mode_ || graph_scratch_base_ != scratch_.base()) {
-                destroy_graph();
+            GraphKey gkey{
+                static_cast<uint64_t>(L),
+                static_cast<uint64_t>(fast_mode_ ? 1 : 0),
+                static_cast<uint64_t>(ws_base_offset_),
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(scratch_.base())),
+                scratch_.mapping_epoch(),
+                0ULL};
+            cudaGraphExec_t exec = trunk_graph_pool_.get(gkey);
+            if (!exec) {
                 run_trunk_on_device(L, nullptr);
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
+                cudaGraph_t g = nullptr;
                 StreamCaptureGuard cap(stream_);
                 run_trunk_on_device(L, nullptr);
-                cap.end(&trunk_graph_);
-                CUDA_CHECK(cudaGraphInstantiate(&trunk_graph_exec_, trunk_graph_, nullptr, nullptr, 0));
-                graph_L_ = L;
-                graph_fast_ = fast_mode_;
-                graph_scratch_base_ = scratch_.base();
+                cap.end(&g);
+                CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+                trunk_graph_pool_.put(gkey, g, exec);
             }
-            CUDA_CHECK(cudaGraphLaunch(trunk_graph_exec_, stream_));
+            CUDA_CHECK(cudaGraphLaunch(exec, stream_));
         } else {
             run_trunk_on_device(L, nullptr);
         }

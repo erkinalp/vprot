@@ -1849,26 +1849,28 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
             };
 
             if (fast_mode_) {
-                bool graph_valid = (pf_graph_exec_ != nullptr && pf_graph_N_ == N &&
-                                    pf_graph_scratch_used_ == scratch_.used() &&
-                                    pf_graph_scratch_base_ == scratch_.base());
-                if (graph_valid) {
-                    CUDA_CHECK(cudaGraphLaunch(pf_graph_exec_, stream_));
+                GraphKey pkey{
+                    static_cast<uint64_t>(N),
+                    static_cast<uint64_t>(fast_mode_ ? 1 : 0),
+                    static_cast<uint64_t>(scratch_.used()),
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_s_trunk_)),
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(scratch_.base())),
+                    scratch_.mapping_epoch()};
+                cudaGraphExec_t exec = pf_graph_pool_.get(pkey);
+                if (exec) {
+                    CUDA_CHECK(cudaGraphLaunch(exec, stream_));
                 } else if (recycling_steps == 0 || rec == 0) {
                     // Warmup on rec 0 before capturing on rec 1 (or run eagerly when recycling_steps == 0)
                     run_pf64();
                 } else {
-                    if (pf_graph_exec_) { cudaGraphExecDestroy(pf_graph_exec_); pf_graph_exec_ = nullptr; }
-                    if (pf_graph_) { cudaGraphDestroy(pf_graph_); pf_graph_ = nullptr; }
                     CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    cudaGraph_t g = nullptr;
                     StreamCaptureGuard cap(stream_);
                     run_pf64();
-                    cap.end(&pf_graph_);
-                    CUDA_CHECK(cudaGraphInstantiate(&pf_graph_exec_, pf_graph_, nullptr, nullptr, 0));
-                    pf_graph_N_ = N;
-                    pf_graph_scratch_used_ = scratch_.used();
-                    pf_graph_scratch_base_ = scratch_.base();
-                    CUDA_CHECK(cudaGraphLaunch(pf_graph_exec_, stream_));
+                    cap.end(&g);
+                    CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+                    pf_graph_pool_.put(pkey, g, exec);
+                    CUDA_CHECK(cudaGraphLaunch(exec, stream_));
                 }
             } else {
                 run_pf64();

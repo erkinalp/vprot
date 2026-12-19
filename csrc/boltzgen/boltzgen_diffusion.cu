@@ -615,17 +615,8 @@ BoltzGenEngine::~BoltzGenEngine() {
 }
 
 void BoltzGenEngine::destroy_diff_graph() {
-    if (diff_graph_exec_) { cudaGraphExecDestroy(diff_graph_exec_); diff_graph_exec_ = nullptr; }
-    if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
-    graph_M_ = 0;
-    graph_N_ = 0;
-    graph_B_ = 0;
-    diff_graph_scratch_base_ = nullptr;
-    if (pf_graph_exec_) { cudaGraphExecDestroy(pf_graph_exec_); pf_graph_exec_ = nullptr; }
-    if (pf_graph_) { cudaGraphDestroy(pf_graph_); pf_graph_ = nullptr; }
-    pf_graph_N_ = 0;
-    pf_graph_scratch_used_ = 0;
-    pf_graph_scratch_base_ = nullptr;
+    diff_graph_pool_.clear();
+    pf_graph_pool_.clear();
 }
 
 void BoltzGenEngine::free_design_buffers() {
@@ -707,10 +698,7 @@ void BoltzGenEngine::alloc_design_buffers(int M, int N) {
 void BoltzGenEngine::ensure_step_buffers(int B_samp) {
     if (B_samp <= 0) throw std::runtime_error("BoltzGenEngine: B_samp must be > 0");
     if (B_samp > step_batch_cap_) {
-        if (diff_graph_exec_) { cudaGraphExecDestroy(diff_graph_exec_); diff_graph_exec_ = nullptr; }
-        if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
-        graph_M_ = 0; graph_N_ = 0; graph_B_ = 0;
-        diff_graph_scratch_base_ = nullptr;
+        diff_graph_pool_.clear();
         if (d_step_r_in_) { cudaFree(d_step_r_in_); d_step_r_in_ = nullptr; }
         if (d_step_r_out_) { cudaFree(d_step_r_out_); d_step_r_out_ = nullptr; }
         if (d_sampler_x_) { cudaFree(d_sampler_x_); d_sampler_x_ = nullptr; }
@@ -1160,24 +1148,28 @@ void BoltzGenEngine::denoise_step_batched(int B_samp, const float* h_r_noisy, fl
     CUDA_CHECK(cudaMemcpyAsync(d_step_c_noise_, &c_noise, sizeof(float), cudaMemcpyHostToDevice, stream_));
 
     if (use_cuda_graph) {
-        if (!diff_graph_exec_ || graph_M_ != M || graph_N_ != cur_N_ || graph_B_ != B_samp ||
-            diff_graph_scratch_base_ != scratch_.base()) {
-            if (diff_graph_exec_) { cudaGraphExecDestroy(diff_graph_exec_); diff_graph_exec_ = nullptr; }
-            if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
+        GraphKey dkey{
+            static_cast<uint64_t>(M),
+            static_cast<uint64_t>(cur_N_),
+            static_cast<uint64_t>(B_samp),
+            (static_cast<uint64_t>(fast_mode_ ? 1 : 0)) ^
+                (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_step_r_in_)) << 1),
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(scratch_.base())),
+            scratch_.mapping_epoch()};
+        cudaGraphExec_t exec = diff_graph_pool_.get(dkey);
+        if (!exec) {
             run_score_model_on_device(B_samp);
             CUDA_CHECK(cudaStreamSynchronize(stream_));
+            cudaGraph_t g = nullptr;
             {
                 StreamCaptureGuard guard(stream_);
                 run_score_model_on_device(B_samp);
-                guard.end(&diff_graph_);
+                guard.end(&g);
             }
-            CUDA_CHECK(cudaGraphInstantiate(&diff_graph_exec_, diff_graph_, nullptr, nullptr, 0));
-            graph_M_ = M;
-            graph_N_ = cur_N_;
-            graph_B_ = B_samp;
-            diff_graph_scratch_base_ = scratch_.base();
+            CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+            diff_graph_pool_.put(dkey, g, exec);
         }
-        CUDA_CHECK(cudaGraphLaunch(diff_graph_exec_, stream_));
+        CUDA_CHECK(cudaGraphLaunch(exec, stream_));
     } else {
         run_score_model_on_device(B_samp);
     }
@@ -1217,28 +1209,33 @@ void BoltzGenEngine::sample_trajectories_batched(int B_samp, const BoltzGenSampl
     dim3 init_grid((M + 255) / 256, B_samp);
     edm_init_noise_kernel<<<init_grid, 256, 0, stream_>>>(d_sampler_x_, B_samp, M, sigmas[0], seed);
 
-    // 2. Capture CUDA Graph once before the async 500-step loop if needed
+    // 2. Look up or capture CUDA Graph once before the async 500-step loop
+    cudaGraphExec_t step_exec = nullptr;
     if (use_cuda_graph) {
-        if (!diff_graph_exec_ || graph_M_ != M || graph_N_ != cur_N_ || graph_B_ != B_samp ||
-            diff_graph_scratch_base_ != scratch_.base()) {
-            if (diff_graph_exec_) { cudaGraphExecDestroy(diff_graph_exec_); diff_graph_exec_ = nullptr; }
-            if (diff_graph_) { cudaGraphDestroy(diff_graph_); diff_graph_ = nullptr; }
+        GraphKey dkey{
+            static_cast<uint64_t>(M),
+            static_cast<uint64_t>(cur_N_),
+            static_cast<uint64_t>(B_samp),
+            (static_cast<uint64_t>(fast_mode_ ? 1 : 0)) ^
+                (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_step_r_in_)) << 1),
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(scratch_.base())),
+            scratch_.mapping_epoch()};
+        step_exec = diff_graph_pool_.get(dkey);
+        if (!step_exec) {
             // Seed valid finite inputs for warmup/capture
             CUDA_CHECK(cudaMemsetAsync(d_step_r_in_, 0, n_floats * sizeof(float), stream_));
             float init_cn = 0.0f;
             CUDA_CHECK(cudaMemcpyAsync(d_step_c_noise_, &init_cn, sizeof(float), cudaMemcpyHostToDevice, stream_));
             run_score_model_on_device(B_samp);
             CUDA_CHECK(cudaStreamSynchronize(stream_));
+            cudaGraph_t g = nullptr;
             {
                 StreamCaptureGuard guard(stream_);
                 run_score_model_on_device(B_samp);
-                guard.end(&diff_graph_);
+                guard.end(&g);
             }
-            CUDA_CHECK(cudaGraphInstantiate(&diff_graph_exec_, diff_graph_, nullptr, nullptr, 0));
-            graph_M_ = M;
-            graph_N_ = cur_N_;
-            graph_B_ = B_samp;
-            diff_graph_scratch_base_ = scratch_.base();
+            CUDA_CHECK(cudaGraphInstantiate(&step_exec, g, nullptr, nullptr, 0));
+            diff_graph_pool_.put(dkey, g, step_exec);
         }
     }
 
@@ -1266,8 +1263,8 @@ void BoltzGenEngine::sample_trajectories_batched(int B_samp, const BoltzGenSampl
             M, static_cast<uint32_t>(step), seed, noise_std, c_in, c_noise,
             params.coordinate_augmentation);
 
-        if (use_cuda_graph) {
-            CUDA_CHECK(cudaGraphLaunch(diff_graph_exec_, stream_));
+        if (use_cuda_graph && step_exec) {
+            CUDA_CHECK(cudaGraphLaunch(step_exec, stream_));
         } else {
             run_score_model_on_device(B_samp);
         }

@@ -1,4 +1,5 @@
 #include "boltzif_engine.cuh"
+#include "serve_ipc.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -18,13 +19,19 @@ template <typename T>
 std::vector<T> read_raw(const std::string& p) {
     std::ifstream f(p, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("Failed to open " + p);
-    size_t n = static_cast<size_t>(f.tellg());
+    std::streamoff pos = f.tellg();
+    if (pos < 0) throw std::runtime_error("Failed to determine file size: " + p);
+    size_t n = static_cast<size_t>(pos);
+    if (n > (1ULL << 30)) throw std::runtime_error("Input file exceeds 1 GiB limit: " + p);
     if (n % sizeof(T) != 0) {
         throw std::runtime_error("File size not divisible by element size: " + p);
     }
     f.seekg(0, std::ios::beg);
     std::vector<T> out(n / sizeof(T));
-    if (n > 0) f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(n));
+    if (n > 0) {
+        f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(n));
+        if (!f) throw std::runtime_error("Short read on " + p);
+    }
     return out;
 }
 
@@ -185,6 +192,141 @@ int run_bench(int argc, char** argv) {
     return 0;
 }
 
+char boltz_tok_to_aa(int32_t tok, int32_t mol_type) {
+    if (mol_type == 1) {
+        static const char kRna[5] = {'A', 'G', 'C', 'U', 'N'};
+        if (tok >= 23 && tok <= 27) return kRna[tok - 23];
+        return 'N';
+    }
+    if (mol_type == 2) {
+        static const char kDna[5] = {'A', 'G', 'C', 'T', 'N'};
+        if (tok >= 28 && tok <= 32) return kDna[tok - 28];
+        return 'N';
+    }
+    static const char kProt[21] = {
+        'A', 'R', 'N', 'D', 'C', 'Q', 'E', 'G', 'H', 'I',
+        'L', 'K', 'M', 'F', 'P', 'S', 'T', 'W', 'Y', 'V', 'X'
+    };
+    if (tok >= 2 && tok <= 22) return kProt[tok - 2];
+    return 'X';
+}
+
+int run_serve(int argc, char** argv) {
+    using namespace cudesign::serve;
+    std::string weights;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--weights" && i + 1 < argc) weights = argv[++i];
+    }
+    if (weights.empty()) {
+        fprintf(stderr, "Usage: cudesign-boltzif serve --weights <cudw>\n");
+        return 1;
+    }
+
+    BoltzIFEngine engine;
+    engine.load_weights(weights);
+    auto vs = engine.vmm_stats();
+    emit_ready_banner("boltzif", vs.vmm_active, vs.physical_mapped_bytes / (1024.0 * 1024.0));
+
+    uint64_t req_count = 0;
+    std::string line;
+    bool overflow = false;
+    while (read_json_line(std::cin, line, overflow)) {
+        if (overflow) {
+            if (!emit_error_reply("", "Request line exceeds 64 MiB limit")) break;
+            continue;
+        }
+        if (line.empty()) continue;
+        std::string req_id;
+        try {
+            JsonValue req = parse_json(line);
+            req_id = req.get_id_string("id");
+            std::string op = req.get_string("op", "ifold");
+            if (op == "quit") {
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id) << ",\"ok\":true,\"event\":\"bye\"}";
+                emit_json_line(oss.str());
+                break;
+            }
+            if (op == "ping") {
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                auto s = engine.vmm_stats();
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"model\":\"boltzif\",\"requests\":" << req_count
+                    << ",\"vmm_active\":" << (s.vmm_active ? "true" : "false")
+                    << ",\"vmm_mapped_mb\":" << fmt_double(s.physical_mapped_bytes / (1024.0 * 1024.0), 2)
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2)
+                    << ",\"vram_free_mb\":" << fmt_double(free_mb, 2)
+                    << ",\"vram_total_mb\":" << fmt_double(total_mb, 2) << "}";
+                emit_json_line(oss.str());
+                continue;
+            }
+            if (op == "trim") {
+                size_t reclaimed = engine.trim_scratch();
+                double used_mb = 0, free_mb = 0, total_mb = 0;
+                query_vram_mb(used_mb, free_mb, total_mb);
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"reclaimed_mb\":" << fmt_double(reclaimed / (1024.0 * 1024.0), 2)
+                    << ",\"vram_used_mb\":" << fmt_double(used_mb, 2) << "}";
+                emit_json_line(oss.str());
+                continue;
+            }
+            if (op == "ifold" || op == "design") {
+                std::string fixture_dir = req.get_string("fixture_dir", "");
+                int M = req.get_int("M", 0);
+                int N = req.get_int("N", 0);
+                int B = req.get_int("num_seqs", req.get_int("B", 1));
+                float temp = static_cast<float>(req.get_double("temp", 0.1));
+                bool greedy = req.get_bool("greedy", temp <= 1e-5f);
+                uint64_t seed = static_cast<uint64_t>(req.get_int64("seed", 42));
+                if (fixture_dir.empty() || M <= 0 || M % 32 != 0 || N <= 0 || N > 4096) {
+                    throw std::runtime_error("boltzif requires fixture_dir, M > 0 (multiple of 32), 0 < N <= 4096");
+                }
+                if (B < 1 || B > 512) throw std::runtime_error("boltzif num_seqs must be in [1, 512]");
+                if (!greedy && !(temp > 0.0f)) throw std::runtime_error("boltzif temp must be > 0 when greedy=false");
+                auto t0 = std::chrono::high_resolution_clock::now();
+                auto in = load_fixture_inputs(fixture_dir, M, N);
+                engine.encode(in);
+                BoltzIFSampleOptions opts;
+                opts.temperature = temp;
+                opts.greedy = greedy;
+                opts.seed = seed;
+                std::vector<int32_t> out_toks;
+                engine.sample_batched(B, in, opts, out_toks);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+                std::ostringstream oss;
+                oss << "{\"id\":" << json_escape(req_id)
+                    << ",\"ok\":true,\"M\":" << M << ",\"N\":" << N << ",\"num_seqs\":" << B
+                    << ",\"elapsed_ms\":" << fmt_double(ms, 3) << ",\"sequences\":[";
+                for (int b = 0; b < B; ++b) {
+                    std::string seq;
+                    seq.reserve(N);
+                    for (int t = 0; t < N; ++t) {
+                        if (in.mol_type[t] >= 0 && in.mol_type[t] <= 2) {
+                            seq.push_back(boltz_tok_to_aa(out_toks[static_cast<size_t>(b) * N + t], in.mol_type[t]));
+                        }
+                    }
+                    if (b > 0) oss << ",";
+                    oss << "{\"sample\":" << b << ",\"seq\":" << json_escape(seq) << "}";
+                }
+                oss << "]}";
+                ++req_count;
+                emit_json_line(oss.str());
+                continue;
+            }
+            emit_error_reply(req_id, "Unknown op for boltzif daemon: " + op);
+        } catch (const std::exception& e) {
+            emit_error_reply(req_id, e.what());
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -192,11 +334,13 @@ int main(int argc, char** argv) {
         std::string cmd = (argc >= 2) ? argv[1] : "";
         if (cmd == "verify") return run_verify(argc, argv);
         if (cmd == "bench") return run_bench(argc, argv);
+        if (cmd == "serve" || cmd == "--serve") return run_serve(argc, argv);
         fprintf(stderr,
                 "cudesign-boltzif: Native C++/CUDA BoltzIF all-atom inverse folding engine\n"
                 "Subcommands:\n"
                 "  verify   Verify exact FP32 parity against upstream boltzgen1_ifold.ckpt fixture\n"
-                "  bench    Benchmark batched all-atom inverse folding throughput (seq/s)\n");
+                "  bench    Benchmark batched all-atom inverse folding throughput (seq/s)\n"
+                "  serve    Persistent resident JSON-over-stdio inverse folding daemon\n");
         return (cmd == "-h" || cmd == "--help") ? 0 : 1;
     } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());

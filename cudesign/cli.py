@@ -333,9 +333,129 @@ def _run_fetch_cli(argv: list[str]) -> int:
     return int(proc.returncode)
 
 
+def _run_serve_cli(argv: list[str]) -> int:
+    """Launch the persistent multi-model resident GPU serving daemon (`vprot serve`)."""
+    import asyncio
+
+    from vprot.serve.server import ServeConfig, VProtServer
+
+    ap = argparse.ArgumentParser(
+        prog="vprot serve",
+        description="Start the persistent multi-model vProt GPU inference & design server (REST + SSE).",
+    )
+    ap.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
+    ap.add_argument(
+        "--gpu-memory-utilization",
+        type=float,
+        default=0.85,
+        help="Fraction of GPU VRAM reserved for resident model pool with LRU eviction (default: 0.85)",
+    )
+    ap.add_argument(
+        "--vram-budget-mb",
+        type=float,
+        default=None,
+        help="Optional explicit VRAM budget in MiB (overrides --gpu-memory-utilization)",
+    )
+    ap.add_argument(
+        "--batch-wait-ms",
+        type=float,
+        default=15.0,
+        help="Micro-batching coalescing window in ms per (model, L_bucket) (default: 15.0)",
+    )
+    ap.add_argument(
+        "--max-batch-size",
+        type=int,
+        default=16,
+        help="Maximum coalesced requests per length bucket (default: 16)",
+    )
+    ap.add_argument(
+        "--preload",
+        type=str,
+        default="",
+        help="Comma-separated models to preload into VRAM on startup (e.g. 'mpnn,relax')",
+    )
+    ap.add_argument("--weights-dir", type=Path, default=None, help="Root weights directory for automatic discovery")
+    ap.add_argument("--work-root", type=Path, default=None, help="Scratch directory for server temp/design artifacts")
+    ap.add_argument("--request-timeout", type=float, default=600.0, help="Per-request timeout in seconds")
+    ap.add_argument("--api-key", type=str, default=None, help="Optional Bearer token required on all non-/health endpoints")
+    ap.add_argument(
+        "--allow-read-root",
+        type=Path,
+        action="append",
+        default=[],
+        help="Restrict server-side input path reads to this directory (repeatable)",
+    )
+    ap.add_argument(
+        "--allow-write-root",
+        type=Path,
+        action="append",
+        default=[],
+        help="Restrict server-side output path writes to this directory (repeatable)",
+    )
+    ap.add_argument("--cors-allow-origin", type=str, default=None, help="Optional CORS Access-Control-Allow-Origin header")
+    ap.add_argument("--max-connections", type=int, default=128, help="Max concurrent HTTP connections (default: 128)")
+
+    prec = ap.add_mutually_exclusive_group()
+    prec.add_argument("--fast", action="store_true", help="Tensor Core fast mode (default)")
+    prec.add_argument("--exact", action="store_true", help="Strict lossless IEEE FP32 mode")
+
+    args = ap.parse_args(argv)
+    if not (0 <= args.port <= 65535):
+        ap.error(f"--port must be in [0, 65535], got {args.port}")
+    if args.batch_wait_ms < 0:
+        ap.error("--batch-wait-ms must be >= 0")
+    if args.max_batch_size < 1:
+        ap.error("--max-batch-size must be >= 1")
+    if args.request_timeout <= 0:
+        ap.error("--request-timeout must be > 0")
+    if args.vram_budget_mb is not None and args.vram_budget_mb <= 0:
+        ap.error("--vram-budget-mb must be > 0")
+    if args.max_connections < 1:
+        ap.error("--max-connections must be >= 1")
+
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not args.api_key:
+        print(
+            f"[vprot serve] WARNING: binding non-loopback host {args.host!r} without --api-key; "
+            "consider setting --api-key and --allow-read-root/--allow-write-root.",
+            file=sys.stderr,
+        )
+
+    preload_list = [m.strip() for m in args.preload.split(",") if m.strip()]
+    cfg = ServeConfig(
+        host=args.host,
+        port=args.port,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        vram_budget_mb=args.vram_budget_mb,
+        batch_wait_ms=args.batch_wait_ms,
+        max_batch_size=args.max_batch_size,
+        preload=preload_list,
+        weights_dir=args.weights_dir,
+        precision="exact" if args.exact else "fast",
+        work_root=args.work_root,
+        request_timeout_s=args.request_timeout,
+        api_key=args.api_key,
+        allow_read_roots=list(args.allow_read_root or []),
+        allow_write_roots=list(args.allow_write_root or []),
+        cors_allow_origin=args.cors_allow_origin,
+        max_connections=args.max_connections,
+    )
+    server = VProtServer(cfg)
+    try:
+        asyncio.run(server.serve_forever())
+    except KeyboardInterrupt:
+        pass
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     # Unified hub commands
+    if raw and raw[0] == "serve":
+        return _run_serve_cli(raw[1:])
     if raw and raw[0] == "run":
         return _run_hub_cli(raw[1:])
     if raw and raw[0] == "engines":
@@ -393,6 +513,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("info", help="Print detected GPUs and available native CUDA binaries")
+    p_serve = sub.add_parser("serve", help="Start resident multi-model GPU serving daemon (REST + SSE)")
+    p_serve.add_argument("extra", nargs=argparse.REMAINDER)
     p_run = sub.add_parser("run", help="Unified design entrypoint (--engine rfantibody|boltzgen|bindcraft2|germinal|germinal-multi or --config)")
     p_run.add_argument("extra", nargs=argparse.REMAINDER)
     p_eng = sub.add_parser("engines", help="List registered design engines and readiness")

@@ -516,17 +516,7 @@ RF2AbEngine::~RF2AbEngine() {
 }
 
 void RF2AbEngine::destroy_graph() {
-    if (trunk_graph_exec_) {
-        cudaGraphExecDestroy(trunk_graph_exec_);
-        trunk_graph_exec_ = nullptr;
-    }
-    if (trunk_graph_) {
-        cudaGraphDestroy(trunk_graph_);
-        trunk_graph_ = nullptr;
-    }
-    graph_L_ = 0;
-    graph_fast_ = false;
-    graph_scratch_base_ = nullptr;
+    trunk_graph_pool_.clear();
 }
 
 void RF2AbEngine::ensure_fused_caches() {
@@ -592,6 +582,7 @@ void RF2AbEngine::load_weights(const std::string& cudw_path, const RF2Config& cf
     axial_cache_.clear();
     ws_L_ = 0;
     cfg_ = cfg;
+    shadow_ = BF16Shadow{};
     slab_.load(cudw_path, stream_);
     if (fast_mode) {
         slab_.build_bf16_shadow(stream_);
@@ -683,7 +674,6 @@ void RF2AbEngine::load_weights(const std::string& cudw_path, const RF2Config& cf
 
 void RF2AbEngine::ensure_workspace(int L) {
     if (ws_L_ == L) return;
-    destroy_graph();
     int LL = L * L;
     int C_msa = cfg_.d_msa;
     int C_msa_full = cfg_.d_msa_full;
@@ -691,9 +681,13 @@ void RF2AbEngine::ensure_workspace(int L) {
     int C_state_top = cfg_.se3_topk.l0_out;
     int C_state_full = cfg_.se3_full.l0_out;
 
+    const void* old_base = scratch_.base();
     size_t scratch_bytes = std::max<size_t>(1024ULL * 1024 * 1024,
                                             static_cast<size_t>(LL) * 1800 * sizeof(float) + 512ULL * 1024 * 1024);
     scratch_.reserve(scratch_bytes);
+    if (old_base != nullptr && scratch_.base() != old_base) {
+        destroy_graph();
+    }
     scratch_.reset();
 
     d_msa_lat_in_ = scratch_.alloc<float>(L * 48);
@@ -1107,6 +1101,12 @@ std::vector<RF2CycleResult> RF2AbEngine::predict(const RF2Inputs& in,
                                                  const RF2DebugDump* debug,
                                                  bool use_cuda_graph) {
     int L = in.L;
+    if (L <= 0 || L > 2048) {
+        throw std::runtime_error("RF2AbEngine::predict: L must be in [1, 2048]");
+    }
+    if (num_recycles < 0 || num_recycles > 50) {
+        throw std::runtime_error("RF2AbEngine::predict: num_recycles must be in [0, 50]");
+    }
     int LL = L * L;
     int C_msa = cfg_.d_msa;
     int C_pair = cfg_.d_pair;
@@ -1194,20 +1194,24 @@ std::vector<RF2CycleResult> RF2AbEngine::predict(const RF2Inputs& in,
             run_cycle_trunk_on_device(L, (cyc == 0 && in.mask_recycle != nullptr),
                                       (cyc == 0) ? debug : nullptr);
         } else {
-            bool graph_valid = (trunk_graph_exec_ != nullptr && graph_L_ == L &&
-                                graph_fast_ == fast_mode_ && graph_scratch_base_ == scratch_.base());
-            if (!graph_valid) {
-                destroy_graph();
+            GraphKey gkey{
+                static_cast<uint64_t>(L),
+                static_cast<uint64_t>(fast_mode_ ? 1 : 0),
+                static_cast<uint64_t>(ws_base_offset_),
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(scratch_.base())),
+                scratch_.mapping_epoch(),
+                0ULL};
+            cudaGraphExec_t exec = trunk_graph_pool_.get(gkey);
+            if (!exec) {
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
+                cudaGraph_t g = nullptr;
                 StreamCaptureGuard cap(stream_);
                 run_cycle_trunk_on_device(L, false, nullptr);
-                cap.end(&trunk_graph_);
-                CUDA_CHECK(cudaGraphInstantiate(&trunk_graph_exec_, trunk_graph_, nullptr, nullptr, 0));
-                graph_L_ = L;
-                graph_fast_ = fast_mode_;
-                graph_scratch_base_ = scratch_.base();
+                cap.end(&g);
+                CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+                trunk_graph_pool_.put(gkey, g, exec);
             }
-            CUDA_CHECK(cudaGraphLaunch(trunk_graph_exec_, stream_));
+            CUDA_CHECK(cudaGraphLaunch(exec, stream_));
         }
 
         // Refinement blocks (4 iterations sharing str_refiner weights, top_k = 64)

@@ -32,6 +32,7 @@ def list_available_binaries() -> dict[str, Path | None]:
         "cudesign-rf2",
         "cudesign-rfab",
         "cudesign-test-se3",
+        "cudesign-test-vmm",
         "cudesign-boltzif",
         "cudesign-boltzgen",
         "cudesign-relax",

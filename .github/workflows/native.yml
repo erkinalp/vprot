@@ -138,7 +138,7 @@ jobs:
           strip --strip-unneeded "out/${core_out}"
           strip "out/${cf2_out}"
 
-          for b in cudesign-mpnn cudesign-rf2 cudesign-rfdiff cudesign-rfab cudesign-test-se3 cudesign-boltzif cudesign-boltzgen cudesign-relax; do
+          for b in cudesign-mpnn cudesign-rf2 cudesign-rfdiff cudesign-rfab cudesign-test-se3 cudesign-test-vmm cudesign-boltzif cudesign-boltzgen cudesign-relax; do
             test -x "build/${b}"
             cp "build/${b}" "stage/build/${b}"
             strip "stage/build/${b}"

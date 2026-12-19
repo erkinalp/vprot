@@ -42,6 +42,20 @@ target_link_libraries(cudesign_common INTERFACE
   ${CUDESIGN_CUDART_TARGET}
   CUDA::cublas
   CUDA::cublasLt
+  ${CMAKE_DL_LIBS}
+)
+target_compile_options(cudesign_common INTERFACE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+  $<$<COMPILE_LANGUAGE:CXX>:-O3>
+)
+
+add_executable(cudesign-test-vmm
+  csrc/common/test_vmm_main.cu
+)
+target_link_libraries(cudesign-test-vmm PRIVATE cudesign_common)
+target_compile_options(cudesign-test-vmm PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -O3>
+  $<$<COMPILE_LANGUAGE:CXX>:-O3>
 )
 
 if(CUDESIGN_BUILD_MPNN)
@@ -128,15 +142,16 @@ if(CUDESIGN_BUILD_BOLTZGEN)
   target_link_libraries(cudesign-boltzgen PRIVATE cudesign_boltzgen)
 endif()
 
-if(CUDESIGN_BUILD_RELAX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/omm/relax/relax_main.cu")
+if(CUDESIGN_BUILD_RELAX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/omm/relax/pipeline.h")
   add_executable(cudesign-relax
-    third_party/colabfold-cuda/omm/relax/relax_main.cu
+    csrc/relax/relax_main.cu
     third_party/colabfold-cuda/omm/relax/lbfgs/lbfgs.cpp
   )
   target_include_directories(cudesign-relax PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/common"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/omm/relax"
   )
-  target_link_libraries(cudesign-relax PRIVATE ${CUDESIGN_CUDART_TARGET})
+  target_link_libraries(cudesign-relax PRIVATE ${CUDESIGN_CUDART_TARGET} ${CMAKE_DL_LIBS})
   target_compile_options(cudesign-relax PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3>
     $<$<COMPILE_LANGUAGE:CXX>:-O3>
