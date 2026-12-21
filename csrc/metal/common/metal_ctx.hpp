@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace metal {
 
 enum class PrecisionMode {
@@ -239,4 +239,4 @@ private:
 };
 
 }  // namespace metal
-}  // namespace cudesign
+}  // namespace vprot

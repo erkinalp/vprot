@@ -11,8 +11,8 @@
 #include <string>
 #include <vector>
 
-using namespace cudesign::boltzgen;
-using cudesign::metal::PrecisionMode;
+using namespace vprot::boltzgen;
+using vprot::metal::PrecisionMode;
 
 namespace {
 
@@ -94,7 +94,7 @@ int run_verify(int argc, char** argv) {
         else if (a == "--fast") prec = PrecisionMode::Fast;
     }
     if (weights.empty() || fixture_dir.empty() || out_dir.empty() || M <= 0 || N <= 0) {
-        fprintf(stderr, "Usage: cudesign-boltzif verify --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--B 1] [--greedy | --temp 0.1] [--exact | --fast]\n");
+        fprintf(stderr, "Usage: vprot-boltzif verify --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--B 1] [--greedy | --temp 0.1] [--exact | --fast]\n");
         return 1;
     }
 
@@ -140,7 +140,7 @@ int run_verify(int argc, char** argv) {
     double load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double enc_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     double dec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    printf("[cudesign-boltzif metal/%s] verify complete: M=%d N=%d Nv=%d K=%d B=%d | load=%.2fms encode=%.2fms decode=%.2fms -> %s (%s)\n",
+    printf("[vprot-boltzif metal/%s] verify complete: M=%d N=%d Nv=%d K=%d B=%d | load=%.2fms encode=%.2fms decode=%.2fms -> %s (%s)\n",
            prec == PrecisionMode::Exact ? "exact" : "fast",
            M, N, dbg.N_valid, dbg.K, B, load_ms, enc_ms, dec_ms, out_dir.c_str(),
            engine.device_name().c_str());
@@ -165,7 +165,7 @@ int run_bench(int argc, char** argv) {
         else if (a == "--fast") prec = PrecisionMode::Fast;
     }
     if (weights.empty() || fixture_dir.empty() || M <= 0 || N <= 0 || B <= 0 || iters <= 0) {
-        fprintf(stderr, "Usage: cudesign-boltzif bench --weights <cudw> --fixture <dir> --M <M> --N <N> [--B 64] [--iters 10] [--fast | --exact]\n");
+        fprintf(stderr, "Usage: vprot-boltzif bench --weights <cudw> --fixture <dir> --M <M> --N <N> [--B 64] [--iters 10] [--fast | --exact]\n");
         return 1;
     }
 
@@ -198,8 +198,8 @@ int run_bench(int argc, char** argv) {
     double seq_per_s = (B * 1000.0) / avg_ms;
 
     double used_mib = 0.0, free_mib = 0.0, total_mib = 0.0;
-    cudesign::serve::query_vram_mb(used_mib, free_mib, total_mib);
-    printf("[cudesign-boltzif metal/%s] bench (%s): M=%d N=%d B=%d | load=%.2fms | avg=%.2fms (%.1f seq/s) | gpu_used=%.1f MiB\n",
+    vprot::serve::query_vram_mb(used_mib, free_mib, total_mib);
+    printf("[vprot-boltzif metal/%s] bench (%s): M=%d N=%d B=%d | load=%.2fms | avg=%.2fms (%.1f seq/s) | gpu_used=%.1f MiB\n",
            prec == PrecisionMode::Exact ? "exact" : "fast",
            engine.device_name().c_str(),
            M, N, B, load_ms, avg_ms, seq_per_s, used_mib);
@@ -226,7 +226,7 @@ char boltz_tok_to_aa(int32_t tok, int32_t mol_type) {
 }
 
 int run_serve(int argc, char** argv) {
-    using namespace cudesign::serve;
+    using namespace vprot::serve;
     std::string weights;
     PrecisionMode prec = PrecisionMode::Fast;
     for (int i = 2; i < argc; ++i) {
@@ -236,7 +236,7 @@ int run_serve(int argc, char** argv) {
         else if (a == "--fast") prec = PrecisionMode::Fast;
     }
     if (weights.empty()) {
-        fprintf(stderr, "Usage: cudesign-boltzif serve --weights <cudw> [--fast | --exact]\n");
+        fprintf(stderr, "Usage: vprot-boltzif serve --weights <cudw> [--fast | --exact]\n");
         return 1;
     }
 
@@ -356,7 +356,7 @@ int main(int argc, char** argv) {
         if (cmd == "bench") return run_bench(argc, argv);
         if (cmd == "serve" || cmd == "--serve") return run_serve(argc, argv);
         fprintf(stderr,
-                "cudesign-boltzif (Apple Silicon Metal): Native BoltzIF all-atom inverse folding engine\n"
+                "vprot-boltzif (Apple Silicon Metal): Native BoltzIF all-atom inverse folding engine\n"
                 "Subcommands:\n"
                 "  verify   Verify exact FP32 parity against upstream boltzgen1_ifold.ckpt fixture\n"
                 "  bench    Benchmark batched all-atom inverse folding throughput (seq/s)\n"

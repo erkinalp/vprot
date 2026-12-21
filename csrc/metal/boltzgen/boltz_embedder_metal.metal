@@ -107,8 +107,10 @@ kernel void boltz_attn_pair_bias_f32_kernel(
     constant AttnPairBiasParams& p [[buffer(6)]],
     threadgroup float* smem [[threadgroup(0)]],
     uint2 gid_tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]) {
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 tg_size2 [[threads_per_threadgroup]]) {
+    uint tid = tid2.x;
+    uint tg_size = tg_size2.x;
     int32_t q_global = int32_t(gid_tg.x);
     int32_t h = int32_t(gid_tg.y);
     int32_t b = q_global / p.Q_len;

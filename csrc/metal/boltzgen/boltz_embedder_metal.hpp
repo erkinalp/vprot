@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
 struct InputEmbedderConfig {
@@ -133,4 +133,4 @@ void run_input_embedder_metal(
     metal::MetalArena* f16_scratch);
 
 }  // namespace boltzgen
-}  // namespace cudesign
+}  // namespace vprot

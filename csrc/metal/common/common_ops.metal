@@ -1,13 +1,26 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// High-precision FP32 erf(x) (Abramowitz & Stegun 7.1.26, max abs err <= 1.5e-7)
+// High-precision FP32 erf(x) (<= 1 ULP / 1.19e-7 max abs error across [-inf, +inf])
 inline float erf_exact(float x) {
     float sign = (x < 0.0f) ? -1.0f : 1.0f;
     float ax = fabs(x);
-    float t = 1.0f / (1.0f + 0.3275911f * ax);
-    float poly = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
-    float y = 1.0f - poly * exp(-ax * ax);
+    float y;
+    if (ax <= 1.0f) {
+        float u = ax * ax;
+        float poly = (((((7.882497106e-05f * u - 8.018854991e-04f) * u + 5.189311942e-03f) * u
+                         - 2.685432880e-02f) * u + 1.128359746e-01f) * u - 3.761262690e-01f) * u
+                     + 1.128379166e+00f;
+        y = ax * poly;
+    } else if (ax < 4.0f) {
+        float t = 1.0f / (1.0f + 0.5f * ax);
+        float poly = (((((((1.293291829e-02f * t + 6.853043571e-02f) * t - 3.846460646e-01f) * t
+                           + 4.798163199e-01f) * t - 5.379354347e-02f) * t + 3.289463005e-01f) * t
+                         + 2.641076755e-01f) * t + 2.843257808e-01f) * t - 1.204025488e-04f;
+        y = 1.0f - poly * exp(-ax * ax);
+    } else {
+        y = 1.0f;
+    }
     return sign * y;
 }
 
@@ -101,7 +114,7 @@ kernel void layernorm_f32_kernel(
         if (tid < s) smem[tid] += smem[tid + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float inv_std = rsqrt(smem[0] / float(p.D) + p.eps);
+    float inv_std = 1.0f / sqrt(smem[0] / float(p.D) + p.eps);
 
     for (uint i = tid; i < p.D; i += tg_size) {
         float v = (xr[i] - mean) * inv_std;
@@ -152,7 +165,7 @@ kernel void residual_layernorm_f32_kernel(
         if (tid < s) smem[tid] += smem[tid + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float inv_std = rsqrt(smem[0] / float(p.D) + p.eps);
+    float inv_std = 1.0f / sqrt(smem[0] / float(p.D) + p.eps);
     float m = p.has_mask ? row_mask[row] : 1.0f;
 
     for (uint i = tid; i < p.D; i += tg_size) {
@@ -196,7 +209,7 @@ kernel void batchnorm1d_eval_resadd_kernel(
     uint64_t total = p.rows * uint64_t(p.C);
     if (gid >= total) return;
     uint c = gid % p.C;
-    float inv_std = rsqrt(running_var[c] + p.eps);
+    float inv_std = 1.0f / sqrt(running_var[c] + p.eps);
     float y = (X[gid] - running_mean[c]) * inv_std * W[c] + B[c];
     dst[gid] += y;
 }
@@ -264,5 +277,99 @@ kernel void add_inplace_kernel(
     uint gid [[thread_position_in_grid]]) {
     if (gid < p.total) {
         dst[gid] += src[gid];
+    }
+}
+
+struct SmallLinearParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    int32_t act;
+    int32_t has_bias;
+    float beta;
+};
+
+// Fused small-M linear (Y = act(A @ W^T + beta*Y + bias)) executed inside the active compute encoder.
+// Avoids MPS compute-encoder switches during autoregressive decoding (M <= 64).
+// Launch: grid = ((N + 3) / 4, M, 1), threadsPerThreadgroup = (128, 1, 1) -> 4 simdgroups/TG.
+kernel void linear_small_m_f32_kernel(
+    device const float* A [[buffer(0)]],
+    device const float* W [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* Y [[buffer(3)]],
+    constant SmallLinearParams& p [[buffer(4)]],
+    uint2 gid_tg [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+    uint m = gid_tg.y;
+    uint n = gid_tg.x * 4u + simd_id;
+    if (m >= p.M || n >= p.N) return;
+
+    device const float* a_row = A + size_t(m) * p.K;
+    device const float* w_row = W + size_t(n) * p.K;
+
+    float acc = 0.0f;
+    if ((p.K & 3u) == 0u) {
+        for (uint k = simd_lane * 4u; k < p.K; k += 128u) {
+            float4 av = *(device const float4*)(a_row + k);
+            float4 wv = *(device const float4*)(w_row + k);
+            acc += dot(av, wv);
+        }
+    } else {
+        for (uint k = simd_lane; k < p.K; k += 32u) {
+            acc += a_row[k] * w_row[k];
+        }
+    }
+    acc = simd_sum(acc);
+
+    if (simd_lane == 0u) {
+        size_t yidx = size_t(m) * p.N + n;
+        float v = acc;
+        if (p.beta != 0.0f) v += p.beta * Y[yidx];
+        if (p.has_bias) v += bias[n];
+        if (p.act == 1) v = (v > 0.0f) ? v : 0.0f;
+        else if (p.act == 2) v = gelu_exact(v);
+        Y[yidx] = v;
+    }
+}
+
+kernel void linear_small_m_f16w_kernel(
+    device const float* A [[buffer(0)]],
+    device const half* W [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* Y [[buffer(3)]],
+    constant SmallLinearParams& p [[buffer(4)]],
+    uint2 gid_tg [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]) {
+    uint m = gid_tg.y;
+    uint n = gid_tg.x * 4u + simd_id;
+    if (m >= p.M || n >= p.N) return;
+
+    device const float* a_row = A + size_t(m) * p.K;
+    device const half* w_row = W + size_t(n) * p.K;
+
+    float acc = 0.0f;
+    if ((p.K & 3u) == 0u) {
+        for (uint k = simd_lane * 4u; k < p.K; k += 128u) {
+            float4 av = *(device const float4*)(a_row + k);
+            half4 wv = *(device const half4*)(w_row + k);
+            acc += dot(av, float4(wv));
+        }
+    } else {
+        for (uint k = simd_lane; k < p.K; k += 32u) {
+            acc += a_row[k] * float(w_row[k]);
+        }
+    }
+    acc = simd_sum(acc);
+
+    if (simd_lane == 0u) {
+        size_t yidx = size_t(m) * p.N + n;
+        float v = acc;
+        if (p.beta != 0.0f) v += p.beta * Y[yidx];
+        if (p.has_bias) v += bias[n];
+        if (p.act == 1) v = (v > 0.0f) ? v : 0.0f;
+        else if (p.act == 2) v = gelu_exact(v);
+        Y[yidx] = v;
     }
 }

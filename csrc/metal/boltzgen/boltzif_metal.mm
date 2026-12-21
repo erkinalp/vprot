@@ -8,16 +8,16 @@
 #include <random>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 namespace metal {
 extern const char* BOLTZIF_METAL_MSL;
 }  // namespace metal
-}  // namespace cudesign
+}  // namespace vprot
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
-using namespace cudesign::metal;
+using namespace vprot::metal;
 
 namespace {
 
@@ -745,4 +745,4 @@ void BoltzIFEngine::sample_batched(int B,
 }
 
 }  // namespace boltzgen
-}  // namespace cudesign
+}  // namespace vprot

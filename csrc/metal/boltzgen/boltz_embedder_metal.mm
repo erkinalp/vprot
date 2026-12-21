@@ -3,16 +3,16 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 namespace metal {
 extern const char* BOLTZ_EMBEDDER_METAL_MSL;
 }  // namespace metal
-}  // namespace cudesign
+}  // namespace vprot
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
-using namespace cudesign::metal;
+using namespace vprot::metal;
 
 namespace {
 
@@ -494,4 +494,4 @@ void run_input_embedder_metal(
 }
 
 }  // namespace boltzgen
-}  // namespace cudesign
+}  // namespace vprot

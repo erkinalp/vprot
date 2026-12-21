@@ -100,8 +100,10 @@ kernel void boltzif_grouped_edge_softmax_agg_kernel(
     device float* attn_out [[buffer(2)]],
     constant GraphShapeParams& p [[buffer(3)]],
     uint2 gid_tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]) {
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 tg_size2 [[threads_per_threadgroup]]) {
+    uint tid = tid2.x;
+    uint tg_size = tg_size2.x;
     int32_t g = int32_t(gid_tg.x);
     int32_t h = int32_t(gid_tg.y);
     if (g >= p.G || h >= p.H) return;
@@ -144,8 +146,10 @@ kernel void boltzif_dec_step_prep_kernel(
     device float* neighbors_rep [[buffer(7)]],
     constant GraphShapeParams& p [[buffer(8)]],
     uint2 gid_tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]) {
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 tg_size2 [[threads_per_threadgroup]]) {
+    uint tid = tid2.x;
+    uint tg_size = tg_size2.x;
     int32_t b = int32_t(gid_tg.x);
     int32_t k = int32_t(gid_tg.y);
     if (b >= p.G || k >= p.K) return;

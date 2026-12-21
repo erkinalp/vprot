@@ -5,16 +5,16 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 namespace metal {
 extern const char* MPNN_METAL_MSL;
 }  // namespace metal
-}  // namespace cudesign
+}  // namespace vprot
 
-namespace cudesign {
+namespace vprot {
 namespace mpnn {
 
-using namespace cudesign::metal;
+using namespace vprot::metal;
 
 namespace {
 
@@ -988,4 +988,4 @@ MultistateResult ProteinMPNNEngine::sample_multistate(
 }
 
 }  // namespace mpnn
-}  // namespace cudesign
+}  // namespace vprot

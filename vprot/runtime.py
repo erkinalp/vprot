@@ -1,9 +1,11 @@
-"""CUDA runtime detection and environment helpers for cuDesign."""
+"""GPU runtime detection (CUDA / Apple Silicon Metal) and environment helpers for vProt."""
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 
 
@@ -15,10 +17,36 @@ class GpuInfo:
     driver_version: str
 
 
-def detect_gpus() -> list[GpuInfo]:
-    """Query local NVIDIA GPUs via nvidia-smi without importing torch/jax."""
-    if shutil.which("nvidia-smi") is None:
+def _detect_apple_metal_gpu() -> list[GpuInfo]:
+    """Detect Apple Silicon Metal GPU and unified memory on macOS arm64."""
+    if sys.platform != "darwin" or platform.machine().lower() != "arm64":
         return []
+    try:
+        brand = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        mem_bytes = int(
+            subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        )
+    except Exception:
+        return []
+    mem_mib = mem_bytes // (1024 * 1024)
+    mac_ver = platform.mac_ver()[0] or "macOS"
+    return [GpuInfo(name=brand or "Apple Silicon GPU", compute_cap="metal", memory_mib=mem_mib, driver_version=f"macOS {mac_ver}")]
+
+
+def detect_gpus() -> list[GpuInfo]:
+    """Query local GPUs (NVIDIA via nvidia-smi, or Apple Silicon Metal on macOS arm64)."""
+    if shutil.which("nvidia-smi") is None:
+        return _detect_apple_metal_gpu()
     try:
         proc = subprocess.run(
             [

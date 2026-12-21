@@ -279,6 +279,20 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device} | allow_tf32={torch.backends.cuda.matmul.allow_tf32}")
 
+    if not torch.cuda.is_available():
+        # Upstream boltzgen1_ifold.ckpt embeds torchmetrics objects with cuda device state;
+        # redirect their _device to CPU before Lightning calls model.to(cpu) on CPU-only PyTorch.
+        import torchmetrics
+
+        _orig_metric_apply = torchmetrics.Metric._apply
+
+        def _cpu_safe_metric_apply(self, fn, *a, **kw):
+            if getattr(self, "_device", None) is not None and self._device.type == "cuda":
+                self._device = torch.device("cpu")
+            return _orig_metric_apply(self, fn, *a, **kw)
+
+        torchmetrics.Metric._apply = _cpu_safe_metric_apply
+
     from boltzgen.model.models.boltz import Boltz
     model = Boltz.load_from_checkpoint(str(IFOLD_CKPT), map_location="cpu", strict=False, weights_only=False)
     model = model.to(device).float().eval()

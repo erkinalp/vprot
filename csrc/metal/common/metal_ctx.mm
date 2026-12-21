@@ -15,13 +15,13 @@
 #include <unordered_map>
 
 // Embedded common_ops.metal source generated at build time.
-namespace cudesign {
+namespace vprot {
 namespace metal {
 extern const char* COMMON_OPS_MSL;
 }  // namespace metal
-}  // namespace cudesign
+}  // namespace vprot
 
-namespace cudesign {
+namespace vprot {
 namespace metal {
 
 namespace {
@@ -89,7 +89,7 @@ void query_metal_memory_bytes(size_t* free_bytes, size_t* total_bytes) {
 
 namespace serve {
 void vprot_metal_query_memory_bytes(size_t* free_bytes, size_t* total_bytes) {
-    cudesign::metal::query_metal_memory_bytes(free_bytes, total_bytes);
+    vprot::metal::query_metal_memory_bytes(free_bytes, total_bytes);
 }
 }  // namespace serve
 
@@ -644,11 +644,46 @@ void MetalContext::linear(int M, int N, int K,
                           int act,
                           float beta) {
     if (M <= 0 || N <= 0 || K <= 0) return;
+    bool has_bias = (bias != nullptr && bias->valid());
+
+    // In --fast mode, keep small-M autoregressive steps inside the active MTLComputeCommandEncoder
+    // with a fused simdgroup-reduction kernel (zero MPS encoder switches + fused bias/act).
+    // In --exact mode, keep a uniform FP32 MPS path so B=1 and B=8 are bit-identical (0.000e+00).
+    if (mode == PrecisionMode::Fast && M <= 64) {
+        struct SmallLinearParams {
+            uint32_t M;
+            uint32_t N;
+            uint32_t K;
+            int32_t act;
+            int32_t has_bias;
+            float beta;
+        } p{
+            static_cast<uint32_t>(M),
+            static_cast<uint32_t>(N),
+            static_cast<uint32_t>(K),
+            act,
+            has_bias ? 1 : 0,
+            beta,
+        };
+        MetalSlice b_slice = has_bias ? *bias : MetalSlice{};
+        bool use_f16w = (mode == PrecisionMode::Fast) && (W_f16 != nullptr && W_f16->valid());
+        const char* kname = use_f16w ? "linear_small_m_f16w_kernel" : "linear_small_m_f32_kernel";
+        const MetalSlice& w_slice = use_f16w ? *W_f16 : W_f32;
+        uint32_t gx = static_cast<uint32_t>((N + 3) / 4);
+        dispatch_grid(kname, gx, static_cast<uint32_t>(M), 1,
+                      128, 1, 1,
+                      {{A, 0}, {w_slice, 1}, {b_slice, 2}, {Y, 3}},
+                      &p, sizeof(p), 4);
+        return;
+    }
+
+    // On Apple M4 Pro, FP32 MPSMatrixMultiplication runs at full rate for small/medium GEMMs,
+    // so only pay the extra f32->f16 activation cast kernel for compute-heavy GEMMs (>= 16M MACs).
     bool run_f16 = (mode == PrecisionMode::Fast) &&
                    W_f16 != nullptr && W_f16->valid() &&
                    f16_scratch != nullptr &&
                    (K % 4 == 0) && (N % 4 == 0) &&
-                   (static_cast<size_t>(M) * K >= 4096);
+                   (static_cast<size_t>(M) * static_cast<size_t>(N) * static_cast<size_t>(K) >= 16ULL * 1024 * 1024);
     if (run_f16) {
         MetalArenaScope sc(*f16_scratch);
         MetalSlice A_f16 = f16_scratch->alloc<uint16_t>(static_cast<size_t>(M) * K);
@@ -658,7 +693,6 @@ void MetalContext::linear(int M, int N, int K,
         gemm_nt(M, N, K, A, W_f32, Y, 1.0f, beta, false);
     }
 
-    bool has_bias = (bias != nullptr && bias->valid());
     if (has_bias || act != 0) {
         struct BiasActParams {
             uint32_t rows;
@@ -684,4 +718,4 @@ std::string MetalContext::device_name() const {
 }
 
 }  // namespace metal
-}  // namespace cudesign
+}  // namespace vprot
