@@ -187,6 +187,17 @@ def main():
     print(f"Device: {device} | allow_tf32={torch.backends.cuda.matmul.allow_tf32}")
 
     from boltzgen.model.models.boltz import Boltz
+    if not torch.cuda.is_available():
+        import torchmetrics
+
+        _orig_metric_apply = torchmetrics.Metric._apply
+
+        def _cpu_metric_apply(self, fn, *a, **kw):
+            if getattr(self, "_device", None) is not None and str(self._device).startswith("cuda"):
+                self._device = torch.device("cpu")
+            return _orig_metric_apply(self, fn, *a, **kw)
+
+        torchmetrics.Metric._apply = _cpu_metric_apply
     model = Boltz.load_from_checkpoint(str(BG_CKPT), map_location="cpu", strict=False, weights_only=False)
     model = model.to(device).float().eval()
     model.use_kernels = False

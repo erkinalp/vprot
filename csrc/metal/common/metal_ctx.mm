@@ -47,14 +47,14 @@ inline uint16_t f32_to_f16_bits(float f) {
 }
 
 struct MpsGemmKey {
-    int M, N, K;
+    int batch, M, N, K;
     uint32_t alpha_bits;
     uint32_t beta_bits;
-    bool use_f16;
+    bool transA, transB, use_f16;
     bool operator==(const MpsGemmKey& o) const {
-        return M == o.M && N == o.N && K == o.K &&
+        return batch == o.batch && M == o.M && N == o.N && K == o.K &&
                alpha_bits == o.alpha_bits && beta_bits == o.beta_bits &&
-               use_f16 == o.use_f16;
+               transA == o.transA && transB == o.transB && use_f16 == o.use_f16;
     }
 };
 
@@ -63,9 +63,10 @@ struct MpsGemmKeyHash {
         size_t h = static_cast<size_t>(k.M) * 73856093u;
         h ^= static_cast<size_t>(k.N) * 19349663u;
         h ^= static_cast<size_t>(k.K) * 83492791u;
+        h ^= static_cast<size_t>(k.batch) * 49979687u;
         h ^= static_cast<size_t>(k.alpha_bits) * 2654435761u;
         h ^= static_cast<size_t>(k.beta_bits) * 2246822519u;
-        h ^= k.use_f16 ? 0x9e3779b9u : 0u;
+        h ^= (k.transA ? 1u : 0u) | (k.transB ? 2u : 0u) | (k.use_f16 ? 4u : 0u);
         return h;
     }
 };
@@ -416,13 +417,18 @@ struct MetalContext::Impl {
         }
     }
 
-    MPSMatrixMultiplication* get_mps_gemm(int M, int N, int K, float alpha, float beta, bool use_f16) {
+    MPSMatrixMultiplication* get_mps_gemm(int batch, bool transA, bool transB,
+                                          int M, int N, int K,
+                                          float alpha, float beta, bool use_f16) {
         MpsGemmKey key{};
+        key.batch = batch;
         key.M = M;
         key.N = N;
         key.K = K;
         std::memcpy(&key.alpha_bits, &alpha, sizeof(alpha));
         std::memcpy(&key.beta_bits, &beta, sizeof(beta));
+        key.transA = transA;
+        key.transB = transB;
         key.use_f16 = use_f16;
 
         auto it = gemm_cache.find(key);
@@ -434,13 +440,17 @@ struct MetalContext::Impl {
         }
         MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc]
             initWithDevice:device
-             transposeLeft:NO
-            transposeRight:YES
+             transposeLeft:(transA ? YES : NO)
+            transposeRight:(transB ? YES : NO)
                 resultRows:static_cast<NSUInteger>(M)
              resultColumns:static_cast<NSUInteger>(N)
            interiorColumns:static_cast<NSUInteger>(K)
                      alpha:static_cast<double>(alpha)
                       beta:static_cast<double>(beta)];
+        if (batch > 1) {
+            mm.batchStart = 0;
+            mm.batchSize = static_cast<NSUInteger>(batch);
+        }
         gemm_cache[key] = mm;
         return mm;
     }
@@ -621,7 +631,63 @@ void MetalContext::gemm_nt(int M, int N, int K,
         MPSMatrix* matB = [[MPSMatrix alloc] initWithBuffer:bufB offset:B.offset descriptor:descB];
         MPSMatrix* matC = [[MPSMatrix alloc] initWithBuffer:bufC offset:C.offset descriptor:descC];
 
-        MPSMatrixMultiplication* mm = impl_->get_mps_gemm(M, N, K, alpha, beta, use_f16);
+        MPSMatrixMultiplication* mm = impl_->get_mps_gemm(1, false, true, M, N, K, alpha, beta, use_f16);
+        [mm encodeToCommandBuffer:cb leftMatrix:matA rightMatrix:matB resultMatrix:matC];
+        impl_->flush_if_unbatched();
+    }
+}
+
+void MetalContext::gemm_batched(int batch, bool transA, bool transB, int M, int N, int K,
+                                const MetalSlice& A, size_t strideA_elems,
+                                const MetalSlice& B, size_t strideB_elems,
+                                const MetalSlice& C, size_t strideC_elems,
+                                float alpha, float beta, bool use_f16) {
+    if (batch <= 0 || M <= 0 || N <= 0 || K <= 0) return;
+    @autoreleasepool {
+        impl_->end_encoder();
+        id<MTLCommandBuffer> cb = impl_->ensure_cmd();
+
+        MPSDataType ab_dt = use_f16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+        size_t ab_elem = use_f16 ? 2 : 4;
+        MPSDataType c_dt = MPSDataTypeFloat32;
+        size_t c_elem = 4;
+
+        NSUInteger rowsA = static_cast<NSUInteger>(transA ? K : M);
+        NSUInteger colsA = static_cast<NSUInteger>(transA ? M : K);
+        NSUInteger rowsB = static_cast<NSUInteger>(transB ? N : K);
+        NSUInteger colsB = static_cast<NSUInteger>(transB ? K : N);
+
+        MPSMatrixDescriptor* descA = [MPSMatrixDescriptor
+            matrixDescriptorWithRows:rowsA
+                             columns:colsA
+                            matrices:static_cast<NSUInteger>(batch)
+                            rowBytes:colsA * ab_elem
+                         matrixBytes:strideA_elems * ab_elem
+                            dataType:ab_dt];
+        MPSMatrixDescriptor* descB = [MPSMatrixDescriptor
+            matrixDescriptorWithRows:rowsB
+                             columns:colsB
+                            matrices:static_cast<NSUInteger>(batch)
+                            rowBytes:colsB * ab_elem
+                         matrixBytes:strideB_elems * ab_elem
+                            dataType:ab_dt];
+        MPSMatrixDescriptor* descC = [MPSMatrixDescriptor
+            matrixDescriptorWithRows:static_cast<NSUInteger>(M)
+                             columns:static_cast<NSUInteger>(N)
+                            matrices:static_cast<NSUInteger>(batch)
+                            rowBytes:static_cast<NSUInteger>(N) * c_elem
+                         matrixBytes:strideC_elems * c_elem
+                            dataType:c_dt];
+
+        id<MTLBuffer> bufA = (__bridge id<MTLBuffer>)A.mtl_buf;
+        id<MTLBuffer> bufB = (__bridge id<MTLBuffer>)B.mtl_buf;
+        id<MTLBuffer> bufC = (__bridge id<MTLBuffer>)C.mtl_buf;
+
+        MPSMatrix* matA = [[MPSMatrix alloc] initWithBuffer:bufA offset:A.offset descriptor:descA];
+        MPSMatrix* matB = [[MPSMatrix alloc] initWithBuffer:bufB offset:B.offset descriptor:descB];
+        MPSMatrix* matC = [[MPSMatrix alloc] initWithBuffer:bufC offset:C.offset descriptor:descC];
+
+        MPSMatrixMultiplication* mm = impl_->get_mps_gemm(batch, transA, transB, M, N, K, alpha, beta, use_f16);
         [mm encodeToCommandBuffer:cb leftMatrix:matA rightMatrix:matB resultMatrix:matC];
         impl_->flush_if_unbatched();
     }

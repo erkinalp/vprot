@@ -215,6 +215,17 @@ public:
                  const MetalSlice& A, const MetalSlice& B, const MetalSlice& C,
                  float alpha = 1.0f, float beta = 0.0f, bool use_f16 = false);
 
+    // Strided batched row-major GEMM:
+    //   C[b, M, N] = alpha * op(A[b]) @ op(B[b]) + beta * C[b, M, N] for b in [0, batch)
+    //   A stored as [batch, transA ? K : M, transA ? M : K], strideA_elems between matrices.
+    //   B stored as [batch, transB ? N : K, transB ? K : N], strideB_elems between matrices.
+    //   C stored as [batch, M, N] (FP32), strideC_elems between matrices.
+    void gemm_batched(int batch, bool transA, bool transB, int M, int N, int K,
+                      const MetalSlice& A, size_t strideA_elems,
+                      const MetalSlice& B, size_t strideB_elems,
+                      const MetalSlice& C, size_t strideC_elems,
+                      float alpha = 1.0f, float beta = 0.0f, bool use_f16 = false);
+
     // Convenience: cast FP32 slice [n] -> FP16 slice [n] on GPU.
     void cast_f32_to_f16(const MetalSlice& src_f32, const MetalSlice& dst_f16, size_t n);
 

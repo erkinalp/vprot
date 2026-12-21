@@ -45,24 +45,30 @@ _REPO_ROOT = _find_repo_root()
 
 
 def find_cf_af2_binary() -> Path | None:
-    """Locate the compiled `colabfold-cuda` `cf-af2` binary, or return None if absent."""
+    """Locate the compiled `colabfold-cuda` (or `colabfold-metal` on macOS) `cf-af2` binary."""
     env_bin = os.environ.get("BC2_CF_AF2_BIN")
     if env_bin:
         p = Path(env_bin)
         return p if p.is_file() and os.access(p, os.X_OK) else None
     here = Path(__file__).resolve()
     candidates: list[Path] = []
+    if sys.platform == "darwin":
+        env_metal = os.environ.get("VPROT_COLABFOLD_METAL_DIR")
+        if env_metal:
+            candidates.append(Path(env_metal) / "cf-af2")
     env_cf_dir = os.environ.get("VPROT_COLABFOLD_CUDA_DIR") or os.environ.get("CUDESIGN_COLABFOLD_CUDA_DIR")
     if env_cf_dir:
         candidates.append(Path(env_cf_dir) / "cf-af2")
-    candidates.extend(
-        [
-            _REPO_ROOT / "third_party" / "colabfold-cuda" / "cf-af2",
-            here.parents[3] / "third_party" / "colabfold-cuda" / "cf-af2",
-            here.parents[2] / "third_party" / "colabfold-cuda" / "cf-af2",
-            Path.cwd() / "third_party" / "colabfold-cuda" / "cf-af2",
-        ]
-    )
+    subdirs = ("colabfold-metal", "colabfold-cuda") if sys.platform == "darwin" else ("colabfold-cuda", "colabfold-metal")
+    for sub in subdirs:
+        candidates.extend(
+            [
+                _REPO_ROOT / "third_party" / sub / "cf-af2",
+                here.parents[3] / "third_party" / sub / "cf-af2",
+                here.parents[2] / "third_party" / sub / "cf-af2",
+                Path.cwd() / "third_party" / sub / "cf-af2",
+            ]
+        )
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand

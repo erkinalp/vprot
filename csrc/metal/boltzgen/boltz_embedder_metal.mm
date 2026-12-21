@@ -167,6 +167,25 @@ void run_adaln_metal(MetalContext& ctx,
                     {{a_norm, 0}, {s_scale, 1}, {s_bias, 2}, {out, 3}}, &ep, sizeof(ep), 4);
 }
 
+void run_adaln_precomp_metal(MetalContext& ctx,
+                             const MetalSlice& a,
+                             const MetalSlice& s_scale,
+                             const MetalSlice& s_bias,
+                             const MetalSlice& out,
+                             int rows, int D,
+                             MetalArena& scratch,
+                             int cond_rows = 0) {
+    MetalArenaScope scope(scratch);
+    int s_rows = (cond_rows > 0) ? cond_rows : rows;
+    auto a_norm = scratch.alloc<float>(static_cast<size_t>(rows) * D);
+    launch_layernorm_metal(ctx, a, MetalSlice{}, MetalSlice{}, a_norm, rows, D);
+    size_t total = static_cast<size_t>(rows) * static_cast<size_t>(D);
+    size_t cstride = (s_rows < rows) ? (static_cast<size_t>(s_rows) * static_cast<size_t>(D)) : 0;
+    ElemParams ep{total, cstride};
+    ctx.dispatch_1d("adaln_combine_kernel", total, 256,
+                    {{a_norm, 0}, {s_scale, 1}, {s_bias, 2}, {out, 3}}, &ep, sizeof(ep), 4);
+}
+
 void run_conditioned_transition_resadd_metal(
     MetalContext& ctx,
     const MetalSlice& a, const MetalSlice& s,
@@ -175,18 +194,22 @@ void run_conditioned_transition_resadd_metal(
     PrecisionMode mode,
     MetalArena& scratch,
     MetalArena* f16_scratch,
-    int cond_rows = 0) {
+    int cond_rows = 0,
+    const PrecomputedLayerCondMetal* precomp = nullptr) {
     MetalArenaScope scope(scratch);
     int s_rows = (cond_rows > 0) ? cond_rows : rows;
     int H_inner = D * expansion_factor;
     auto a_mod = scratch.alloc<float>(static_cast<size_t>(rows) * D);
-    run_adaln_metal(ctx, a, s, w.adaln, a_mod, rows, D, D_cond, mode, scratch, f16_scratch, s_rows);
+    if (precomp) {
+        run_adaln_precomp_metal(ctx, a, precomp->trans_scale, precomp->trans_bias, a_mod, rows, D, scratch, s_rows);
+    } else {
+        run_adaln_metal(ctx, a, s, w.adaln, a_mod, rows, D, D_cond, mode, scratch, f16_scratch, s_rows);
+    }
 
     auto sw_lin = scratch.alloc<float>(static_cast<size_t>(rows) * (2 * H_inner));
     auto ab_lin = scratch.alloc<float>(static_cast<size_t>(rows) * H_inner);
     auto b_mid = scratch.alloc<float>(static_cast<size_t>(rows) * H_inner);
     auto b_out = scratch.alloc<float>(static_cast<size_t>(rows) * D);
-    auto gate_lin = scratch.alloc<float>(static_cast<size_t>(s_rows) * D);
 
     ctx.linear(rows, 2 * H_inner, D, a_mod, w.swish_gate_w, &w.swish_gate_w16, nullptr, sw_lin, mode, f16_scratch);
     ctx.linear(rows, H_inner, D, a_mod, w.a_to_b_w, &w.a_to_b_w16, nullptr, ab_lin, mode, f16_scratch);
@@ -197,19 +220,55 @@ void run_conditioned_transition_resadd_metal(
                     {{sw_lin, 0}, {ab_lin, 1}, {b_mid, 2}}, &sgp, sizeof(sgp), 3);
 
     ctx.linear(rows, D, H_inner, b_mid, w.b_to_a_w, &w.b_to_a_w16, nullptr, b_out, mode, f16_scratch);
-    ctx.linear(s_rows, D, D_cond, s, w.out_proj_w, &w.out_proj_w16, &w.out_proj_b, gate_lin, mode, f16_scratch);
+    MetalSlice gate_slice;
+    if (precomp) {
+        gate_slice = precomp->trans_gate;
+    } else {
+        gate_slice = scratch.alloc<float>(static_cast<size_t>(s_rows) * D);
+        ctx.linear(s_rows, D, D_cond, s, w.out_proj_w, &w.out_proj_w16, &w.out_proj_b, gate_slice, mode, f16_scratch);
+    }
 
     size_t total_d = static_cast<size_t>(rows) * static_cast<size_t>(D);
     size_t cstride = (s_rows < rows) ? (static_cast<size_t>(s_rows) * static_cast<size_t>(D)) : 0;
     ElemParams ep{total_d, cstride};
     ctx.dispatch_1d("sigmoid_gate_resadd_kernel", total_d, 256,
-                    {{a, 0}, {gate_lin, 1}, {b_out, 2}}, &ep, sizeof(ep), 3);
+                    {{a, 0}, {gate_slice, 1}, {b_out, 2}}, &ep, sizeof(ep), 3);
 }
 
 }  // namespace
 
 void register_boltz_embedder_shaders(MetalContext& ctx, bool exact_math) {
     ctx.register_source("boltz_embedder_metal", BOLTZ_EMBEDDER_METAL_MSL, exact_math);
+}
+
+void launch_layernorm_boltz_metal(MetalContext& ctx,
+                                  const MetalSlice& x,
+                                  const MetalSlice& gamma,
+                                  const MetalSlice& beta,
+                                  const MetalSlice& y,
+                                  int rows, int D) {
+    launch_layernorm_metal(ctx, x, gamma, beta, y, rows, D, kBoltzLnEps);
+}
+
+void launch_gather_atom_keys_boltz_metal(MetalContext& ctx,
+                                         const MetalSlice& src,
+                                         const MetalSlice& dst,
+                                         int K_win, int M, int D, int B_samp) {
+    launch_gather_atom_keys_metal(ctx, src, dst, K_win, M, D, B_samp);
+}
+
+void launch_attn_pair_bias_boltz_metal(MetalContext& ctx,
+                                       const MetalSlice& Q,
+                                       const MetalSlice& K,
+                                       const MetalSlice& V,
+                                       const MetalSlice& bias,
+                                       const MetalSlice& mask,
+                                       const MetalSlice& O,
+                                       int B, int Q_len, int K_len, int H, int hd,
+                                       int bias_stride_h, int bias_head_off,
+                                       float inf_val, int bias_batch_mod) {
+    launch_attn_pair_bias_metal(ctx, Q, K, V, bias, mask, O, B, Q_len, K_len, H, hd,
+                                bias_stride_h, bias_head_off, inf_val, bias_batch_mod);
 }
 
 DiffTransformerLayerWeightsMetal bind_diff_transformer_layer_metal(
@@ -321,7 +380,8 @@ void run_diff_transformer_layer_metal(
     PrecisionMode mode,
     MetalArena& scratch,
     MetalArena* f16_scratch,
-    int B_samp) {
+    int B_samp,
+    const PrecomputedLayerCondMetal* precomp) {
     MetalArenaScope scope(scratch);
     int base_rows_q = B_win * Q_len;
     int rows_q = B_samp * base_rows_q;
@@ -331,7 +391,11 @@ void run_diff_transformer_layer_metal(
     {
         MetalArenaScope s_attn(scratch);
         auto b_mod = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
-        run_adaln_metal(ctx, a, s, w.adaln, b_mod, rows_q, D, D_cond, mode, scratch, f16_scratch, base_rows_q);
+        if (precomp) {
+            run_adaln_precomp_metal(ctx, a, precomp->attn_scale, precomp->attn_bias, b_mod, rows_q, D, scratch, base_rows_q);
+        } else {
+            run_adaln_metal(ctx, a, s, w.adaln, b_mod, rows_q, D, D_cond, mode, scratch, f16_scratch, base_rows_q);
+        }
 
         MetalSlice k_in = b_mod;
         if (windowed_atom_keys) {
@@ -346,7 +410,6 @@ void run_diff_transformer_layer_metal(
         auto G = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
         auto O = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
         auto O_proj = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
-        auto out_gate = scratch.alloc<float>(static_cast<size_t>(base_rows_q) * D);
 
         ctx.linear(rows_q, D, D, b_mod, w.proj_q_w, &w.proj_q_w16, &w.proj_q_b, Q, mode, f16_scratch);
         ctx.linear(rows_k, D, D, k_in, w.proj_k_w, &w.proj_k_w16, nullptr, K, mode, f16_scratch);
@@ -363,14 +426,20 @@ void run_diff_transformer_layer_metal(
         ctx.dispatch_1d("sigmoid_mul_inplace_kernel", total_q, 256,
                         {{O, 0}, {G, 1}}, &ep_mul, sizeof(ep_mul), 2);
         ctx.linear(rows_q, D, D, O, w.proj_o_w, &w.proj_o_w16, nullptr, O_proj, mode, f16_scratch);
-        ctx.linear(base_rows_q, D, D_cond, s, w.out_proj_w, &w.out_proj_w16, &w.out_proj_b, out_gate, mode, f16_scratch);
+        MetalSlice out_gate;
+        if (precomp) {
+            out_gate = precomp->attn_gate;
+        } else {
+            out_gate = scratch.alloc<float>(static_cast<size_t>(base_rows_q) * D);
+            ctx.linear(base_rows_q, D, D_cond, s, w.out_proj_w, &w.out_proj_w16, &w.out_proj_b, out_gate, mode, f16_scratch);
+        }
         ElemParams ep_res{total_q, cstride};
         ctx.dispatch_1d("sigmoid_gate_resadd_kernel", total_q, 256,
                         {{a, 0}, {out_gate, 1}, {O_proj, 2}}, &ep_res, sizeof(ep_res), 3);
     }
 
     run_conditioned_transition_resadd_metal(ctx, a, s, w.transition, rows_q, D, D_cond, 2,
-                                            mode, scratch, f16_scratch, base_rows_q);
+                                            mode, scratch, f16_scratch, base_rows_q, precomp);
 }
 
 void run_input_embedder_metal(

@@ -83,11 +83,14 @@ if(APPLE)
   if(VPROT_BUILD_BOLTZGEN)
     vprot_embed_metal(boltz_embedder_msl.cpp BOLTZ_EMBEDDER_METAL_MSL csrc/metal/boltzgen/boltz_embedder_metal.metal)
     vprot_embed_metal(boltzif_metal_msl.cpp BOLTZIF_METAL_MSL csrc/metal/boltzgen/boltzif_metal.metal)
+    vprot_embed_metal(boltzgen_metal_msl.cpp BOLTZGEN_METAL_MSL csrc/metal/boltzgen/boltzgen_metal.metal)
     add_library(vprot_boltzif STATIC
       csrc/metal/boltzgen/boltz_embedder_metal.mm
       csrc/metal/boltzgen/boltzif_metal.mm
+      csrc/metal/boltzgen/boltzgen_metal.mm
       "${boltz_embedder_msl.cpp_PATH}"
       "${boltzif_metal_msl.cpp_PATH}"
+      "${boltzgen_metal_msl.cpp_PATH}"
     )
     target_include_directories(vprot_boltzif PUBLIC
       "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/boltzgen"
@@ -104,6 +107,74 @@ if(APPLE)
     target_link_libraries(vprot-boltzif PRIVATE vprot_boltzif)
     target_compile_options(vprot-boltzif PRIVATE
       $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc>
+    )
+
+    add_executable(vprot-boltzgen
+      csrc/metal/boltzgen/boltzgen_main.mm
+    )
+    target_link_libraries(vprot-boltzgen PRIVATE vprot_boltzif)
+    target_compile_options(vprot-boltzgen PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc>
+    )
+  endif()
+
+  if(VPROT_BUILD_RELAX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-metal/cpp/relax/pipeline.h")
+    set(CF_METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-metal")
+    set(RELAX_GEMM_SRC "${CMAKE_CURRENT_BINARY_DIR}/generated/cf_metal_gemm_msl.cpp")
+    set(RELAX_TENSOR_SRC "${CMAKE_CURRENT_BINARY_DIR}/generated/cf_metal_tensor_msl.cpp")
+    set(RELAX_PORT_SRC "${CMAKE_CURRENT_BINARY_DIR}/generated/vprot_relax_msl.cpp")
+    add_custom_command(
+      OUTPUT "${RELAX_GEMM_SRC}"
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/common/embed_msl.py"
+              --multi --ns mt --strip-includes GEMM_SOURCE "${RELAX_GEMM_SRC}"
+              "${CF_METAL_DIR}/core/args.h" "${CF_METAL_DIR}/core/gemm.metal"
+      DEPENDS "${CF_METAL_DIR}/core/args.h" "${CF_METAL_DIR}/core/gemm.metal"
+              "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/common/embed_msl.py"
+      VERBATIM
+    )
+    add_custom_command(
+      OUTPUT "${RELAX_TENSOR_SRC}"
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/common/embed_msl.py"
+              --multi --ns mt --strip-includes TENSOR_SOURCE "${RELAX_TENSOR_SRC}"
+              "${CF_METAL_DIR}/core/args.h" "${CF_METAL_DIR}/core/gemm_tensor.metal"
+      DEPENDS "${CF_METAL_DIR}/core/args.h" "${CF_METAL_DIR}/core/gemm_tensor.metal"
+              "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/common/embed_msl.py"
+      VERBATIM
+    )
+    add_custom_command(
+      OUTPUT "${RELAX_PORT_SRC}"
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/common/embed_msl.py"
+              --multi --ns vprot::metal --strip-includes RELAX_METAL_MSL "${RELAX_PORT_SRC}"
+              "${CF_METAL_DIR}/core/args.h" "${CF_METAL_DIR}/af2/kernels.h"
+              "${CF_METAL_DIR}/core/common.metal" "${CF_METAL_DIR}/af2/relax.metal"
+      DEPENDS "${CF_METAL_DIR}/core/args.h" "${CF_METAL_DIR}/af2/kernels.h"
+              "${CF_METAL_DIR}/core/common.metal" "${CF_METAL_DIR}/af2/relax.metal"
+              "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/common/embed_msl.py"
+      VERBATIM
+    )
+
+    add_executable(vprot-relax
+      csrc/metal/relax/relax_main.mm
+      "${CF_METAL_DIR}/core/core.mm"
+      "${CF_METAL_DIR}/core/host.cpp"
+      "${CF_METAL_DIR}/cpp/relax/lbfgs/lbfgs.cpp"
+      "${RELAX_GEMM_SRC}"
+      "${RELAX_TENSOR_SRC}"
+      "${RELAX_PORT_SRC}"
+    )
+    target_include_directories(vprot-relax PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/csrc/common"
+      "${CF_METAL_DIR}/core"
+      "${CF_METAL_DIR}/af2"
+      "${CF_METAL_DIR}/cpp/relax"
+    )
+    target_link_libraries(vprot-relax PRIVATE vprot_metal_common)
+    target_compile_options(vprot-relax PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O2 -fobjc-arc -Wall -Wno-unused-function -Wno-deprecated-declarations -Wno-unused-result>
+      $<$<COMPILE_LANGUAGE:CXX>:-O2 -Wno-unused-function>
     )
   endif()
 

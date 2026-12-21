@@ -98,7 +98,39 @@ struct InputEmbedderMetalInputs {
     metal::MetalSlice d_ss_type;
 };
 
+struct PrecomputedLayerCondMetal {
+    metal::MetalSlice attn_scale;
+    metal::MetalSlice attn_bias;
+    metal::MetalSlice attn_gate;
+    metal::MetalSlice trans_scale;
+    metal::MetalSlice trans_bias;
+    metal::MetalSlice trans_gate;
+};
+
 void register_boltz_embedder_shaders(metal::MetalContext& ctx, bool exact_math);
+
+void launch_layernorm_boltz_metal(metal::MetalContext& ctx,
+                                  const metal::MetalSlice& x,
+                                  const metal::MetalSlice& gamma,
+                                  const metal::MetalSlice& beta,
+                                  const metal::MetalSlice& y,
+                                  int rows, int D);
+
+void launch_gather_atom_keys_boltz_metal(metal::MetalContext& ctx,
+                                         const metal::MetalSlice& src,
+                                         const metal::MetalSlice& dst,
+                                         int K_win, int M, int D, int B_samp = 1);
+
+void launch_attn_pair_bias_boltz_metal(metal::MetalContext& ctx,
+                                       const metal::MetalSlice& Q,
+                                       const metal::MetalSlice& K,
+                                       const metal::MetalSlice& V,
+                                       const metal::MetalSlice& bias,
+                                       const metal::MetalSlice& mask,
+                                       const metal::MetalSlice& O,
+                                       int B, int Q_len, int K_len, int H, int hd,
+                                       int bias_stride_h, int bias_head_off,
+                                       float inf_val = 1e6f, int bias_batch_mod = 0);
 
 DiffTransformerLayerWeightsMetal bind_diff_transformer_layer_metal(
     const metal::MetalWeightSlab& slab, const std::string& pfx, bool use_f16);
@@ -120,7 +152,8 @@ void run_diff_transformer_layer_metal(
     metal::PrecisionMode mode,
     metal::MetalArena& scratch,
     metal::MetalArena* f16_scratch,
-    int B_samp = 1);
+    int B_samp = 1,
+    const PrecomputedLayerCondMetal* precomp = nullptr);
 
 void run_input_embedder_metal(
     metal::MetalContext& ctx,

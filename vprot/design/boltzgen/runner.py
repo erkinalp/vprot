@@ -5,28 +5,45 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from vprot.design.rfantibody.runner import find_native_binary, run_native_binary
 
 
 def find_colabfold_cuda_binary(name: str) -> Path | None:
-    """Locate a built colabfold-cuda executable (`cf-af3`, `af3-featurise`, etc.)."""
-    env_dir = os.environ.get("VPROT_COLABFOLD_CUDA_DIR") or os.environ.get("CUDESIGN_COLABFOLD_CUDA_DIR")
-    if env_dir:
+    """Locate a built colabfold-cuda (or colabfold-metal on macOS) executable (`cf-af3`, `af3-featurise`, etc.)."""
+    env_dirs = [
+        os.environ.get("VPROT_COLABFOLD_METAL_DIR") if sys.platform == "darwin" else None,
+        os.environ.get("VPROT_COLABFOLD_CUDA_DIR"),
+        os.environ.get("CUDESIGN_COLABFOLD_CUDA_DIR"),
+    ]
+    for env_dir in env_dirs:
+        if not env_dir:
+            continue
         for rel in (Path(name), Path("cpp/featurise") / name):
             cand = Path(env_dir) / rel
             if cand.is_file() and os.access(cand, os.X_OK):
                 return cand
 
     repo_root = Path(__file__).resolve().parents[3]
-    candidates = (
-        repo_root / "third_party" / "colabfold-cuda" / name,
-        repo_root / "third_party" / "colabfold-cuda" / "cpp" / "featurise" / name,
-        repo_root / "build" / name,
-        Path.cwd() / "third_party" / "colabfold-cuda" / name,
-        Path.cwd() / "third_party" / "colabfold-cuda" / "cpp" / "featurise" / name,
-    )
+    subdirs = ("colabfold-metal", "colabfold-cuda") if sys.platform == "darwin" else ("colabfold-cuda", "colabfold-metal")
+    candidates: list[Path] = []
+    for sub in subdirs:
+        candidates.extend(
+            [
+                repo_root / "third_party" / sub / name,
+                repo_root / "third_party" / sub / "cpp" / "featurise" / name,
+            ]
+        )
+    candidates.append(repo_root / "build" / name)
+    for sub in subdirs:
+        candidates.extend(
+            [
+                Path.cwd() / "third_party" / sub / name,
+                Path.cwd() / "third_party" / sub / "cpp" / "featurise" / name,
+            ]
+        )
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
