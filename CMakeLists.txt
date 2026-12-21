@@ -178,6 +178,64 @@ if(APPLE)
     )
   endif()
 
+  if(VPROT_BUILD_RFANTIBODY)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cuda/rfantibody/ab_pose.hpp" _AB_POSE_SRC)
+    string(REPLACE "#include \"rfdiff_engine.cuh\"" "#include \"rfdiff_metal.hpp\"" _AB_POSE_SRC "${_AB_POSE_SRC}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/ab_pose.hpp" "${_AB_POSE_SRC}")
+
+    vprot_embed_metal(rf_metal_msl.cpp RF_METAL_MSL csrc/metal/rfantibody/rf_metal.metal)
+    add_library(vprot_rfantibody STATIC
+      csrc/metal/rfantibody/rf_ops_metal.mm
+      csrc/metal/rfantibody/se3_metal.mm
+      csrc/metal/rfantibody/rf2_metal.mm
+      csrc/metal/rfantibody/rfdiff_metal.mm
+      "${rf_metal_msl.cpp_PATH}"
+    )
+    target_include_directories(vprot_rfantibody PUBLIC
+      "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/rfantibody"
+      "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    )
+    target_link_libraries(vprot_rfantibody PUBLIC vprot_metal_common)
+    target_compile_options(vprot_rfantibody PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc -Wall -Wno-unused-function>
+      $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    )
+
+    add_executable(vprot-test-se3
+      csrc/metal/rfantibody/test_se3_main.mm
+    )
+    target_link_libraries(vprot-test-se3 PRIVATE vprot_rfantibody)
+    target_compile_options(vprot-test-se3 PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc>
+    )
+
+    add_executable(vprot-rf2
+      csrc/metal/rfantibody/rf2_main.mm
+    )
+    target_link_libraries(vprot-rf2 PRIVATE vprot_rfantibody)
+    target_compile_options(vprot-rf2 PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc>
+    )
+
+    add_executable(vprot-rfdiff
+      csrc/metal/rfantibody/rfdiff_main.mm
+    )
+    target_link_libraries(vprot-rfdiff PRIVATE vprot_rfantibody)
+    target_compile_options(vprot-rfdiff PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc>
+    )
+
+    if(VPROT_BUILD_MPNN)
+      add_executable(vprot-rfab
+        csrc/metal/rfantibody/pipeline_main.mm
+      )
+      target_link_libraries(vprot-rfab PRIVATE vprot_rfantibody vprot_mpnn)
+      target_compile_options(vprot-rfab PRIVATE
+        $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc>
+      )
+    endif()
+  endif()
+
   message(STATUS "vProt configured for Apple Silicon Metal backend (arm64)")
   return()
 endif()
