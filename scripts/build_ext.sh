@@ -69,6 +69,32 @@ else
 fi
 [[ -x "${PYTHON_BIN}" ]] || fail "No Python interpreter found. Create .venv, activate your environment, or set PYTHON_BIN=/path/to/python."
 
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  [[ -n "${CMAKE_BIN}" ]] || fail "cmake not found on PATH. Install CMake >= 3.24 or set CMAKE_BIN."
+  NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
+  echo "=== Building Apple Silicon Metal vprot.design.bindcraft2._core (python: ${PYTHON_BIN}) ==="
+  "${CMAKE_BIN}" -S "${ROOT}/csrc/metal/bindcraft2" -B "${BUILD_DIR}" \
+    -DPython_EXECUTABLE="${PYTHON_BIN}"
+  "${CMAKE_BIN}" --build "${BUILD_DIR}" -j"${BC2_BUILD_JOBS:-${NCPU}}"
+  rm -f "${ROOT}/vprot/design/bindcraft2/_core.srchash"
+  ls -lh "${ROOT}"/vprot/design/bindcraft2/_core*.so
+
+  if [[ "${BUILD_VPROT_BINS}" == "1" ]]; then
+    echo "=== Building standalone vprot Metal binaries ==="
+    "${CMAKE_BIN}" -S "${ROOT}" -B "${ROOT}/build"
+    "${CMAKE_BIN}" --build "${ROOT}/build" -j"${BC2_BUILD_JOBS:-${NCPU}}"
+  fi
+
+  if [[ "${BUILD_CF_AF2}" == "1" || "${BUILD_CF_AF3}" == "1" ]]; then
+    if [[ -f "${ROOT}/third_party/colabfold-metal/build.sh" ]]; then
+      echo "=== Building colabfold-metal (cf-af2 / cf-af3) ==="
+      bash "${ROOT}/third_party/colabfold-metal/build.sh" all
+    fi
+  fi
+  echo "=== macOS Metal build complete ==="
+  exit 0
+fi
+
 [[ -f "${ROOT}/third_party/colabfold-cuda/grad/af2.cuh" ]] || \
   fail "third_party/colabfold-cuda is not checked out. Run: git submodule update --init --recursive"
 

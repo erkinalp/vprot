@@ -60,6 +60,10 @@ _FFI_REGISTERED = False
 _PAE_BREAKS_NP = np.linspace(0.0, 31.0, 63, dtype=np.float32)
 
 
+def _ffi_platform() -> str:
+    return "cpu" if jax.default_backend() == "cpu" else "CUDA"
+
+
 def _ensure_ffi_registered() -> None:
     global _FFI_REGISTERED
     from vprot.design.bindcraft2 import _core
@@ -68,7 +72,7 @@ def _ensure_ffi_registered() -> None:
         jax.ffi.register_ffi_target(
             "bc2_af2_forward",
             _core.forward_ffi_capsule(),
-            platform="CUDA",
+            platform=_ffi_platform(),
         )
         _FFI_REGISTERED = True
 

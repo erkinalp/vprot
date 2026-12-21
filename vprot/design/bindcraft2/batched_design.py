@@ -71,15 +71,16 @@ def _ensure_batched_design_ffi_registered() -> None:
 
     _ensure_design_ffi_registered()
     if not _BATCHED_DESIGN_FFI_REGISTERED:
+        plat = "cpu" if jax.default_backend() == "cpu" else "CUDA"
         jax.ffi.register_ffi_target(
             "bc2_af2_design_fwd_batched",
             _core.design_fwd_batched_ffi_capsule(),
-            platform="CUDA",
+            platform=plat,
         )
         jax.ffi.register_ffi_target(
             "bc2_af2_design_bwd_batched",
             _core.design_bwd_batched_ffi_capsule(),
-            platform="CUDA",
+            platform=plat,
         )
         _BATCHED_DESIGN_FFI_REGISTERED = True
 

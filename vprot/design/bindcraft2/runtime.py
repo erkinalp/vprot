@@ -113,7 +113,16 @@ def configure_cuda_runtime() -> dict[str, str]:
     Must be called prior to importing `jax` so XLA honors `XLA_PYTHON_CLIENT_ALLOCATOR`.
     Explicit user-provided environment variables are never overwritten.
     """
+    import sys
+
     applied: dict[str, str] = {}
+    if sys.platform == "darwin":
+        if os.environ.get("BC2_DEFAULT_SINGLE_WORKER", "1") != "0":
+            if "BINDCRAFT_WORKERS_PER_GPU" not in os.environ:
+                os.environ["BINDCRAFT_WORKERS_PER_GPU"] = "1"
+                applied["BINDCRAFT_WORKERS_PER_GPU"] = "1"
+        return applied
+
     if os.environ.get("BC2_CUDA_ASYNC_ALLOCATOR", "1") != "0":
         if "XLA_PYTHON_CLIENT_ALLOCATOR" not in os.environ:
             os.environ["XLA_PYTHON_CLIENT_ALLOCATOR"] = "cuda_async"
