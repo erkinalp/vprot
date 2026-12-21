@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 
 // ProteinMPNN alphabet: "ACDEFGHIKLMNPQRSTVWYX" (indices 0..20)
 inline constexpr const char* MPNN_ALPHABET = "ACDEFGHIKLMNPQRSTVWYX";
@@ -265,4 +265,4 @@ inline void write_quiver(const std::string& path, const std::vector<QuiverRecord
     }
 }
 
-} // namespace cudesign
+} // namespace vprot

@@ -1,6 +1,6 @@
-"""Strict IEEE FP32 GPU Oracle Parity Test for Native CUDA Multi-State AbMPNN (`cudesign-mpnn multistate`).
+"""Strict IEEE FP32 GPU Oracle Parity Test for Native CUDA Multi-State AbMPNN (`vprot-mpnn multistate`).
 
-Compares `./build/cudesign-mpnn multistate-verify` (using `weights/germinal/abmpnn.cudw` packed
+Compares `./build/vprot-mpnn multistate-verify` (using `weights/germinal/abmpnn.cudw` packed
 from `abmpnn.pkl`) directly against upstream Kuhlman-Lab `ProteinMPNN.tied_sample` in strict
 PyTorch FP32 (`allow_tf32=False`) across 2-state complexes with equal and unequal state weights!
 """
@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN_MPNN = ROOT / "build" / "cudesign-mpnn"
+BIN_MPNN = ROOT / "build" / "vprot-mpnn"
 ABMPNN_CUDW = ROOT / "weights" / "germinal" / "abmpnn.cudw"
 
 sys.path.insert(0, str(ROOT / "third_party" / "germinal-multi" / "external" / "proteinmpnn" / "run"))
@@ -81,7 +81,7 @@ def run_oracle(state_weights: list[float], temp: float = 0.2, B: int = 4) -> Non
         if maj < 12:
             device = torch.device("cuda")
         else:
-            print(f"  [Info] PyTorch {torch.__version__} lacks sm_{maj}0 kernels; running PyTorch FP32 reference on CPU while cudesign-mpnn runs on GPU.")
+            print(f"  [Info] PyTorch {torch.__version__} lacks sm_{maj}0 kernels; running PyTorch FP32 reference on CPU while vprot-mpnn runs on GPU.")
 
     sd_np = load_cudw_tensors(ABMPNN_CUDW)
     model = pmu.ProteinMPNN(

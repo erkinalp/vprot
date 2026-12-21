@@ -13,7 +13,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-namespace cudesign {
+namespace vprot {
 namespace ptx {
 
 constexpr float kLog2E = 1.4426950408889634f;
@@ -167,4 +167,4 @@ constexpr int fit_blocks(int want, size_t smem) {
 }
 
 } // namespace ptx
-} // namespace cudesign
+} // namespace vprot

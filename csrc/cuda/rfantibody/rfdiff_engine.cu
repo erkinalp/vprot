@@ -8,7 +8,7 @@
 #include <random>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 namespace rfantibody {
 
 namespace {
@@ -1703,4 +1703,4 @@ void RFdiffAbEngine::sample_trajectory(const float* xyz_true_bb,
 }
 
 } // namespace rfantibody
-} // namespace cudesign
+} // namespace vprot

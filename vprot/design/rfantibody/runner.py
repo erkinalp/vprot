@@ -9,8 +9,8 @@ from pathlib import Path
 
 
 def find_native_binary(name: str) -> Path | None:
-    """Locate a built cuDesign native executable (`build/<name>`, env `CUDESIGN_BIN_DIR`, or PATH)."""
-    env_dir = os.environ.get("CUDESIGN_BIN_DIR")
+    """Locate a built vProt native executable (`build/<name>`, env `VPROT_BIN_DIR`, or PATH)."""
+    env_dir = os.environ.get("VPROT_BIN_DIR") or os.environ.get("CUDESIGN_BIN_DIR")
     if env_dir:
         cand = Path(env_dir) / name
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -27,15 +27,15 @@ def find_native_binary(name: str) -> Path | None:
 
 def list_available_binaries() -> dict[str, Path | None]:
     names = (
-        "cudesign-mpnn",
-        "cudesign-rfdiff",
-        "cudesign-rf2",
-        "cudesign-rfab",
-        "cudesign-test-se3",
-        "cudesign-test-vmm",
-        "cudesign-boltzif",
-        "cudesign-boltzgen",
-        "cudesign-relax",
+        "vprot-mpnn",
+        "vprot-rfdiff",
+        "vprot-rf2",
+        "vprot-rfab",
+        "vprot-test-se3",
+        "vprot-test-vmm",
+        "vprot-boltzif",
+        "vprot-boltzgen",
+        "vprot-relax",
     )
     return {n: find_native_binary(n) for n in names}
 

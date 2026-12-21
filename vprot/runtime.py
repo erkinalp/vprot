@@ -45,13 +45,13 @@ def detect_gpus() -> list[GpuInfo]:
 
 
 def default_cache_dir() -> str:
-    return os.environ.get("CUDESIGN_CACHE_DIR", os.path.abspath("weights"))
+    return os.environ.get("VPROT_CACHE_DIR", os.environ.get("CUDESIGN_CACHE_DIR", os.path.abspath("weights")))
 
 
 def discover_nvidia_lib_dirs() -> list[str]:
     """Locate pip-installed NVIDIA shared library directories (e.g. nvidia/cublas/lib).
 
-    Allows prebuilt native binaries (`cudesign-rfab`, `cudesign-boltzgen`, `cudesign-mpnn`, etc.)
+    Allows prebuilt native binaries (`vprot-rfab`, `vprot-boltzgen`, `vprot-mpnn`, etc.)
     to find `libcublas.so.*` / `libcublasLt.so.*` on machines without a system CUDA toolkit.
     """
     import importlib.util

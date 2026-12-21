@@ -38,4 +38,4 @@ cmake --build build -j
 
 ## Licensing
 
-Original contributions to `vProt` are licensed under the **Apache License 2.0** ([LICENSE](LICENSE)). Do not vendor GPL or non-commercial upstream code into `csrc/`, `vprot/`, or `cudesign/`; keep upstream references as submodules under `third_party/` with attribution in [NOTICE](NOTICE).
+Original contributions to `vProt` are licensed under the **Apache License 2.0** ([LICENSE](LICENSE)). Do not vendor GPL or non-commercial upstream code into `csrc/` or `vprot/`; keep upstream references as submodules under `third_party/` with attribution in [NOTICE](NOTICE).

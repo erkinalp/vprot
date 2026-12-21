@@ -1,4 +1,4 @@
-"""Paired benchmark: upstream PyTorch ProteinMPNN vs native CUDA cudesign-mpnn."""
+"""Paired benchmark: upstream PyTorch ProteinMPNN vs native CUDA vprot-mpnn."""
 from __future__ import annotations
 
 import argparse

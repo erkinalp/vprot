@@ -496,7 +496,7 @@ def build_default_worker_factory(
 
     def factory(model_name: str) -> Any:
         if model_name == "relax":
-            return JsonStdioWorker("relax", [_need_bin("cudesign-relax"), "--serve"])
+            return JsonStdioWorker("relax", [_need_bin("vprot-relax"), "--serve"])
 
         if model_name == "mpnn":
             w = resolve_weight_path(
@@ -506,7 +506,7 @@ def build_default_worker_factory(
                 label="ProteinMPNN weights",
                 hint="Run `vprot weights setup`.",
             )
-            return JsonStdioWorker("mpnn", [_need_bin("cudesign-mpnn"), "serve", "--weights", str(w), "--model-name", "mpnn"])
+            return JsonStdioWorker("mpnn", [_need_bin("vprot-mpnn"), "serve", "--weights", str(w), "--model-name", "mpnn"])
 
         if model_name == "solublempnn":
             w = resolve_weight_path(
@@ -522,7 +522,7 @@ def build_default_worker_factory(
             )
             return JsonStdioWorker(
                 "solublempnn",
-                [_need_bin("cudesign-mpnn"), "serve", "--weights", str(w), "--model-name", "solublempnn"],
+                [_need_bin("vprot-mpnn"), "serve", "--weights", str(w), "--model-name", "solublempnn"],
             )
 
         if model_name == "abmpnn":
@@ -532,7 +532,7 @@ def build_default_worker_factory(
                 weights_dir=wdir,
                 label="AbMPNN weights",
             )
-            return JsonStdioWorker("abmpnn", [_need_bin("cudesign-mpnn"), "serve", "--weights", str(w), "--model-name", "abmpnn"])
+            return JsonStdioWorker("abmpnn", [_need_bin("vprot-mpnn"), "serve", "--weights", str(w), "--model-name", "abmpnn"])
 
         if model_name == "boltzif":
             w = resolve_weight_path(
@@ -541,7 +541,7 @@ def build_default_worker_factory(
                 weights_dir=wdir,
                 label="BoltzIF weights",
             )
-            return JsonStdioWorker("boltzif", [_need_bin("cudesign-boltzif"), "serve", "--weights", str(w)])
+            return JsonStdioWorker("boltzif", [_need_bin("vprot-boltzif"), "serve", "--weights", str(w)])
 
         if model_name == "rf2":
             rf2_w = resolve_weight_path(
@@ -550,7 +550,7 @@ def build_default_worker_factory(
                 weights_dir=wdir,
                 label="RF2_Ab weights",
             )
-            return JsonStdioWorker("rf2", [_need_bin("cudesign-rfab"), "serve", "--rf2-weights", str(rf2_w), prec_flag])
+            return JsonStdioWorker("rf2", [_need_bin("vprot-rfab"), "serve", "--rf2-weights", str(rf2_w), prec_flag])
 
         if model_name == "rfab":
             rfd_w = resolve_weight_path(
@@ -574,7 +574,7 @@ def build_default_worker_factory(
             return JsonStdioWorker(
                 "rfab",
                 [
-                    _need_bin("cudesign-rfab"),
+                    _need_bin("vprot-rfab"),
                     "serve",
                     "--rfdiff-weights",
                     str(rfd_w),
@@ -600,7 +600,7 @@ def build_default_worker_factory(
                 label="BoltzIF weights",
                 required=False,
             )
-            cmd = [_need_bin("cudesign-boltzgen"), "serve", "--weights", str(bg_w), prec_flag]
+            cmd = [_need_bin("vprot-boltzgen"), "serve", "--weights", str(bg_w), prec_flag]
             if if_w is not None:
                 cmd.extend(["--if-weights", str(if_w)])
             return JsonStdioWorker("boltzgen", cmd)

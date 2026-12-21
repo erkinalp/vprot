@@ -7,8 +7,8 @@
 #include <string>
 #include <vector>
 
-using namespace cudesign;
-using namespace cudesign::rfantibody;
+using namespace vprot;
+using namespace vprot::rfantibody;
 
 namespace {
 
@@ -49,8 +49,8 @@ int main(int argc, char** argv) {
     if (cmd.empty() || weights_path.empty() || fix_dir.empty() || L <= 0 || recycles < 0 || iters < 1) {
         fprintf(stderr,
                 "Usage:\n"
-                "  cudesign-rf2 verify --weights <rf2_ab.cudw> --fixture-dir <dir> --L <L> --recycles <R> [--out-dir <dir>] [--fast|--exact] [--no-cuda-graph]\n"
-                "  cudesign-rf2 bench  --weights <rf2_ab.cudw> --fixture-dir <dir> --L <L> --recycles <R> [--iters 3] [--fast|--exact] [--no-cuda-graph]\n");
+                "  vprot-rf2 verify --weights <rf2_ab.cudw> --fixture-dir <dir> --L <L> --recycles <R> [--out-dir <dir>] [--fast|--exact] [--no-cuda-graph]\n"
+                "  vprot-rf2 bench  --weights <rf2_ab.cudw> --fixture-dir <dir> --L <L> --recycles <R> [--iters 3] [--fast|--exact] [--no-cuda-graph]\n");
         return 1;
     }
 
@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
     eng.load_weights(weights_path, RF2Config(), fast_mode);
     auto t_load1 = std::chrono::high_resolution_clock::now();
     double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
-    printf("[cudesign-rf2] Loaded %s (%s) in %.1f ms\n",
+    printf("[vprot-rf2] Loaded %s (%s) in %.1f ms\n",
            weights_path.c_str(), fast_mode ? "bf16-fast" : "fp32-exact", load_ms);
 
     if (cmd == "verify") {
@@ -100,9 +100,9 @@ int main(int argc, char** argv) {
         auto t1 = std::chrono::high_resolution_clock::now();
         double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         for (const auto& r : res) {
-            printf("[cudesign-rf2] cycle %d: pLDDT=%.6f, i_pAE=%.6f\n", r.cycle, r.mean_plddt, r.i_pae);
+            printf("[vprot-rf2] cycle %d: pLDDT=%.6f, i_pAE=%.6f\n", r.cycle, r.mean_plddt, r.i_pae);
         }
-        printf("[cudesign-rf2] verify complete (%s, graph=%d, L=%d, recycles=%d, best_cycle=%d) in %.1f ms (%.1f ms/cycle)\n",
+        printf("[vprot-rf2] verify complete (%s, graph=%d, L=%d, recycles=%d, best_cycle=%d) in %.1f ms (%.1f ms/cycle)\n",
                fast_mode ? "bf16-fast" : "fp32-exact", use_graph ? 1 : 0, L, recycles, best_idx, ms, ms / (recycles + 1));
     } else if (cmd == "bench") {
         int best_idx = 0;
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaDeviceSynchronize());
         auto t1 = std::chrono::high_resolution_clock::now();
         double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-        printf("[cudesign-rf2] bench (%s, graph=%d, L=%d, recycles=%d, %d cycles): %.2f ms/design (%.2f ms/cycle), gpu_used=%.1f MiB\n",
+        printf("[vprot-rf2] bench (%s, graph=%d, L=%d, recycles=%d, %d cycles): %.2f ms/design (%.2f ms/cycle), gpu_used=%.1f MiB\n",
                fast_mode ? "bf16-fast" : "fp32-exact", use_graph ? 1 : 0, L, recycles, recycles + 1, ms, ms / (recycles + 1), used_mib);
     }
     return 0;

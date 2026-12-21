@@ -1,4 +1,4 @@
-"""End-to-End GPU Verification & Benchmark for Native CUDA Germinal, Germinal-multi, and cudesign-relax."""
+"""End-to-End GPU Verification & Benchmark for Native CUDA Germinal, Germinal-multi, and vprot-relax."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def gpu_mem_mib() -> float:
 
 
 def test_cudesign_relax() -> None:
-    print("\n=== [1/4] Native CUDA Amber99SB GPU Relaxer (`cudesign-relax`) ===")
+    print("\n=== [1/4] Native CUDA Amber99SB GPU Relaxer (`vprot-relax`) ===")
     pdl1_pdb = ROOT / "third_party/germinal/pdbs/pdl1.pdb"
     with tempfile.TemporaryDirectory(prefix="cudesign_relax_gpu_") as tmp:
         out_pdb = Path(tmp) / "pdl1_relaxed.pdb"
@@ -158,7 +158,7 @@ def test_e2e_germinal_single_target() -> None:
             f"amber_dE={pt0['amber_dE']:.1f} kcal/mol | relax_ms={pt0['relax']['seconds']*1000:.1f} | "
             f"gpu_used={gpu_mem_mib():.0f} MiB"
         )
-        assert (Path(tmp) / "out_germ" / "cudesign_run.json").is_file()
+        assert (Path(tmp) / "out_germ" / "vprot_run.json").is_file()
         assert (Path(tmp) / "out_germ" / "germinal_results.json").is_file()
 
 
@@ -198,7 +198,7 @@ def test_e2e_germinal_multi_egfr() -> None:
             f"min_dSASA={top['min_interface_dSASA']:.1f} | min_SC={top['min_interface_sc']:.3f} | "
             f"max_clashes={top['max_clashes']} | gpu_used={gpu_mem_mib():.0f} MiB"
         )
-        assert (Path(tmp) / "out_gmulti" / "cudesign_run.json").is_file()
+        assert (Path(tmp) / "out_gmulti" / "vprot_run.json").is_file()
         assert (Path(tmp) / "out_gmulti" / "germinal_results.json").is_file()
 
 

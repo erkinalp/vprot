@@ -5,7 +5,7 @@
 #include <cmath>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
 namespace {
@@ -1032,15 +1032,15 @@ void run_pairformer_noseq_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
                                      const FusedTriMulCache* trimul_cache,
                                      const FusedAttnCache* attn_cache,
                                      const FusedTransitionCache* trans_cache) {
-    { CUDESIGN_PROF_SCOPE("bg.pf.trimul_out", stream);
+    { VPROT_PROF_SCOPE("bg.pf.trimul_out", stream);
       run_trimul_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_mul_out, sh, N, C, true, scratch, trimul_cache); }
-    { CUDESIGN_PROF_SCOPE("bg.pf.trimul_in", stream);
+    { VPROT_PROF_SCOPE("bg.pf.trimul_in", stream);
       run_trimul_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_mul_in, sh, N, C, false, scratch, trimul_cache); }
-    { CUDESIGN_PROF_SCOPE("bg.pf.triattn_start", stream);
+    { VPROT_PROF_SCOPE("bg.pf.triattn_start", stream);
       run_triattn_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_att_start, sh, N, C, tri_h_width, tri_n_heads, true, scratch, attn_cache); }
-    { CUDESIGN_PROF_SCOPE("bg.pf.triattn_end", stream);
+    { VPROT_PROF_SCOPE("bg.pf.triattn_end", stream);
       run_triattn_resadd_bf16(cublas, stream, d_z, d_pair_mask, w.tri_att_end, sh, N, C, tri_h_width, tri_n_heads, false, scratch, attn_cache); }
-    { CUDESIGN_PROF_SCOPE("bg.pf.trans_z", stream);
+    { VPROT_PROF_SCOPE("bg.pf.trans_z", stream);
       run_transition_bf16(cublas, stream, d_z, w.transition_z, sh, d_z, N * N, C, C * 4, C, scratch, /*beta_out=*/1.0f, trans_cache); }
 }
 
@@ -1059,7 +1059,7 @@ void run_pairformer_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
 
     // 2. Single track: BF16 TC AttentionPairBias + Transition_s
     {
-        CUDESIGN_PROF_SCOPE("bg.pf.single_attn", stream);
+        VPROT_PROF_SCOPE("bg.pf.single_attn", stream);
         ArenaScope sc(scratch);
         int NN = N * N;
         int hd = C_s / n_heads_s;
@@ -1086,7 +1086,7 @@ void run_pairformer_layer_bf16(cublasHandle_t cublas, cudaStream_t stream,
         linear_bf16_f32out(cublas, stream, O_bf16, sh.map(w.attn_o_w), nullptr, d_s, N, C_s, C_s, /*beta=*/1.0f);
     }
 
-    { CUDESIGN_PROF_SCOPE("bg.pf.trans_s", stream);
+    { VPROT_PROF_SCOPE("bg.pf.trans_s", stream);
       run_transition_bf16(cublas, stream, d_s, w.transition_s, sh, d_s, N, C_s, C_s * 4, C_s, scratch, /*beta_out=*/1.0f); }
 }
 
@@ -1890,4 +1890,4 @@ void BoltzGenEngine::prepare_design(const BoltzGenHostInputs& in, int recycling_
 }
 
 } // namespace boltzgen
-} // namespace cudesign
+} // namespace vprot

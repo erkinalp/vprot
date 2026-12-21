@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 
 // ============================================================================
 // Shared BF16 Tensor Core & Fused Epilogue Kernels (sm_80 / sm_89 / sm_90 / sm_120+)
@@ -471,4 +471,4 @@ struct BF16Shadow {
     }
 };
 
-} // namespace cudesign
+} // namespace vprot

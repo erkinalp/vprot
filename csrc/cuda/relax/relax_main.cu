@@ -1,4 +1,4 @@
-// cudesign-relax: Native CUDA Amber99SB GPU relaxation (wrapping omm-relax) with one-shot CLI
+// vprot-relax: Native CUDA Amber99SB GPU relaxation (wrapping omm-relax) with one-shot CLI
 // and persistent resident `--serve` JSON-over-stdio daemon mode for vProt v0.2.
 #include "pipeline.h"
 #include "serve_ipc.hpp"
@@ -13,7 +13,7 @@
 #include <string>
 
 using namespace omm_relax;
-using namespace cudesign::serve;
+using namespace vprot::serve;
 
 namespace {
 
@@ -21,7 +21,7 @@ int run_serve_loop() {
     // Initialize CUDA primary context once before signalling readiness
     cudaError_t init_err = cudaFree(nullptr);
     if (init_err != cudaSuccess) {
-        fprintf(stderr, "cudesign-relax: CUDA init failed: %s\n", cudaGetErrorString(init_err));
+        fprintf(stderr, "vprot-relax: CUDA init failed: %s\n", cudaGetErrorString(init_err));
         return 1;
     }
     emit_ready_banner("relax", false, 0.0);
@@ -163,8 +163,8 @@ int main(int argc, char** argv) {
             };
             if (a == "--help" || a == "-h") {
                 printf("usage:\n"
-                       "  cudesign-relax --pdb=<in.pdb> --out=<out.pdb> [--max-outer=3] [--max-iterations=0] [--tolerance=9.99976] [--seed=0]\n"
-                       "  cudesign-relax --serve\n");
+                       "  vprot-relax --pdb=<in.pdb> --out=<out.pdb> [--max-outer=3] [--max-iterations=0] [--tolerance=9.99976] [--seed=0]\n"
+                       "  vprot-relax --serve\n");
                 return 0;
             }
             if (a == "--serve" || a == "serve") serve = true;
@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
             else if (!val("--max-iterations=").empty()) opt.maxIterations = std::stoi(val("--max-iterations="));
             else if (!val("--tolerance=").empty()) opt.tolerance = std::stod(val("--tolerance="));
             else {
-                fprintf(stderr, "Error: cudesign-relax: unknown argument %s (--help)\n", argv[i]);
+                fprintf(stderr, "Error: vprot-relax: unknown argument %s (--help)\n", argv[i]);
                 return 1;
             }
         }
@@ -183,12 +183,12 @@ int main(int argc, char** argv) {
             return run_serve_loop();
         }
         if (in.empty() || out.empty()) {
-            fprintf(stderr, "usage: cudesign-relax --pdb=<in.pdb> --out=<out.pdb> [--max-outer=3] [--max-iterations=0] [--tolerance=9.99976] [--seed=0]\n");
+            fprintf(stderr, "usage: vprot-relax --pdb=<in.pdb> --out=<out.pdb> [--max-outer=3] [--max-iterations=0] [--tolerance=9.99976] [--seed=0]\n");
             return 1;
         }
         std::ifstream f(in);
         if (!f) {
-            fprintf(stderr, "cudesign-relax: cannot read %s\n", in.c_str());
+            fprintf(stderr, "vprot-relax: cannot read %s\n", in.c_str());
             return 1;
         }
         std::string text((std::istreambuf_iterator<char>(f)), {});
@@ -197,14 +197,14 @@ int main(int argc, char** argv) {
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::ofstream of(out);
         if (!of || !(of << writePdb(r.relaxed))) {
-            fprintf(stderr, "cudesign-relax: cannot write %s\n", out.c_str());
+            fprintf(stderr, "vprot-relax: cannot write %s\n", out.c_str());
             return 1;
         }
         printf("{\"initial_energy\": %.4f, \"final_energy\": %.4f, \"rmsd\": %.4f, \"passes\": %d, \"evaluations\": %d, \"residues_with_violations\": %d, \"excluded\": %d, \"seconds\": %.3f}\n",
                r.einit, r.efinal, r.rmsd, r.passes, r.evaluations, r.violatingResidues, r.excluded, dt);
         return 0;
     } catch (const std::exception& e) {
-        fprintf(stderr, "Error: cudesign-relax: %s\n", e.what());
+        fprintf(stderr, "Error: vprot-relax: %s\n", e.what());
         return 1;
     }
 }

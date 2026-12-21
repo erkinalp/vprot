@@ -2,7 +2,7 @@
 
 Generates exact intermediate and output tensors from upstream RosettaCommons/RFantibody
 ProteinMPNN (`third_party/RFantibody/src/rfantibody/proteinmpnn/model/protein_mpnn_utils.py`)
-and compares them layer-by-layer against native CUDA `cudesign-mpnn`.
+and compares them layer-by-layer against native CUDA `vprot-mpnn`.
 """
 from __future__ import annotations
 

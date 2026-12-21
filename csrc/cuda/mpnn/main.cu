@@ -13,8 +13,8 @@
 #include <string>
 #include <vector>
 
-using namespace cudesign;
-using namespace cudesign::mpnn;
+using namespace vprot;
+using namespace vprot::mpnn;
 
 namespace {
 
@@ -45,15 +45,15 @@ void write_raw_file(const std::string& path, const std::vector<T>& data) {
 void print_usage() {
     printf(
         "Usage:\n"
-        "  cudesign-mpnn verify     --weights <file.cudw> --fixture-dir <dir> [--L <L>] [--B <B>]\n"
-        "  cudesign-mpnn bench      --weights <file.cudw> --pdb <file.pdb> [--B 64] [--iters 20] [--loops H1,H2,H3,L1,L2,L3]\n"
-        "  cudesign-mpnn design     --weights <file.cudw> (--pdb <in.pdb> | --quiver <in.qv>) "
+        "  vprot-mpnn verify     --weights <file.cudw> --fixture-dir <dir> [--L <L>] [--B <B>]\n"
+        "  vprot-mpnn bench      --weights <file.cudw> --pdb <file.pdb> [--B 64] [--iters 20] [--loops H1,H2,H3,L1,L2,L3]\n"
+        "  vprot-mpnn design     --weights <file.cudw> (--pdb <in.pdb> | --quiver <in.qv>) "
         "(--out-quiver <out.qv> | --out-pdb <out.pdb>) [--seqs 1] [--temp 1e-6] [--omit CX] [--loops H1,H2,H3,L1,L2,L3]\n"
-        "  cudesign-mpnn multistate --weights <abmpnn.cudw> --pdbs <s0.pdb,s1.pdb,...> --binder-chain <B> "
+        "  vprot-mpnn multistate --weights <abmpnn.cudw> --pdbs <s0.pdb,s1.pdb,...> --binder-chain <B> "
         "--design-positions <1-based ranges, e.g. 26-36,54-61> --out-json <out.json> "
         "[--state-weights 1.0,1.0] [--num-seqs 16] [--temp 0.1] [--omit CX] [--seed 42] [--greedy]\n"
-        "  cudesign-mpnn multistate-verify --weights <file.cudw> --fixture-dir <dir> --num-states <S> --G <G> --B <B> [--temp 0.1] [--greedy]\n"
-        "  cudesign-mpnn serve      --weights <file.cudw> [--K 48] [--model-name mpnn]\n");
+        "  vprot-mpnn multistate-verify --weights <file.cudw> --fixture-dir <dir> --num-states <S> --G <G> --B <B> [--temp 0.1] [--greedy]\n"
+        "  vprot-mpnn serve      --weights <file.cudw> [--K 48] [--model-name mpnn]\n");
 }
 
 int run_verify(int argc, char** argv) {
@@ -595,7 +595,7 @@ int run_multistate(int argc, char** argv) {
     }
     jf << "  ]\n}\n";
     jf.close();
-    printf("[cudesign-mpnn multistate] S=%d states, G=%d designable, B=%d seqs in %.2f ms -> %s\n",
+    printf("[vprot-mpnn multistate] S=%d states, G=%d designable, B=%d seqs in %.2f ms -> %s\n",
            S_states, G, num_seqs, ms, out_json.c_str());
     return 0;
 }
@@ -664,7 +664,7 @@ int run_multistate_verify(int argc, char** argv) {
     for (int s = 0; s < S_states; ++s) {
         write_raw_file(fix_dir + "/cu_s" + std::to_string(s) + "_scores.f32", res.state_scores[s]);
     }
-    printf("[cudesign-mpnn multistate-verify] S=%d G=%d B=%d complete\n", S_states, G, B);
+    printf("[vprot-mpnn multistate-verify] S=%d G=%d B=%d complete\n", S_states, G, B);
     return 0;
 }
 
@@ -684,9 +684,9 @@ std::vector<std::string> split_lines_keep_nl(const std::string& text) {
 }
 
 std::string run_single_mpnn_design_json(ProteinMPNNEngine& eng,
-                                        const cudesign::serve::JsonValue& req,
+                                        const vprot::serve::JsonValue& req,
                                         const std::string& req_id) {
-    using namespace cudesign::serve;
+    using namespace vprot::serve;
     auto t0 = std::chrono::high_resolution_clock::now();
 
     std::string pdb_text = req.get_string("pdb", "");
@@ -835,7 +835,7 @@ std::string run_single_mpnn_design_json(ProteinMPNNEngine& eng,
 }
 
 int run_serve(int argc, char** argv) {
-    using namespace cudesign::serve;
+    using namespace vprot::serve;
     std::string weights_path;
     std::string model_name = "mpnn";
     int K = 48;

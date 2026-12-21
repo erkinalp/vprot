@@ -11,7 +11,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
 static constexpr float kBoltzLnEps = 1e-5f;
@@ -903,7 +903,7 @@ inline void run_diff_transformer_layer_bf16(
                 (!windowed_atom_keys && hd == 48 && Q_len == K_len))) {
         __half* b_mod_f16 = scratch.alloc<__half>(static_cast<size_t>(rows_q) * D);
         {
-            CUDESIGN_PROF_SCOPE(windowed_atom_keys ? "bg.atom.adaln" : "bg.dit.adaln", stream);
+            VPROT_PROF_SCOPE(windowed_atom_keys ? "bg.atom.adaln" : "bg.dit.adaln", stream);
             run_adaln_f16(cublas, stream, a, s_f32, w.adaln, sh, b_mod_f16, rows_q, D, D_cond, scratch, base_rows_q,
                           pre_cond ? pre_cond->attn_scale : nullptr,
                           pre_cond ? pre_cond->attn_bias : nullptr);
@@ -911,7 +911,7 @@ inline void run_diff_transformer_layer_bf16(
 
         float* O_proj = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
         {
-            CUDESIGN_PROF_SCOPE(windowed_atom_keys ? "bg.atom.flash_attn" : "bg.dit.flash_attn", stream);
+            VPROT_PROF_SCOPE(windowed_atom_keys ? "bg.atom.flash_attn" : "bg.dit.flash_attn", stream);
             if (windowed_atom_keys) {
                 launch_flash_atom_attn(cublas, stream, b_mod_f16, w.proj_q_b, bias_h16, mask_k,
                                        *fap, O_proj, B_samp, B_win, base_rows_q, num_heads, hd, scratch);
@@ -922,7 +922,7 @@ inline void run_diff_transformer_layer_bf16(
         }
 
         {
-            CUDESIGN_PROF_SCOPE(windowed_atom_keys ? "bg.atom.out_gate" : "bg.dit.out_gate", stream);
+            VPROT_PROF_SCOPE(windowed_atom_keys ? "bg.atom.out_gate" : "bg.dit.out_gate", stream);
             const float* out_gate = (pre_cond && pre_cond->attn_gate) ? pre_cond->attn_gate : nullptr;
             if (!out_gate) {
                 float* g_tmp = scratch.alloc<float>(static_cast<size_t>(base_rows_q) * D);
@@ -935,7 +935,7 @@ inline void run_diff_transformer_layer_bf16(
         }
 
         {
-            CUDESIGN_PROF_SCOPE(windowed_atom_keys ? "bg.atom.cond_trans" : "bg.dit.cond_trans", stream);
+            VPROT_PROF_SCOPE(windowed_atom_keys ? "bg.atom.cond_trans" : "bg.dit.cond_trans", stream);
             run_conditioned_transition_resadd_bf16(
                 cublas, stream, a, s_f32, s_bf16, w.transition, sh, rows_q, D, D_cond, 2, scratch, base_rows_q,
                 pre_cond ? pre_cond->trans_scale : nullptr,
@@ -948,7 +948,7 @@ inline void run_diff_transformer_layer_bf16(
 
     __nv_bfloat16* b_mod = scratch.alloc<__nv_bfloat16>(static_cast<size_t>(rows_q) * D);
     {
-        CUDESIGN_PROF_SCOPE(windowed_atom_keys ? "bg.atom.adaln" : "bg.dit.adaln", stream);
+        VPROT_PROF_SCOPE(windowed_atom_keys ? "bg.atom.adaln" : "bg.dit.adaln", stream);
         run_adaln_bf16(cublas, stream, a, s_f32, w.adaln, sh, b_mod, rows_q, D, D_cond, scratch, base_rows_q,
                        pre_cond ? pre_cond->attn_scale : nullptr,
                        pre_cond ? pre_cond->attn_bias : nullptr);
@@ -964,7 +964,7 @@ inline void run_diff_transformer_layer_bf16(
     float* O_proj = scratch.alloc<float>(static_cast<size_t>(rows_q) * D);
 
     {
-        CUDESIGN_PROF_SCOPE(windowed_atom_keys ? "bg.atom.qkvg_proj" : "bg.dit.qkvg_proj", stream);
+        VPROT_PROF_SCOPE(windowed_atom_keys ? "bg.atom.qkvg_proj" : "bg.dit.qkvg_proj", stream);
         linear_bf16_bf16out(cublas, stream, b_mod, sh.map(w.proj_q_w), w.proj_q_b, Q, rows_q, D, D);
         linear_bf16_bf16out(cublas, stream, b_mod, sh.map(w.proj_k_w), nullptr, K, rows_q, D, D);
         linear_bf16_bf16out(cublas, stream, b_mod, sh.map(w.proj_v_w), nullptr, V, rows_q, D, D);
@@ -972,7 +972,7 @@ inline void run_diff_transformer_layer_bf16(
     }
 
     {
-        CUDESIGN_PROF_SCOPE(windowed_atom_keys ? "bg.atom.attn_tc" : "bg.dit.attn_tc", stream);
+        VPROT_PROF_SCOPE(windowed_atom_keys ? "bg.atom.attn_tc" : "bg.dit.attn_tc", stream);
         launch_attn_pair_bias_bf16_tc(cublas, stream, Q, K, V, G, bias, mask_k, O_bf16,
                                       B_samp * B_win, Q_len, K_len, num_heads, hd, bias_stride_h, bias_head_off,
                                       scratch, 1e6f, (B_samp > 1) ? B_win : 0,
@@ -980,7 +980,7 @@ inline void run_diff_transformer_layer_bf16(
     }
 
     {
-        CUDESIGN_PROF_SCOPE(windowed_atom_keys ? "bg.atom.out_proj" : "bg.dit.out_proj", stream);
+        VPROT_PROF_SCOPE(windowed_atom_keys ? "bg.atom.out_proj" : "bg.dit.out_proj", stream);
         linear_bf16_f32out(cublas, stream, O_bf16, sh.map(w.proj_o_w), nullptr, O_proj, rows_q, D, D);
         const float* out_gate = (pre_cond && pre_cond->attn_gate) ? pre_cond->attn_gate : nullptr;
         if (!out_gate) {
@@ -994,7 +994,7 @@ inline void run_diff_transformer_layer_bf16(
     }
 
     {
-        CUDESIGN_PROF_SCOPE(windowed_atom_keys ? "bg.atom.cond_trans" : "bg.dit.cond_trans", stream);
+        VPROT_PROF_SCOPE(windowed_atom_keys ? "bg.atom.cond_trans" : "bg.dit.cond_trans", stream);
         run_conditioned_transition_resadd_bf16(
             cublas, stream, a, s_f32, s_bf16, w.transition, sh, rows_q, D, D_cond, 2, scratch, base_rows_q,
             pre_cond ? pre_cond->trans_scale : nullptr,
@@ -1005,4 +1005,4 @@ inline void run_diff_transformer_layer_bf16(
 }
 
 } // namespace boltzgen
-} // namespace cudesign
+} // namespace vprot

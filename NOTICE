@@ -26,7 +26,7 @@ parameters remain governed by their original licenses:
    - Author: Sergey Ovchinnikov (`sokrypton`)
    - License: THE BEER-WARE LICENSE (Revision 42)
      (see `third_party/colabfold-cuda/LICENSE`).
-   - Components: Native CUDA AF3/Boltz-2 (`af3/`), AF2 (`af2/`, `grad/`), RFD4P (`rfd4p/`), OpenMM-compatible Amber99SB GPU relaxer (`omm/relax/` -> `cudesign-relax`)
+   - Components: Native CUDA AF3/Boltz-2 (`af3/`), AF2 (`af2/`, `grad/`), RFD4P (`rfd4p/`), OpenMM-compatible Amber99SB GPU relaxer (`omm/relax/` -> `vprot-relax`)
 
 5. TurboCraft2 (Ariax Bio, LLC)
    - Upstream: https://github.com/cytokineking/TurboCraft2

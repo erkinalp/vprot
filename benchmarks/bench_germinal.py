@@ -368,13 +368,13 @@ def _run_cudesign_stage1(
 
 
 def _run_stage2_abmpnn(target_pdb: Path, framework_pdb: Path, batch_sizes: list[int]) -> dict[str, Any]:
-    """Compare upstream Germinal ColabDesign JAX AbMPNN vs native CUDA cudesign-mpnn multistate."""
+    """Compare upstream Germinal ColabDesign JAX AbMPNN vs native CUDA vprot-mpnn multistate."""
     _install_colabdesign_stubs()
     import jax
     from colabdesign.mpnn import mk_mpnn_model
     from vprot.design.rfantibody.runner import find_native_binary
 
-    mpnn_bin = find_native_binary("cudesign-mpnn")
+    mpnn_bin = find_native_binary("vprot-mpnn")
     assert mpnn_bin is not None
 
     with tempfile.TemporaryDirectory(prefix="bench_abmpnn_") as tmp:
@@ -403,7 +403,7 @@ def _run_stage2_abmpnn(target_pdb: Path, framework_pdb: Path, batch_sizes: list[
                 warm_times.append((time.perf_counter() - t0) * 1000.0)
             up_warm_ms = float(statistics.median(warm_times))
 
-            # Native CUDA cudesign-mpnn multistate (end-to-end subprocess including weight load + GPU decode!)
+            # Native CUDA vprot-mpnn multistate (end-to-end subprocess including weight load + GPU decode!)
             cu_times = []
             for r in range(3):
                 out_json = Path(tmp) / f"cu_B{B}_{r}.json"
@@ -568,13 +568,13 @@ def main() -> None:
     for B, d in s2["batches"].items():
         print(
             f"  [B={B:>2s}] Upstream JAX AbMPNN: cold={d['upstream_jax_cold_ms']:7.1f} ms, warm={d['upstream_jax_warm_ms']:6.1f} ms | "
-            f"cuDesign cudesign-mpnn (e2e w/ load): {d['cudesign_e2e_ms']:5.1f} ms | "
+            f"cuDesign vprot-mpnn (e2e w/ load): {d['cudesign_e2e_ms']:5.1f} ms | "
             f"Speedup: {d['speedup_vs_cold']:.2f}x vs cold, {d['speedup_vs_warm']:.2f}x vs warm",
             flush=True,
         )
 
     # Stage 3 native CUDA Amber99SB relax
-    print("\n--- Stage 3B: Native CUDA Amber99SB GPU Relax (`cudesign-relax`) ---", flush=True)
+    print("\n--- Stage 3B: Native CUDA Amber99SB GPU Relax (`vprot-relax`) ---", flush=True)
     s3 = _invoke_isolated("stage3_relax")
     report["stage3_relax"] = s3
     for label, d in s3.items():

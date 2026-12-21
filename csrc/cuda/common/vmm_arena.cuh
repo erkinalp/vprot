@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 
 // Dynamically resolved CUDA Driver API entry points for Virtual Memory Management (VMM).
 // Avoids link-time dependency on libcuda.so so static-cudart manylinux binaries stay portable.
@@ -588,4 +588,4 @@ private:
     std::vector<VmmChunk> chunks_;
 };
 
-}  // namespace cudesign
+}  // namespace vprot

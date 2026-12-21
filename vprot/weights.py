@@ -130,7 +130,7 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         required_for=(),
         target_relpath="boltzgen/mols",
         raw_relpath="boltzgen/mols.zip",
-        url="https://huggingface.co/boltzgen/inference-data/resolve/main/mols.zip",
+        url="https://huggingface.co/datasets/boltzgen/inference-data/resolve/main/mols.zip",
         packer="zip_extract",
         is_dir=True,
         needs_torch=False,
@@ -177,7 +177,7 @@ def _repo_root() -> Path:
 def default_weights_dir(explicit: Path | str | None = None) -> Path:
     if explicit is not None:
         return Path(explicit)
-    env_dir = os.environ.get("CUDESIGN_WEIGHTS_DIR")
+    env_dir = os.environ.get("VPROT_WEIGHTS_DIR") or os.environ.get("CUDESIGN_WEIGHTS_DIR")
     if env_dir:
         return Path(env_dir)
     repo_w = _repo_root() / "weights"
@@ -292,7 +292,7 @@ def weights_status(
 def _download_file(url: str, dest: Path, *, quiet: bool = False) -> Path:
     """Download `url` atomically to `dest` using stdlib urllib (supports HF_TOKEN)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    headers = {"User-Agent": "cudesign-weights-cli/0.1"}
+    headers = {"User-Agent": "vprot-weights-cli/0.2"}
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if hf_token and "huggingface.co" in url:
         headers["Authorization"] = f"Bearer {hf_token}"
@@ -491,8 +491,8 @@ def setup_weights(
 
 def weights_cli_main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        prog="cudesign weights",
-        description="Inspect, download, and pack model weights for all cuDesign engines.",
+        prog="vprot weights",
+        description="Inspect, download, and pack model weights for all vProt engines.",
     )
     sub = ap.add_subparsers(dest="subcmd")
 

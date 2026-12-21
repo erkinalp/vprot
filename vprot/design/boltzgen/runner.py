@@ -12,7 +12,7 @@ from vprot.design.rfantibody.runner import find_native_binary, run_native_binary
 
 def find_colabfold_cuda_binary(name: str) -> Path | None:
     """Locate a built colabfold-cuda executable (`cf-af3`, `af3-featurise`, etc.)."""
-    env_dir = os.environ.get("CUDESIGN_COLABFOLD_CUDA_DIR")
+    env_dir = os.environ.get("VPROT_COLABFOLD_CUDA_DIR") or os.environ.get("CUDESIGN_COLABFOLD_CUDA_DIR")
     if env_dir:
         for rel in (Path(name), Path("cpp/featurise") / name):
             cand = Path(env_dir) / rel
@@ -38,22 +38,22 @@ def find_colabfold_cuda_binary(name: str) -> Path | None:
 def list_boltzgen_binaries() -> dict[str, Path | None]:
     """Return paths to Phase 2 native binaries (or None if not yet built)."""
     return {
-        "cudesign-boltzif": find_native_binary("cudesign-boltzif"),
-        "cudesign-boltzgen": find_native_binary("cudesign-boltzgen"),
-        "cudesign-mpnn": find_native_binary("cudesign-mpnn"),
+        "vprot-boltzif": find_native_binary("vprot-boltzif"),
+        "vprot-boltzgen": find_native_binary("vprot-boltzgen"),
+        "vprot-mpnn": find_native_binary("vprot-mpnn"),
         "cf-af3": find_colabfold_cuda_binary("cf-af3"),
         "af3-featurise": find_colabfold_cuda_binary("af3-featurise"),
     }
 
 
 def run_boltzif(args: list[str], check: bool = False) -> int:
-    """Run native CUDA BoltzIF (`cudesign-boltzif`) with forwarded CLI arguments."""
-    return run_native_binary("cudesign-boltzif", args, check=check)
+    """Run native CUDA BoltzIF (`vprot-boltzif`) with forwarded CLI arguments."""
+    return run_native_binary("vprot-boltzif", args, check=check)
 
 
 def run_boltzgen(args: list[str], check: bool = False) -> int:
-    """Run native CUDA BoltzGen-1 (`cudesign-boltzgen`) with forwarded CLI arguments."""
-    return run_native_binary("cudesign-boltzgen", args, check=check)
+    """Run native CUDA BoltzGen-1 (`vprot-boltzgen`) with forwarded CLI arguments."""
+    return run_native_binary("vprot-boltzgen", args, check=check)
 
 
 def run_cf_af3(args: list[str], check: bool = False) -> int:

@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
 struct BoltzIFConfig {
@@ -179,4 +179,4 @@ private:
 };
 
 } // namespace boltzgen
-} // namespace cudesign
+} // namespace vprot

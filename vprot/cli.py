@@ -104,7 +104,7 @@ def _build_run_parser() -> argparse.ArgumentParser:
     germ_grp.add_argument("--refold-backend", type=str, choices=["af2", "boltz2"], default=None, help="Blind co-folding backend (af2 or boltz2)")
     germ_grp.add_argument("--af2-weights", type=Path, default=None, help="Explicit AlphaFold2 weights directory")
     germ_grp.add_argument("--abmpnn-weights", type=Path, default=None, help="Explicit abmpnn.cudw path")
-    germ_grp.add_argument("--no-relax", action="store_true", help="Skip native CUDA cudesign-relax Amber99SB relaxation")
+    germ_grp.add_argument("--no-relax", action="store_true", help="Skip native CUDA vprot-relax Amber99SB relaxation")
     germ_grp.add_argument("--n-relax", type=int, default=None, help="Number of GPU Amber99SB relax ensemble runs")
     germ_grp.add_argument("--amber-de", dest="compute_amber_dE", action="store_true", default=None, help="Compute GPU Amber99SB interaction energy ΔE")
 
@@ -247,15 +247,15 @@ def _run_hub_cli(argv: list[str]) -> int:
         print(
             f"[cudesign run] engine={res.engine} precision={res.precision} "
             f"candidates={len(res.candidates)} elapsed={res.elapsed_sec:.2f}s "
-            f"summary={res.out_dir / 'cudesign_run.json'}"
+            f"summary={res.out_dir / 'vprot_run.json'}"
         )
     return int(res.exit_code)
 
 
 def _run_engines_cli(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
-        prog="cudesign engines",
-        description="List registered cuDesign engines, modalities, and native binary/weight readiness.",
+        prog="vprot engines",
+        description="List registered vProt engines, modalities, and native binary/weight readiness.",
     )
     ap.add_argument("--weights-dir", type=Path, default=None, help="Weights root directory to probe")
     ap.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
@@ -278,7 +278,7 @@ def _run_engines_cli(argv: list[str]) -> int:
 
 def _run_relax_cli(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
-        prog="cudesign relax",
+        prog="vprot relax",
         description="Native CUDA Amber99SB GPU relaxation (omm-relax) + optional PyRosetta-free interface scoring.",
     )
     ap.add_argument("--pdb", type=Path, required=True, help="Input protein complex PDB")
@@ -317,20 +317,14 @@ def _run_relax_cli(argv: list[str]) -> int:
 
 def _run_fetch_cli(argv: list[str]) -> int:
     """Fetch SHA-256-verified prebuilt native CUDA binaries from GitHub Releases."""
-    import subprocess
+    from vprot._build.fetch_prebuilt import main as fetch_prebuilt_main
 
-    repo_root = Path(__file__).resolve().parents[1]
-    script = repo_root / "scripts" / "fetch_prebuilt.py"
-    if not script.is_file():
-        print(f"Error: prebuilt fetcher not found at {script}", file=sys.stderr)
-        return 1
     # Default to --all if user didn't pass an explicit artifact selector or --help
-    explicit_flags = {"--all", "--bins-only", "--with-cf-af2", "--with-cudesign-bins", "-h", "--help"}
+    explicit_flags = {"--all", "--bins-only", "--with-cf-af2", "--with-vprot-bins", "--with-cudesign-bins", "-h", "--help"}
     forwarded = list(argv)
     if not any(a in explicit_flags for a in forwarded):
         forwarded = ["--all", *forwarded]
-    proc = subprocess.run([sys.executable, str(script), *forwarded], check=False)
-    return int(proc.returncode)
+    return int(fetch_prebuilt_main(forwarded))
 
 
 def _run_serve_cli(argv: list[str]) -> int:
@@ -471,12 +465,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # Direct passthrough so `--help` and native flags reach CUDA executables unmodified
     if raw and raw[0] == "mpnn":
-        return run_native_binary("cudesign-mpnn", raw[1:])
+        return run_native_binary("vprot-mpnn", raw[1:])
     if raw and raw[0] == "boltzif":
-        return run_native_binary("cudesign-boltzif", raw[1:])
+        return run_native_binary("vprot-boltzif", raw[1:])
     if raw and raw[0] == "boltzgen":
         if len(raw) >= 2 and raw[1] == "ifold":
-            return run_native_binary("cudesign-boltzif", raw[2:])
+            return run_native_binary("vprot-boltzif", raw[2:])
         if len(raw) >= 2 and raw[1] == "refold":
             return run_cf_af3(["--model=boltz2", *raw[2:]])
         if len(raw) >= 2 and raw[1] == "run-all":
@@ -484,12 +478,12 @@ def main(argv: list[str] | None = None) -> int:
 
             return boltzgen_run_all_main(raw[2:])
         if len(raw) >= 2 and raw[1] in ("design", "run"):
-            return run_native_binary("cudesign-boltzgen", raw[2:])
+            return run_native_binary("vprot-boltzgen", raw[2:])
     if len(raw) >= 2 and raw[0] == "rfantibody" and raw[1] in ("run", "rfdiff", "rf2"):
         mapping = {
-            "run": "cudesign-rfab",
-            "rfdiff": "cudesign-rfdiff",
-            "rf2": "cudesign-rf2",
+            "run": "vprot-rfab",
+            "rfdiff": "vprot-rfdiff",
+            "rf2": "vprot-rf2",
         }
         return run_native_binary(mapping[raw[1]], raw[2:])
     if raw and raw[0] in ("bindcraft2", "bc2"):
@@ -525,27 +519,27 @@ def main(argv: list[str] | None = None) -> int:
     p_weights = sub.add_parser("weights", help="Inspect, download, and pack model weights for all cuDesign engines")
     p_weights.add_argument("extra", nargs=argparse.REMAINDER)
 
-    p_mpnn = sub.add_parser("mpnn", help="Run native CUDA ProteinMPNN (cudesign-mpnn)")
+    p_mpnn = sub.add_parser("mpnn", help="Run native CUDA ProteinMPNN (vprot-mpnn)")
     p_mpnn.add_argument("extra", nargs=argparse.REMAINDER)
 
     p_rfab = sub.add_parser("rfantibody", help="Run zero-DGL native CUDA RFantibody engines")
     rfab_sub = p_rfab.add_subparsers(dest="rfab_cmd")
     for sub_name, desc in (
-        ("run", "Resident 3-stage pipeline (cudesign-rfab)"),
-        ("rfdiff", "Zero-DGL RFdiffusion_Ab backbone denoiser (cudesign-rfdiff)"),
-        ("rf2", "Zero-DGL RF2_Ab structure predictor (cudesign-rf2)"),
+        ("run", "Resident 3-stage pipeline (vprot-rfab)"),
+        ("rfdiff", "Zero-DGL RFdiffusion_Ab backbone denoiser (vprot-rfdiff)"),
+        ("rf2", "Zero-DGL RF2_Ab structure predictor (vprot-rf2)"),
     ):
         sp = rfab_sub.add_parser(sub_name, help=desc)
         sp.add_argument("extra", nargs=argparse.REMAINDER)
 
-    p_boltzif = sub.add_parser("boltzif", help="Run native CUDA BoltzIF all-atom inverse folding (cudesign-boltzif)")
+    p_boltzif = sub.add_parser("boltzif", help="Run native CUDA BoltzIF all-atom inverse folding (vprot-boltzif)")
     p_boltzif.add_argument("extra", nargs=argparse.REMAINDER)
 
     p_bgen = sub.add_parser("boltzgen", help="Run native CUDA BoltzGen-1, BoltzIF, and Boltz-2 refolding")
     bgen_sub = p_bgen.add_subparsers(dest="bgen_cmd")
     for sub_name, desc in (
-        ("design", "All-atom BoltzGen-1 diffusion generator (cudesign-boltzgen)"),
-        ("ifold", "All-atom BoltzIF inverse folding (cudesign-boltzif)"),
+        ("design", "All-atom BoltzGen-1 diffusion generator (vprot-boltzgen)"),
+        ("ifold", "All-atom BoltzIF inverse folding (vprot-boltzif)"),
         ("refold", "Boltz-2 structure refolding via cf-af3 --model=boltz2"),
         ("run-all", "Resident end-to-end BoltzGen-1 -> BoltzIF -> optional Boltz-2 refolding pipeline"),
     ):
@@ -584,16 +578,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "mpnn":
-        return run_native_binary("cudesign-mpnn", list(args.extra))
+        return run_native_binary("vprot-mpnn", list(args.extra))
 
     if args.cmd == "boltzif":
-        return run_native_binary("cudesign-boltzif", list(args.extra))
+        return run_native_binary("vprot-boltzif", list(args.extra))
 
     if args.cmd == "boltzgen":
         if args.bgen_cmd == "design":
-            return run_native_binary("cudesign-boltzgen", list(args.extra))
+            return run_native_binary("vprot-boltzgen", list(args.extra))
         if args.bgen_cmd == "ifold":
-            return run_native_binary("cudesign-boltzif", list(args.extra))
+            return run_native_binary("vprot-boltzif", list(args.extra))
         if args.bgen_cmd == "refold":
             return run_cf_af3(["--model=boltz2", *list(args.extra)])
         if args.bgen_cmd == "run-all":
@@ -605,9 +599,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "rfantibody":
         mapping = {
-            "run": "cudesign-rfab",
-            "rfdiff": "cudesign-rfdiff",
-            "rf2": "cudesign-rf2",
+            "run": "vprot-rfab",
+            "rfdiff": "vprot-rfdiff",
+            "rf2": "vprot-rf2",
         }
         if args.rfab_cmd not in mapping:
             p_rfab.print_help()

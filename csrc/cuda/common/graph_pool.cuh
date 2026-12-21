@@ -6,7 +6,7 @@
 #include <list>
 #include <unordered_map>
 
-namespace cudesign {
+namespace vprot {
 
 struct GraphKey {
     uint64_t k0 = 0;
@@ -149,4 +149,4 @@ private:
     uint64_t evictions_ = 0;
 };
 
-}  // namespace cudesign
+}  // namespace vprot

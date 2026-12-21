@@ -1,9 +1,9 @@
 # Prebuilt manylinux_2_28 native binaries for ALL cuDesign engines:
 #   - _core-cp312-cuda{12,13}-{x86_64,aarch64}.so      (BindCraft2 + Germinal AF2-Multimer grad, static libcudart)
 #   - cf-af2-cuda{12,13}-{x86_64,aarch64}              (resident AF2 refolding server)
-#   - cudesign-bins-cuda{12,13}-{x86_64,aarch64}.tar.gz (cudesign-{mpnn,rf2,rfdiff,rfab,test-se3,boltzif,boltzgen,relax} + cf-af3 + af3-featurise)
+#   - vprot-bins-cuda{12,13}-{x86_64,aarch64}.tar.gz (vprot-{mpnn,rf2,rfdiff,rfab,test-se3,boltzif,boltzgen,relax} + cf-af3 + af3-featurise)
 #
-# Published to GitHub Release `native-<hash>` (scripts/source_hash.py) on main or
+# Published to GitHub Release `native-<hash>` (vprot/_build/source_hash.py) on main or
 # manual dispatch, where `cudesign fetch --all` / `scripts/build_ext.sh --all`
 # downloads and SHA-256-verifies them without requiring a local CUDA toolkit.
 name: Native Prebuilt Binaries
@@ -17,8 +17,8 @@ on:
       - "csrc/**"
       - "third_party/colabfold-cuda"
       - "scripts/build_ext.sh"
-      - "scripts/fetch_prebuilt.py"
-      - "scripts/source_hash.py"
+      - "vprot/_build/fetch_prebuilt.py"
+      - "vprot/_build/source_hash.py"
       - ".github/workflows/native.yml"
   pull_request:
     paths:
@@ -26,8 +26,8 @@ on:
       - "csrc/**"
       - "third_party/colabfold-cuda"
       - "scripts/build_ext.sh"
-      - "scripts/fetch_prebuilt.py"
-      - "scripts/source_hash.py"
+      - "vprot/_build/fetch_prebuilt.py"
+      - "vprot/_build/source_hash.py"
       - ".github/workflows/native.yml"
 
 concurrency:
@@ -128,7 +128,7 @@ jobs:
           major="${major%%.*}"
           core_out="_core-cp312-${major}-${{ matrix.arch }}.so"
           cf2_out="cf-af2-${major}-${{ matrix.arch }}"
-          bundle_out="cudesign-bins-${major}-${{ matrix.arch }}.tar.gz"
+          bundle_out="vprot-bins-${major}-${{ matrix.arch }}.tar.gz"
 
           mkdir -p out stage/build stage/third_party/colabfold-cuda
           cp "${core_src}" "out/${core_out}"
@@ -136,7 +136,7 @@ jobs:
           strip --strip-unneeded "out/${core_out}"
           strip "out/${cf2_out}"
 
-          for b in cudesign-mpnn cudesign-rf2 cudesign-rfdiff cudesign-rfab cudesign-test-se3 cudesign-test-vmm cudesign-boltzif cudesign-boltzgen cudesign-relax; do
+          for b in vprot-mpnn vprot-rf2 vprot-rfdiff vprot-rfab vprot-test-se3 vprot-test-vmm vprot-boltzif vprot-boltzgen vprot-relax; do
             test -x "build/${b}"
             cp "build/${b}" "stage/build/${b}"
             strip "stage/build/${b}"
@@ -150,7 +150,7 @@ jobs:
           all_bins=(
             "out/${core_out}"
             "out/${cf2_out}"
-            stage/build/cudesign-*
+            stage/build/vprot-*
             "stage/third_party/colabfold-cuda/cf-af3"
             "stage/third_party/colabfold-cuda/af3-featurise"
           )
@@ -206,7 +206,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          hash="$(python3 scripts/source_hash.py)"
+          hash="$(python3 vprot/_build/source_hash.py)"
           tag="native-${hash}"
           ls -lh out/
           gh release view "${tag}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || \
@@ -214,5 +214,5 @@ jobs:
               --prerelease \
               --target "${GITHUB_SHA}" \
               --title "vProt Native Binaries ${hash}" \
-              --notes "Prebuilt manylinux_2_28 native binaries for all vProt (cuDesign) engines (\`_core\`, \`cf-af2\`, \`cudesign-bins\` including RFantibody, BoltzGen, MPNN/AbMPNN, cudesign-relax, cf-af3, af3-featurise) for source hash \`${hash}\` (CUDA 12.9 & 13.0, x86_64 & aarch64). Install with \`vprot fetch --all\`."
+              --notes "Prebuilt manylinux_2_28 native binaries for all vProt (cuDesign) engines (\`_core\`, \`cf-af2\`, \`vprot-bins\` including RFantibody, BoltzGen, MPNN/AbMPNN, vprot-relax, cf-af3, af3-featurise) for source hash \`${hash}\` (CUDA 12.9 & 13.0, x86_64 & aarch64). Install with \`vprot fetch --all\`."
           gh release upload "${tag}" out/* -R "${GITHUB_REPOSITORY}" --clobber

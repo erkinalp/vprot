@@ -18,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace rfantibody {
 
 inline int aa3_to_rf(const std::string& aa3) {
@@ -852,4 +852,4 @@ public:
 };
 
 } // namespace rfantibody
-} // namespace cudesign
+} // namespace vprot

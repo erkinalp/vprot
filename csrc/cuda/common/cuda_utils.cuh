@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 
 #define CUDA_CHECK(call)                                                       \
     do {                                                                       \
@@ -428,4 +428,4 @@ inline void launch_residual_layernorm_f32(const float* a, const float* b,
         a, b, gamma, beta, row_mask, y, rows, D, eps);
 }
 
-} // namespace cudesign
+} // namespace vprot

@@ -84,7 +84,7 @@ def test_hub_rfantibody_run_and_dry_run(tmp_path: Path, monkeypatch) -> None:
         )
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(hub, "find_native_binary", lambda _n: tmp_path / "cudesign-rfab")
+    monkeypatch.setattr(hub, "find_native_binary", lambda _n: tmp_path / "vprot-rfab")
     monkeypatch.setattr(hub.subprocess, "run", fake_run)
 
     # Dry-run defaults to --fast and resolves weights automatically without running subprocess
@@ -128,7 +128,7 @@ def test_hub_rfantibody_run_and_dry_run(tmp_path: Path, monkeypatch) -> None:
     assert captured[-1][captured[-1].index("--seqs-per-design") + 1] == "3"
     assert len(res.candidates) == 1
     assert res.candidates[0]["design_id"] == "ab_0"
-    assert (out_dir / "cudesign_run.json").is_file()
+    assert (out_dir / "vprot_run.json").is_file()
 
 
 def test_hub_boltzgen_run_and_cli_config_override(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -178,7 +178,7 @@ def test_hub_boltzgen_run_and_cli_config_override(tmp_path: Path, monkeypatch, c
     assert calls[0]["batch_size"] == 4
     assert calls[0]["refold"] is True
     assert calls[0]["boltz2_weights"] == w_dir / "boltz2"
-    summary = json.loads((out_dir / "cudesign_run.json").read_text())
+    summary = json.loads((out_dir / "vprot_run.json").read_text())
     assert summary["engine"] == "boltzgen"
     assert summary["precision"] == "exact"
     assert len(summary["candidates"]) == 1

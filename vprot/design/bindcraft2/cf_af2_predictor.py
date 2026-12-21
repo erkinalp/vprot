@@ -29,7 +29,7 @@ from vprot.design.bindcraft2.weights import residue_geometry_tables
 
 
 def _find_repo_root() -> Path:
-    env_root = os.environ.get("CUDESIGN_ROOT")
+    env_root = os.environ.get("VPROT_ROOT") or os.environ.get("CUDESIGN_ROOT")
     if env_root:
         p = Path(env_root)
         if p.is_dir():
@@ -52,7 +52,7 @@ def find_cf_af2_binary() -> Path | None:
         return p if p.is_file() and os.access(p, os.X_OK) else None
     here = Path(__file__).resolve()
     candidates: list[Path] = []
-    env_cf_dir = os.environ.get("CUDESIGN_COLABFOLD_CUDA_DIR")
+    env_cf_dir = os.environ.get("VPROT_COLABFOLD_CUDA_DIR") or os.environ.get("CUDESIGN_COLABFOLD_CUDA_DIR")
     if env_cf_dir:
         candidates.append(Path(env_cf_dir) / "cf-af2")
     candidates.extend(

@@ -10,7 +10,7 @@
 #   bash scripts/build_ext.sh                          # fetch prebuilt _core or build sm_80;89;90;120
 #   bash scripts/build_ext.sh --all                    # fetch/build ALL cuDesign binaries + _core + cf-af2 + cf-af3
 #   bash scripts/build_ext.sh --with-cf-af2            # also fetch/build cf-af2 refolding binary
-#   bash scripts/build_ext.sh --with-cudesign-bins     # also fetch/build standalone cuDesign C++/CUDA binaries
+#   bash scripts/build_ext.sh --with-vprot-bins     # also fetch/build standalone cuDesign C++/CUDA binaries
 #   bash scripts/build_ext.sh --from-source            # force local nvcc compilation
 #   bash scripts/build_ext.sh --archs 90               # single-arch fast local build (H100/H200)
 #   bash scripts/build_ext.sh --prebuilt-only          # fetch prebuilt only (fail if unavailable)
@@ -25,8 +25,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCHS="${BC2_CUDA_ARCHS:-80;89;90;120}"
 BUILD_CF_AF2="${BC2_BUILD_CF_AF2:-0}"
-BUILD_CF_AF3="${CUDESIGN_BUILD_CF_AF3:-0}"
-BUILD_CUDESIGN_BINS="${CUDESIGN_BUILD_BINS:-0}"
+BUILD_CF_AF3="${VPROT_BUILD_CF_AF3:-0}"
+BUILD_VPROT_BINS="${VPROT_BUILD_BINS:-0}"
 FROM_SOURCE="${BC2_FROM_SOURCE:-0}"
 PREBUILT_ONLY="${BC2_PREBUILT_ONLY:-0}"
 BUILD_DIR="${BC2_BUILD_DIR:-${ROOT}/build_csrc}"
@@ -42,8 +42,8 @@ while (($#)); do
       ARCHS="$2"; FROM_SOURCE=1; shift ;;
     --with-cf-af2) BUILD_CF_AF2=1 ;;
     --with-cf-af3) BUILD_CF_AF3=1 ;;
-    --with-cudesign-bins) BUILD_CUDESIGN_BINS=1 ;;
-    --all) BUILD_CF_AF2=1; BUILD_CF_AF3=1; BUILD_CUDESIGN_BINS=1 ;;
+    --with-vprot-bins) BUILD_VPROT_BINS=1 ;;
+    --all) BUILD_CF_AF2=1; BUILD_CF_AF3=1; BUILD_VPROT_BINS=1 ;;
     --from-source) FROM_SOURCE=1 ;;
     --prebuilt-only) PREBUILT_ONLY=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -76,8 +76,8 @@ fi
 if [[ "${FROM_SOURCE}" != "1" ]]; then
   fetch_args=()
   [[ "${BUILD_CF_AF2}" == "1" ]] && fetch_args+=(--with-cf-af2)
-  [[ "${BUILD_CUDESIGN_BINS}" == "1" || "${BUILD_CF_AF3}" == "1" ]] && fetch_args+=(--with-cudesign-bins)
-  if "${PYTHON_BIN}" "${ROOT}/scripts/fetch_prebuilt.py" "${fetch_args[@]}"; then
+  [[ "${BUILD_VPROT_BINS}" == "1" || "${BUILD_CF_AF3}" == "1" ]] && fetch_args+=(--with-vprot-bins)
+  if "${PYTHON_BIN}" "${ROOT}/vprot/_build/fetch_prebuilt.py" "${fetch_args[@]}"; then
     echo "=== Prebuilt installation complete ==="
     echo "Verify with: cudesign info && cudesign engines"
     exit 0
@@ -128,13 +128,13 @@ if [[ "${BUILD_CF_AF3}" == "1" ]]; then
   bash "${ROOT}/third_party/colabfold-cuda/build.sh" --archs="${cf_archs}" af3
 fi
 
-if [[ "${BUILD_CUDESIGN_BINS}" == "1" ]]; then
+if [[ "${BUILD_VPROT_BINS}" == "1" ]]; then
   echo "=== Building standalone cuDesign CUDA binaries (archs: ${ARCHS}) ==="
   "${CMAKE_BIN}" -S "${ROOT}" -B "${ROOT}/build" \
     -DCMAKE_CUDA_ARCHITECTURES="${ARCHS}" \
-    -DCUDESIGN_STATIC_CUDART=ON
+    -DVPROT_STATIC_CUDART=ON
   "${CMAKE_BIN}" --build "${ROOT}/build" -j"${BC2_BUILD_JOBS:-$(nproc)}"
-  rm -f "${ROOT}/build/.cudesign-bins.srchash"
+  rm -f "${ROOT}/build/.vprot-bins.srchash"
 fi
 
 echo "=== Build complete ==="

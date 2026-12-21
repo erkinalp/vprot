@@ -22,7 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 
 struct FusedTransitionPacked {
     int C = 0;
@@ -424,4 +424,4 @@ inline void launch_fused_transition_resadd(
     }
 }
 
-} // namespace cudesign
+} // namespace vprot

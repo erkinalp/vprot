@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-using namespace cudesign::boltzgen;
+using namespace vprot::boltzgen;
 
 namespace {
 
@@ -279,7 +279,7 @@ int run_verify(int argc, char** argv) {
         else { fprintf(stderr, "Unknown flag for verify: %s\n", a.c_str()); return 1; }
     }
     if (weights.empty() || fixture_dir.empty() || out_dir.empty() || M <= 0 || N <= 0 || recycles < 0) {
-        fprintf(stderr, "Usage: cudesign-boltzgen verify --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--sigma 16.0] [--batch-verify 4] [--fast|--exact]\n");
+        fprintf(stderr, "Usage: vprot-boltzgen verify --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--sigma 16.0] [--batch-verify 4] [--fast|--exact]\n");
         return 1;
     }
 
@@ -339,7 +339,7 @@ int run_verify(int argc, char** argv) {
                 batch_graph_diff = std::max(batch_graph_diff, std::fabs(x_batch_eager[i] - x_batch_graph[i]));
             }
         }
-        printf("[cudesign-boltzgen] batch-verify (B=%d, %s): batch_vs_single_max_diff=%.3e | batch_graph_vs_eager=%.3e\n",
+        printf("[vprot-boltzgen] batch-verify (B=%d, %s): batch_vs_single_max_diff=%.3e | batch_graph_vs_eager=%.3e\n",
                batch_verify, fast_mode ? "bf16-fast" : "fp32-exact", batch_max_diff, batch_graph_diff);
     }
 
@@ -364,7 +364,7 @@ int run_verify(int argc, char** argv) {
     double load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double trunk_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     double step_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    printf("[cudesign-boltzgen] verify complete: M=%d N=%d S=%d rec=%d | load=%.1fms trunk+cond=%.1fms step=%.2fms | graph_vs_eager=%.3e | gpu_used=%.1f MiB\n",
+    printf("[vprot-boltzgen] verify complete: M=%d N=%d S=%d rec=%d | load=%.1fms trunk+cond=%.1fms step=%.2fms | graph_vs_eager=%.3e | gpu_used=%.1f MiB\n",
            M, N, S_msa, recycles, load_ms, trunk_ms, step_ms, graph_max_diff, used_mib);
     return 0;
 }
@@ -390,7 +390,7 @@ int run_bench(int argc, char** argv) {
         else { fprintf(stderr, "Unknown flag for bench: %s\n", a.c_str()); return 1; }
     }
     if (weights.empty() || fixture_dir.empty() || M <= 0 || N <= 0 || steps <= 0 || recycles < 0 || batch_size <= 0) {
-        fprintf(stderr, "Usage: cudesign-boltzgen bench --weights <cudw> --fixture <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--steps 50] [--batch-size 1] [--fast|--exact]\n");
+        fprintf(stderr, "Usage: vprot-boltzgen bench --weights <cudw> --fixture <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--steps 50] [--batch-size 1] [--fast|--exact]\n");
         return 1;
     }
 
@@ -426,7 +426,7 @@ int run_bench(int argc, char** argv) {
     double ms_per_step = diff_ms / steps;
     double ms_per_design = diff_ms / batch_size;
     double designs_per_min = 60000.0 / ms_per_design;
-    printf("[cudesign-boltzgen] bench (%s): M=%d N=%d rec=%d steps=%d B=%d graph=%d | load=%.1fms trunk+cond=%.1fms diff=%.1fms (%.2fms/step, %.1fms/design, %.1f designs/min) | gpu_used=%.1f MiB\n",
+    printf("[vprot-boltzgen] bench (%s): M=%d N=%d rec=%d steps=%d B=%d graph=%d | load=%.1fms trunk+cond=%.1fms diff=%.1fms (%.2fms/step, %.1fms/design, %.1f designs/min) | gpu_used=%.1f MiB\n",
            fast_mode ? "bf16-fast" : "fp32-exact", M, N, recycles, steps, batch_size, use_graph ? 1 : 0,
            load_ms, trunk_ms, diff_ms, ms_per_step, ms_per_design, designs_per_min, used_mib);
     return 0;
@@ -458,7 +458,7 @@ int run_sample(int argc, char** argv) {
     }
     if (weights.empty() || fixture_dir.empty() || out_dir.empty() || M <= 0 || N <= 0 || steps <= 0 ||
         recycles < 0 || num_designs <= 0 || batch_size <= 0) {
-        fprintf(stderr, "Usage: cudesign-boltzgen sample --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--steps 500] [--num-designs 4] [--batch-size 4] [--seed 42] [--fast|--exact]\n");
+        fprintf(stderr, "Usage: vprot-boltzgen sample --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--steps 500] [--num-designs 4] [--batch-size 4] [--seed 42] [--fast|--exact]\n");
         return 1;
     }
 
@@ -498,7 +498,7 @@ int run_sample(int argc, char** argv) {
     double load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double trunk_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     double edm_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    printf("[cudesign-boltzgen] sample (%s): num_designs=%d B=%d steps=%d | load=%.1fms trunk+cond=%.1fms edm=%.1fms (%.1fms/design) | gpu_used=%.1f MiB\n",
+    printf("[vprot-boltzgen] sample (%s): num_designs=%d B=%d steps=%d | load=%.1fms trunk+cond=%.1fms edm=%.1fms (%.1fms/design) | gpu_used=%.1f MiB\n",
            fast_mode ? "bf16-fast" : "fp32-exact", num_designs, batch_size, steps,
            load_ms, trunk_ms, edm_ms, edm_ms / num_designs, used_mib);
     return 0;
@@ -540,7 +540,7 @@ int run_all(int argc, char** argv) {
         M <= 0 || N <= 0 || steps <= 0 || recycles < 0 || num_designs <= 0 || batch_size <= 0 ||
         seqs_per_design <= 0 || temp <= 0.0f) {
         fprintf(stderr,
-                "Usage: cudesign-boltzgen run-all --weights <boltzgen.cudw> --if-weights <boltzif.cudw> "
+                "Usage: vprot-boltzgen run-all --weights <boltzgen.cudw> --if-weights <boltzif.cudw> "
                 "--fixture <dir> --out-dir <dir> --M <M> --N <N> [--S 1] [--recycles 3] [--steps 500] "
                 "[--num-designs 4] [--batch-size 4] [--seqs-per-design 4] [--temp 0.1] [--greedy] [--seed 42] [--fast|--exact]\n");
         return 1;
@@ -701,7 +701,7 @@ int run_all(int argc, char** argv) {
     jf.close();
     if (!jf) throw std::runtime_error("Failed to flush designs.json");
 
-    printf("[cudesign-boltzgen] run-all (%s): designs=%d (B=%d, steps=%d) x %d seqs = %d candidates | "
+    printf("[vprot-boltzgen] run-all (%s): designs=%d (B=%d, steps=%d) x %d seqs = %d candidates | "
            "load=%.1fms trunk+cond=%.1fms edm=%.1fms boltzif=%.1fms total=%.1fms | gpu_used=%.1f MiB\n",
            fast_mode ? "bf16-fast" : "fp32-exact", num_designs, batch_size, steps, seqs_per_design,
            num_designs * seqs_per_design, load_ms, trunk_ms, edm_ms, bif_ms, total_ms, used_mib);
@@ -709,7 +709,7 @@ int run_all(int argc, char** argv) {
 }
 
 int run_serve(int argc, char** argv) {
-    using namespace cudesign::serve;
+    using namespace vprot::serve;
     std::string weights, if_weights;
     bool fast_mode = true;
     for (int i = 2; i < argc; ++i) {
@@ -720,7 +720,7 @@ int run_serve(int argc, char** argv) {
         else if (a == "--exact") fast_mode = false;
     }
     if (weights.empty()) {
-        fprintf(stderr, "Usage: cudesign-boltzgen serve --weights <bg.cudw> [--if-weights <if.cudw>] [--fast|--exact]\n");
+        fprintf(stderr, "Usage: vprot-boltzgen serve --weights <bg.cudw> [--if-weights <if.cudw>] [--fast|--exact]\n");
         return 1;
     }
 
@@ -961,7 +961,7 @@ int main(int argc, char** argv) {
         if (cmd == "run-all") return run_all(argc, argv);
         if (cmd == "serve" || cmd == "--serve") return run_serve(argc, argv);
         fprintf(stderr,
-                "cudesign-boltzgen: Native C++/CUDA BoltzGen-1 all-atom Pairformer + EDM + BoltzIF engine\n"
+                "vprot-boltzgen: Native C++/CUDA BoltzGen-1 all-atom Pairformer + EDM + BoltzIF engine\n"
                 "Subcommands:\n"
                 "  verify   Verify stage-by-stage parity (default: --fast; pass --exact for strict FP32)\n"
                 "  bench    Benchmark trunk + batched CUDA-Graphed EDM sampling latency & VRAM\n"

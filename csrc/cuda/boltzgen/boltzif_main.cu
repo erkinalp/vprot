@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-using namespace cudesign::boltzgen;
+using namespace vprot::boltzgen;
 
 namespace {
 
@@ -90,7 +90,7 @@ int run_verify(int argc, char** argv) {
         else if (a == "--greedy") greedy = true;
     }
     if (weights.empty() || fixture_dir.empty() || out_dir.empty() || M <= 0 || N <= 0) {
-        fprintf(stderr, "Usage: cudesign-boltzif verify --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--B 1] [--greedy | --temp 0.1]\n");
+        fprintf(stderr, "Usage: vprot-boltzif verify --weights <cudw> --fixture <dir> --out-dir <dir> --M <M> --N <N> [--B 1] [--greedy | --temp 0.1]\n");
         return 1;
     }
 
@@ -134,7 +134,7 @@ int run_verify(int argc, char** argv) {
     double load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double enc_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     double dec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    printf("[cudesign-boltzif] verify complete: M=%d N=%d Nv=%d K=%d B=%d | load=%.2fms encode=%.2fms decode=%.2fms -> %s\n",
+    printf("[vprot-boltzif] verify complete: M=%d N=%d Nv=%d K=%d B=%d | load=%.2fms encode=%.2fms decode=%.2fms -> %s\n",
            M, N, dbg.N_valid, dbg.K, B, load_ms, enc_ms, dec_ms, out_dir.c_str());
     return 0;
 }
@@ -154,7 +154,7 @@ int run_bench(int argc, char** argv) {
         else if (a == "--temp" && i + 1 < argc) temp = std::stof(argv[++i]);
     }
     if (weights.empty() || fixture_dir.empty() || M <= 0 || N <= 0 || B <= 0 || iters <= 0) {
-        fprintf(stderr, "Usage: cudesign-boltzif bench --weights <cudw> --fixture <dir> --M <M> --N <N> [--B 64] [--iters 10]\n");
+        fprintf(stderr, "Usage: vprot-boltzif bench --weights <cudw> --fixture <dir> --M <M> --N <N> [--B 64] [--iters 10]\n");
         return 1;
     }
 
@@ -187,7 +187,7 @@ int run_bench(int argc, char** argv) {
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     double used_mib = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
-    printf("[cudesign-boltzif] bench: M=%d N=%d B=%d | load=%.2fms | avg=%.2fms (%.1f seq/s) | gpu_used=%.1f MiB\n",
+    printf("[vprot-boltzif] bench: M=%d N=%d B=%d | load=%.2fms | avg=%.2fms (%.1f seq/s) | gpu_used=%.1f MiB\n",
            M, N, B, load_ms, avg_ms, seq_per_s, used_mib);
     return 0;
 }
@@ -212,14 +212,14 @@ char boltz_tok_to_aa(int32_t tok, int32_t mol_type) {
 }
 
 int run_serve(int argc, char** argv) {
-    using namespace cudesign::serve;
+    using namespace vprot::serve;
     std::string weights;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--weights" && i + 1 < argc) weights = argv[++i];
     }
     if (weights.empty()) {
-        fprintf(stderr, "Usage: cudesign-boltzif serve --weights <cudw>\n");
+        fprintf(stderr, "Usage: vprot-boltzif serve --weights <cudw>\n");
         return 1;
     }
 
@@ -336,7 +336,7 @@ int main(int argc, char** argv) {
         if (cmd == "bench") return run_bench(argc, argv);
         if (cmd == "serve" || cmd == "--serve") return run_serve(argc, argv);
         fprintf(stderr,
-                "cudesign-boltzif: Native C++/CUDA BoltzIF all-atom inverse folding engine\n"
+                "vprot-boltzif: Native C++/CUDA BoltzIF all-atom inverse folding engine\n"
                 "Subcommands:\n"
                 "  verify   Verify exact FP32 parity against upstream boltzgen1_ifold.ckpt fixture\n"
                 "  bench    Benchmark batched all-atom inverse folding throughput (seq/s)\n"

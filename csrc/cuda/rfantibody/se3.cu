@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace rfantibody {
 
 namespace {
@@ -1729,4 +1729,4 @@ void se3_transformer_forward_f32(
 }
 
 } // namespace rfantibody
-} // namespace cudesign
+} // namespace vprot

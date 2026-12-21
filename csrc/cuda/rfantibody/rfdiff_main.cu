@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-using namespace cudesign;
-using namespace cudesign::rfantibody;
+using namespace vprot;
+using namespace vprot::rfantibody;
 
 namespace {
 
@@ -86,8 +86,8 @@ int main(int argc, char** argv) {
     if (cmd.empty() || weights_path.empty() || fix_dir.empty() || L <= 0 || steps < 1) {
         fprintf(stderr,
                 "Usage:\n"
-                "  cudesign-rfdiff verify --weights <rfdiffusion_ab.cudw> --fixture-dir <dir> --L <L> [--out-dir <dir>] [--cuda-graph] [--fast|--exact]\n"
-                "  cudesign-rfdiff bench  --weights <rfdiffusion_ab.cudw> --fixture-dir <dir> --L <L> [--steps 50] [--cuda-graph] [--fast|--exact]\n");
+                "  vprot-rfdiff verify --weights <rfdiffusion_ab.cudw> --fixture-dir <dir> --L <L> [--out-dir <dir>] [--cuda-graph] [--fast|--exact]\n"
+                "  vprot-rfdiff bench  --weights <rfdiffusion_ab.cudw> --fixture-dir <dir> --L <L> [--steps 50] [--cuda-graph] [--fast|--exact]\n");
         return 1;
     }
 
@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
     eng.load_weights(weights_path, RFdiffConfig{}, fast_mode);
     auto t_load1 = std::chrono::high_resolution_clock::now();
     double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
-    printf("[cudesign-rfdiff] Loaded %s (%s) in %.1f ms\n",
+    printf("[vprot-rfdiff] Loaded %s (%s) in %.1f ms\n",
            weights_path.c_str(), fast_mode ? "bf16-fast" : "fp32-exact", load_ms);
 
     auto diff_mask = read_raw<uint8_t>(fix_dir + "/diffusion_mask.u8");
@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
         auto t0 = std::chrono::high_resolution_clock::now();
         auto out50 = eng.forward_step(as_inputs(s50, L, diff_mask.data(), false), false, &dbg50);
         auto t1 = std::chrono::high_resolution_clock::now();
-        printf("[cudesign-rfdiff] step t=50 (%s, eager): mean_pLDDT=%.6f in %.1f ms\n",
+        printf("[vprot-rfdiff] step t=50 (%s, eager): mean_pLDDT=%.6f in %.1f ms\n",
                fast_mode ? "bf16-fast" : "fp32-exact", out50.mean_plddt,
                std::chrono::duration<double, std::milli>(t1 - t0).count());
 
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
         auto t2 = std::chrono::high_resolution_clock::now();
         auto out49 = eng.forward_step(as_inputs(s49, L, diff_mask.data(), true), false, &dbg49);
         auto t3 = std::chrono::high_resolution_clock::now();
-        printf("[cudesign-rfdiff] step t=49 (%s, eager, selfcond): mean_pLDDT=%.6f in %.1f ms\n",
+        printf("[vprot-rfdiff] step t=49 (%s, eager, selfcond): mean_pLDDT=%.6f in %.1f ms\n",
                fast_mode ? "bf16-fast" : "fp32-exact", out49.mean_plddt,
                std::chrono::duration<double, std::milli>(t3 - t2).count());
 
@@ -129,7 +129,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < out49.px0_bb.size(); ++i) {
             max_graph_diff = std::max(max_graph_diff, std::fabs(out49.px0_bb[i] - out49_g.px0_bb[i]));
         }
-        printf("[cudesign-rfdiff] CUDA Graph vs eager max_abs(px0_bb)=%.3e\n", max_graph_diff);
+        printf("[vprot-rfdiff] CUDA Graph vs eager max_abs(px0_bb)=%.3e\n", max_graph_diff);
 
         // Verify native GPU xyz_to_t2d + correct_selfcond against upstream s49_t2d.f32
         auto xyz_true = read_raw<float>(fix_dir + "/xyz_true_bb.f32");
@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaDeviceSynchronize());
         auto t1 = std::chrono::high_resolution_clock::now();
         double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        printf("[cudesign-rfdiff] bench (%s, L=%d, steps=%d, cuda_graph=%s): %.1f ms total (%.2f ms/step), gpu_used=%.1f MiB\n",
+        printf("[vprot-rfdiff] bench (%s, L=%d, steps=%d, cuda_graph=%s): %.1f ms total (%.2f ms/step), gpu_used=%.1f MiB\n",
                fast_mode ? "bf16-fast" : "fp32-exact", L, steps, use_graph ? "ON" : "OFF", total_ms, total_ms / steps, used_mib);
     }
 

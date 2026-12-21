@@ -3,7 +3,7 @@
 Pure Python stdlib — safe to invoke from CI and install scripts before any
 third-party packages are installed:
 
-    python3 scripts/source_hash.py
+    python3 vprot/_build/source_hash.py
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _SOURCE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("csrc", ("CMakeLists.txt", "*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")),

@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 
 // Backend-agnostic CUDW v1 binary weight pack reader.
 // File format ("CUDW" v1):
@@ -112,4 +112,4 @@ inline void read_cudw_slab_into(std::ifstream& f,
     }
 }
 
-}  // namespace cudesign
+}  // namespace vprot

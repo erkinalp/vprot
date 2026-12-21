@@ -1,7 +1,7 @@
 """End-to-end GPU verification & cold-vs-warm latency benchmark for vProt v0.2.
 
 Verifies on real GPU hardware:
-  1. CUDA VMM virtualized arena (`cudesign-test-vmm`): 2 MiB physical pages, non-relocating
+  1. CUDA VMM virtualized arena (`vprot-test-vmm`): 2 MiB physical pages, non-relocating
      growth with live CUDA Graph replay, real driver VRAM reclamation via trim(), LRU GraphPool.
   2. Paired cold CLI subprocess vs warm resident `vprot serve` latencies:
      - ProteinMPNN (`mpnn`) single + 8-way concurrent length-bucketed batch coalescing
@@ -101,8 +101,8 @@ def main() -> int:
     # ------------------------------------------------------------------
     # 1. CUDA VMM Virtualized Arena + LruGraphPool standalone verification
     # ------------------------------------------------------------------
-    print("\n[1/6] Running cudesign-test-vmm (CUDA VMM 2 MiB pages + live CUDA Graph replay + physical trim)...", flush=True)
-    _, proc = _run_cmd_ms([str(REPO / "build" / "cudesign-test-vmm")], env)
+    print("\n[1/6] Running vprot-test-vmm (CUDA VMM 2 MiB pages + live CUDA Graph replay + physical trim)...", flush=True)
+    _, proc = _run_cmd_ms([str(REPO / "build" / "vprot-test-vmm")], env)
     vmm_res = json.loads(proc.stdout.strip().splitlines()[-1])
     assert vmm_res["ok"] is True
     assert vmm_res["vmm_active"] is True
@@ -131,7 +131,7 @@ def main() -> int:
     for i in range(3):
         ms1, _ = _run_cmd_ms(
             [
-                str(REPO / "build" / "cudesign-mpnn"),
+                str(REPO / "build" / "vprot-mpnn"),
                 "design",
                 "--weights", str(mpnn_w),
                 "--pdb", str(vhh_pdb),
@@ -144,7 +144,7 @@ def main() -> int:
         cold_mpnn_b1.append(ms1)
         ms8, _ = _run_cmd_ms(
             [
-                str(REPO / "build" / "cudesign-mpnn"),
+                str(REPO / "build" / "vprot-mpnn"),
                 "design",
                 "--weights", str(mpnn_w),
                 "--pdb", str(vhh_pdb),
@@ -161,7 +161,7 @@ def main() -> int:
     for i in range(3):
         msr, pr = _run_cmd_ms(
             [
-                str(REPO / "build" / "cudesign-relax"),
+                str(REPO / "build" / "vprot-relax"),
                 f"--pdb={pdl1_pdb}",
                 f"--out={OUT_DIR / f'cold_relax_{i}.pdb'}",
                 "--seed=0",
@@ -175,7 +175,7 @@ def main() -> int:
     for i in range(3):
         msa, _ = _run_cmd_ms(
             [
-                str(REPO / "build" / "cudesign-mpnn"),
+                str(REPO / "build" / "vprot-mpnn"),
                 "multistate",
                 "--weights", str(abmpnn_w),
                 "--pdbs", f"{vhh_pdb},{vhh_pdb}",
@@ -193,7 +193,7 @@ def main() -> int:
     for i in range(3):
         msb, _ = _run_cmd_ms(
             [
-                str(REPO / "build" / "cudesign-boltzif"),
+                str(REPO / "build" / "vprot-boltzif"),
                 "verify",
                 "--weights", str(boltzif_w),
                 "--fixture", str(boltzif_fix),

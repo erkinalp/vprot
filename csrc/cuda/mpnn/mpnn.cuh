@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace mpnn {
 
 struct MpnnConfig {
@@ -206,4 +206,4 @@ private:
 };
 
 } // namespace mpnn
-} // namespace cudesign
+} // namespace vprot

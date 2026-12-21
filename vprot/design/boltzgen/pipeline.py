@@ -3,7 +3,7 @@
 Orchestrates:
   1. Optional YAML featurization with BoltzMasker (or consumes a pre-featurized fixture directory
      with zero PyTorch).
-  2. Single resident GPU `cudesign-boltzgen run-all` invocation executing:
+  2. Single resident GPU `vprot-boltzgen run-all` invocation executing:
        - BoltzGen-1 Pairformer trunk + DiffusionConditioning (once),
        - Batched CUDA-Graphed EDM reverse diffusion (`--batch-size B`),
        - Resident BoltzIF batched inverse folding (atom14 -> backbone_only compaction, zero reload).
@@ -251,9 +251,9 @@ def run_boltzgen_pipeline(
     if S_msa <= 0:
         raise ValueError(f"S_msa must be > 0, got {S_msa}")
 
-    bg_bin = find_native_binary("cudesign-boltzgen")
+    bg_bin = find_native_binary("vprot-boltzgen")
     if bg_bin is None:
-        raise FileNotFoundError("Native binary 'cudesign-boltzgen' not found. Build with `cmake --build build`.")
+        raise FileNotFoundError("Native binary 'vprot-boltzgen' not found. Build with `cmake --build build`.")
 
     cmd = [
         str(bg_bin),

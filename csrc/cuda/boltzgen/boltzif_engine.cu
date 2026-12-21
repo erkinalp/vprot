@@ -7,7 +7,7 @@
 #include <random>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
 namespace {
@@ -879,4 +879,4 @@ void BoltzIFEngine::sample_batched(int B,
 }
 
 } // namespace boltzgen
-} // namespace cudesign
+} // namespace vprot

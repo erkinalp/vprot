@@ -2,7 +2,7 @@
 """
 Lossless CPU Oracle Verification for Native C++ AbPose Featurizer (`ab_pose.hpp`).
 
-Compares `./build/cudesign-rfab featurize-verify` directly against upstream
+Compares `./build/vprot-rfab featurize-verify` directly against upstream
 `RosettaCommons/RFantibody` `AbSampler.sample_init()` + `AbSampler._preprocess()`
 on BOTH:
   1. VHH Nanobody (`h-NbBCII10.pdb` + `rsv_site3.pdb`) — shrinking + keeping + expanding loops
@@ -36,7 +36,7 @@ from rfantibody.rfdiffusion.inference import model_runners  # noqa: E402
 EXAMPLE_DIR = ROOT / "third_party" / "RFantibody" / "scripts" / "examples" / "example_inputs"
 RFDIFF_CKPT = ROOT / "weights" / "rfantibody" / "RFdiffusion_Ab.pt"
 CONF_DIR = ROOT / "third_party" / "RFantibody" / "scripts" / "config" / "inference"
-BIN_RFAB = ROOT / "build" / "cudesign-rfab"
+BIN_RFAB = ROOT / "build" / "vprot-rfab"
 
 
 def run_case(name: str, target_pdb: Path, framework_pdb: Path, design_loops: list[str], hotspots: list[str]):

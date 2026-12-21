@@ -4,7 +4,7 @@
 Generates strict IEEE FP32 (allow_tf32=False) reference inputs and outputs for:
   - Step t=50 (non-selfcond) with stage-by-stage intermediate dumps
   - Step t=49 (selfcond: msa_prev + process_selfcond + correct_selfcond)
-on antibody/nanobody complexes, and compares native CUDA `cudesign-rfdiff` outputs
+on antibody/nanobody complexes, and compares native CUDA `vprot-rfdiff` outputs
 against the upstream PyTorch/DGL oracle.
 """
 

@@ -11,9 +11,9 @@
 #include <utility>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 
-// Lightweight opt-in GPU op profiler activated ONLY when CUDESIGN_PROFILE_OPS=1.
+// Lightweight opt-in GPU op profiler activated ONLY when VPROT_PROFILE_OPS=1.
 // Automatically skips timing during CUDA Graph capture and has zero overhead when disabled.
 class OpProfiler {
 public:
@@ -29,7 +29,7 @@ public:
 
     static bool enabled() {
         static const bool on = []() {
-            const char* env = std::getenv("CUDESIGN_PROFILE_OPS");
+            const char* env = std::getenv("VPROT_PROFILE_OPS");
             return env && env[0] == '1';
         }();
         return on;
@@ -112,9 +112,9 @@ private:
     bool active_;
 };
 
-} // namespace cudesign
+} // namespace vprot
 
 #define CUDESIGN_PROF_CONCAT_INNER(a, b) a##b
 #define CUDESIGN_PROF_CONCAT(a, b) CUDESIGN_PROF_CONCAT_INNER(a, b)
-#define CUDESIGN_PROF_SCOPE(name, stream) \
-    ::cudesign::ScopedOpTimer CUDESIGN_PROF_CONCAT(_cd_prof_, __LINE__)(name, stream)
+#define VPROT_PROF_SCOPE(name, stream) \
+    ::vprot::ScopedOpTimer CUDESIGN_PROF_CONCAT(_cd_prof_, __LINE__)(name, stream)

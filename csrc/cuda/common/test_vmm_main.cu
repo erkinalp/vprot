@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <vector>
 
-using namespace cudesign;
+using namespace vprot;
 
 namespace {
 

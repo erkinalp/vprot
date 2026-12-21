@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace rfantibody {
 
 constexpr float kRfLnEps = 1e-5f;
@@ -2106,4 +2106,4 @@ __global__ inline void compute_topk_adj_kernel(
 }
 
 } // namespace rfantibody
-} // namespace cudesign
+} // namespace vprot

@@ -19,9 +19,9 @@
 #include <string>
 #include <vector>
 
-using namespace cudesign;
-using namespace cudesign::mpnn;
-using namespace cudesign::rfantibody;
+using namespace vprot;
+using namespace vprot::mpnn;
+using namespace vprot::rfantibody;
 
 namespace {
 
@@ -451,7 +451,7 @@ int run_mpnn_rf2(int argc, char** argv) {
     bool fast_mode = true, use_graph = true;
     uint64_t seed = 42;
     auto print_usage = []() {
-        fprintf(stderr, "Usage: cudesign-rfab run-mpnn-rf2 --mpnn-weights <w> --rf2-weights <w> "
+        fprintf(stderr, "Usage: vprot-rfab run-mpnn-rf2 --mpnn-weights <w> --rf2-weights <w> "
                         "--input <pdb|qv> --out-quiver <out.qv> [--loops H1,H2,H3,L1,L2,L3] "
                         "[--seqs-per-struct 2] [--recycles 10] [--temp 0.1] [--seed 42] [--fast|--exact] [--no-cuda-graph]\n");
     };
@@ -572,7 +572,7 @@ int run_mpnn_rf2(int argc, char** argv) {
             std::snprintf(sbuf, sizeof(sbuf), "plddt=%.4f|i_pae=%.4f|best_cycle=%d",
                           best.mean_plddt, best.i_pae, best_cyc);
             score_lines.emplace_back(sbuf);
-            printf("[cudesign-rfab] %s: pLDDT=%.4f i_pAE=%.4f (best_cycle=%d)\n",
+            printf("[vprot-rfab] %s: pLDDT=%.4f i_pAE=%.4f (best_cycle=%d)\n",
                    tag.c_str(), best.mean_plddt, best.i_pae, best_cyc);
         }
     }
@@ -584,7 +584,7 @@ int run_mpnn_rf2(int argc, char** argv) {
     double used_mib = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
     double load_ms = std::chrono::duration<double, std::milli>(t_loaded - t_start).count();
     double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-    printf("[cudesign-rfab] Resident MPNN->RF2 complete: %zu designs -> %s | load=%.1fms mpnn=%.1fms rf2=%.1fms total=%.1fms gpu_used=%.1f MiB (0 intermediate PDBs)\n",
+    printf("[vprot-rfab] Resident MPNN->RF2 complete: %zu designs -> %s | load=%.1fms mpnn=%.1fms rf2=%.1fms total=%.1fms gpu_used=%.1f MiB (0 intermediate PDBs)\n",
            out_recs.size(), out_qv.c_str(), load_ms, mpnn_ms, rf2_ms, total_ms, used_mib);
     return 0;
 }
@@ -631,7 +631,7 @@ int run_featurize_verify(int argc, char** argv) {
     uint64_t seed = 0;
     auto print_usage = []() {
         fprintf(stderr,
-                "Usage: cudesign-rfab featurize-verify --target <target.pdb> --framework <framework.pdb> "
+                "Usage: vprot-rfab featurize-verify --target <target.pdb> --framework <framework.pdb> "
                 "--design-loops <csv> --out-dir <dir> [--hotspots <csv>] [--forced-lengths <csv>] "
                 "[--xyz-init-override <f32>] [--T 50] [--seed 0]\n");
     };
@@ -729,7 +729,7 @@ int run_featurize_verify(int argc, char** argv) {
         jf << "}\n";
         jf << "}\n";
     }
-    printf("[cudesign-rfab] featurize-verify complete: L=%d binderlen=%d -> %s\n",
+    printf("[vprot-rfab] featurize-verify complete: L=%d binderlen=%d -> %s\n",
            init.L, init.binderlen, out_dir.c_str());
     return 0;
 }
@@ -748,12 +748,12 @@ int run_all(int argc, char** argv) {
     auto print_usage = []() {
         fprintf(stderr,
                 "Usage (standalone zero-Python mode):\n"
-                "  cudesign-rfab run-all --rfdiff-weights <w> --mpnn-weights <w> --rf2-weights <w>\n"
+                "  vprot-rfab run-all --rfdiff-weights <w> --mpnn-weights <w> --rf2-weights <w>\n"
                 "    --target <target.pdb> --framework <framework.pdb> --design-loops \"H1:7,H2:6,H3:5-13\"\n"
                 "    [--hotspots \"T305,T456\"] --out-quiver <out.qv>\n"
                 "    [--num-designs 1] [--T 50] [--seqs-per-design 2] [--recycles 10] [--seed 42] [--fast|--exact] [--no-cuda-graph]\n"
                 "\nUsage (legacy pre-featurized init-dir mode):\n"
-                "  cudesign-rfab run-all --rfdiff-weights <w> --mpnn-weights <w> --rf2-weights <w>\n"
+                "  vprot-rfab run-all --rfdiff-weights <w> --mpnn-weights <w> --rf2-weights <w>\n"
                 "    --init-dir <dir> --template-pdb <hlt.pdb> --L <L> --out-quiver <out.qv>\n");
     };
     auto need_val = [&](int& i, const std::string& flag) -> const char* {
@@ -913,7 +913,7 @@ int run_all(int argc, char** argv) {
                 if (!lstr.empty()) lstr += ", ";
                 lstr += kv.first + ":" + std::to_string(kv.second);
             }
-            printf("[cudesign-rfab] design %d: L=%d (binder=%d) loops=[%s]\n",
+            printf("[vprot-rfab] design %d: L=%d (binder=%d) loops=[%s]\n",
                    d, cur_init.L, cur_init.binderlen, lstr.c_str());
         } else {
             cur_init = legacy_init;
@@ -1003,7 +1003,7 @@ int run_all(int argc, char** argv) {
             std::snprintf(sbuf, sizeof(sbuf), "rfdiff_plddt=%.4f|plddt=%.4f|i_pae=%.4f|best_cycle=%d",
                           rfdiff_plddt, best.mean_plddt, best.i_pae, best_cyc);
             score_lines.emplace_back(sbuf);
-            printf("[cudesign-rfab] %s: rfdiff_pLDDT=%.4f RF2_pLDDT=%.4f i_pAE=%.4f\n",
+            printf("[vprot-rfab] %s: rfdiff_pLDDT=%.4f RF2_pLDDT=%.4f i_pAE=%.4f\n",
                    tag.c_str(), rfdiff_plddt, best.mean_plddt, best.i_pae);
         }
     }
@@ -1015,7 +1015,7 @@ int run_all(int argc, char** argv) {
     double used_mib = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
     double load_ms = std::chrono::duration<double, std::milli>(t_loaded - t_start).count();
     double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-    printf("[cudesign-rfab] Resident 3-Stage Pipeline (%s) complete: %zu scored designs -> %s\n"
+    printf("[vprot-rfab] Resident 3-Stage Pipeline (%s) complete: %zu scored designs -> %s\n"
            "  load=%.1fms | AbPose=%.2fms | RFdiffusion_Ab=%.1fms | ProteinMPNN=%.1fms | RF2_Ab=%.1fms | total=%.1fms | gpu_used=%.1f MiB (0 intermediate PDBs)\n",
            fast_mode ? "bf16-fast" : "fp32-exact", out_recs.size(), out_qv.c_str(),
            load_ms, feat_ms, rfdiff_ms, mpnn_ms, rf2_ms, total_ms, used_mib);
@@ -1040,7 +1040,7 @@ std::vector<std::string> split_pdb_text_lines(const std::string& text) {
 }
 
 int run_serve(int argc, char** argv) {
-    using namespace cudesign::serve;
+    using namespace vprot::serve;
     std::string rfdiff_w, mpnn_w, rf2_w;
     bool fast_mode = true;
     for (int i = 2; i < argc; ++i) {
@@ -1052,7 +1052,7 @@ int run_serve(int argc, char** argv) {
         else if (a == "--exact") fast_mode = false;
     }
     if (rf2_w.empty()) {
-        fprintf(stderr, "Usage: cudesign-rfab serve --rf2-weights <rf2.cudw> [--rfdiff-weights <rfd.cudw> --mpnn-weights <mpnn.cudw>] [--fast|--exact]\n");
+        fprintf(stderr, "Usage: vprot-rfab serve --rf2-weights <rf2.cudw> [--rfdiff-weights <rfd.cudw> --mpnn-weights <mpnn.cudw>] [--fast|--exact]\n");
         return 1;
     }
 
@@ -1406,7 +1406,7 @@ int main(int argc, char** argv) {
         if (cmd == "featurize-verify") return run_featurize_verify(argc, argv);
         if (cmd == "serve" || cmd == "--serve") return run_serve(argc, argv);
         fprintf(stderr,
-                "cudesign-rfab: Resident single-process zero-DGL RFantibody pipeline\n"
+                "vprot-rfab: Resident single-process zero-DGL RFantibody pipeline\n"
                 "Subcommands:\n"
                 "  run-all           Full 3-stage AbPose -> RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab -> .qv\n"
                 "  run-mpnn-rf2      Resident 2-stage ProteinMPNN -> RF2_Ab -> .qv\n"

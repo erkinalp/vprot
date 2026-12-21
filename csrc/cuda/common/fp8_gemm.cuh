@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 
 // Fused 3-way SwiGLU on a merged [rows, 3*H] BF16 tensor:
 //   cols [0..H-1] = x, cols [H..2H-1] = g, cols [2H..3H-1] = ab
@@ -103,4 +103,4 @@ private:
     std::unordered_map<const void*, MergedCondTransPacked> by_key_;
 };
 
-} // namespace cudesign
+} // namespace vprot

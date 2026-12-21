@@ -30,13 +30,13 @@ def test_version_and_cli_info(capsys) -> None:
 def test_native_binary_discovery() -> None:
     bins = list_available_binaries()
     assert set(bins.keys()) >= {
-        "cudesign-mpnn",
-        "cudesign-rfdiff",
-        "cudesign-rf2",
-        "cudesign-rfab",
-        "cudesign-test-se3",
-        "cudesign-boltzif",
-        "cudesign-boltzgen",
+        "vprot-mpnn",
+        "vprot-rfdiff",
+        "vprot-rf2",
+        "vprot-rfab",
+        "vprot-test-se3",
+        "vprot-boltzif",
+        "vprot-boltzgen",
     }
 
 
@@ -95,13 +95,13 @@ def test_cli_passthrough_preserves_help_flag(monkeypatch) -> None:
     assert main(["boltzgen", "ifold", "bench", "--batch", "64"]) == 0
     assert main(["boltzgen", "refold", "--job=test.json", "--out=out.cif"]) == 0
     assert seen == [
-        ("cudesign-mpnn", ["--help"]),
-        ("cudesign-rfab", ["--help"]),
-        ("cudesign-rfdiff", ["bench", "--cuda-graph"]),
-        ("cudesign-rf2", ["verify", "--L", "364"]),
-        ("cudesign-boltzif", ["--help"]),
-        ("cudesign-boltzgen", ["bench", "--cuda-graph"]),
-        ("cudesign-boltzif", ["bench", "--batch", "64"]),
+        ("vprot-mpnn", ["--help"]),
+        ("vprot-rfab", ["--help"]),
+        ("vprot-rfdiff", ["bench", "--cuda-graph"]),
+        ("vprot-rf2", ["verify", "--L", "364"]),
+        ("vprot-boltzif", ["--help"]),
+        ("vprot-boltzgen", ["bench", "--cuda-graph"]),
+        ("vprot-boltzif", ["bench", "--batch", "64"]),
     ]
     assert cf_seen == [["--model=boltz2", "--job=test.json", "--out=out.cif"]]
 
@@ -110,7 +110,7 @@ def test_boltz2_refold_job_spec_and_discovery() -> None:
     from vprot.design.boltzgen import build_af3_job_spec, list_boltzgen_binaries
 
     bins = list_boltzgen_binaries()
-    assert set(bins.keys()) >= {"cudesign-boltzif", "cudesign-boltzgen", "cudesign-mpnn", "cf-af3", "af3-featurise"}
+    assert set(bins.keys()) >= {"vprot-boltzif", "vprot-boltzgen", "vprot-mpnn", "cf-af3", "af3-featurise"}
     spec = build_af3_job_spec(
         name="binder_001",
         chains=[
@@ -195,13 +195,13 @@ def test_refold_bridge_protocol_and_validation(tmp_path: Path, monkeypatch) -> N
 
 def test_native_abpose_featurize_vhh_and_fab(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parent.parent
-    rfab_bin = root / "build" / "cudesign-rfab"
+    rfab_bin = root / "build" / "vprot-rfab"
     ex_dir = root / "third_party" / "RFantibody" / "scripts" / "examples" / "example_inputs"
     target = ex_dir / "rsv_site3.pdb"
     vhh_fw = ex_dir / "h-NbBCII10.pdb"
     fab_fw = ex_dir / "hu-4D5-8_Fv.pdb"
     if not (rfab_bin.exists() and target.exists() and vhh_fw.exists() and fab_fw.exists()):
-        pytest.skip("cudesign-rfab binary or RFantibody example inputs not present")
+        pytest.skip("vprot-rfab binary or RFantibody example inputs not present")
 
     # 1) VHH (shrink H1=7, keep H2=6, expand H3=13 -> L=372, binderlen=121, zero interchain_mask)
     vhh_out = tmp_path / "vhh"
@@ -390,7 +390,7 @@ def test_boltzgen_pipeline_chain_mapping_and_cli_help(capsys, tmp_path: Path, mo
                 confidences={"ranking_score": score, "iptm": score - 0.05, "ptm": score + 0.02},
             )
 
-    monkeypatch.setattr(bg_pipe, "find_native_binary", lambda _n: tmp_path / "cudesign-boltzgen")
+    monkeypatch.setattr(bg_pipe, "find_native_binary", lambda _n: tmp_path / "vprot-boltzgen")
     monkeypatch.setattr(bg_pipe.subprocess, "run", fake_run)
     monkeypatch.setattr(bg_pipe, "Boltz2RefoldServer", FakeServer)
 

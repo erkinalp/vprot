@@ -1,7 +1,7 @@
 """PyRosetta-free GPU Amber99SB relaxation and biophysical interface scoring for cuDesign.
 
 Replaces PyRosetta FastRelax + InterfaceAnalyzerMover + ShapeComplementarityCalculator + SAP with:
-  1. Native CUDA Amber99SB GPU energy minimization (`cudesign-relax` / `omm-relax` from
+  1. Native CUDA Amber99SB GPU energy minimization (`vprot-relax` / `omm-relax` from
      `third_party/colabfold-cuda/omm/relax/`, matching OpenMM amber99sb forces to 2e-9 in <100 ms).
   2. Vectorized NumPy/SciPy Shrake-Rupley SASA (`dSASA`, `surface_hydrophobicity`, `SAP`).
   3. Vectorized Lawrence-Colman (1993) shape complementarity (`interface_sc`, `interface_loop_sc`).
@@ -154,7 +154,7 @@ class AtomTable:
 
 @dataclass
 class RelaxOutcome:
-    """Result from native CUDA Amber99SB GPU relaxation (`cudesign-relax` / `omm-relax`)."""
+    """Result from native CUDA Amber99SB GPU relaxation (`vprot-relax` / `omm-relax`)."""
 
     out_pdb: Path
     initial_energy: float
@@ -174,8 +174,8 @@ class RelaxOutcome:
 
 
 def find_relax_binary() -> Path | None:
-    """Locate native CUDA Amber99SB relaxer (`cudesign-relax` or `omm-relax`)."""
-    for name in ("cudesign-relax", "omm-relax"):
+    """Locate native CUDA Amber99SB relaxer (`vprot-relax` or `omm-relax`)."""
+    for name in ("vprot-relax", "omm-relax"):
         p = find_native_binary(name)
         if p is not None:
             return p
@@ -404,7 +404,7 @@ def write_pdb_subset(
 
 
 def cif_to_pdb(cif_path: Path | str, out_pdb: Path | str, *, strip_hydrogens: bool = True) -> Path:
-    """Convert an mmCIF structure to standard heavy-atom PDB for `cudesign-relax`."""
+    """Convert an mmCIF structure to standard heavy-atom PDB for `vprot-relax`."""
     atoms = parse_structure_atoms(cif_path)
     out = Path(out_pdb)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -451,12 +451,12 @@ def relax_structure(
     n_relax: int = 1,
     score_mode: str = "best",
 ) -> RelaxOutcome:
-    """Relax a protein PDB/mmCIF on GPU via native CUDA Amber99SB `cudesign-relax` (`omm-relax`)."""
+    """Relax a protein PDB/mmCIF on GPU via native CUDA Amber99SB `vprot-relax` (`omm-relax`)."""
     relax_bin = find_relax_binary()
     if relax_bin is None:
         raise FileNotFoundError(
-            "Native CUDA relax binary 'cudesign-relax' (or 'omm-relax') not found. "
-            "Build with `cmake --build build --target cudesign-relax`."
+            "Native CUDA relax binary 'vprot-relax' (or 'omm-relax') not found. "
+            "Build with `cmake --build build --target vprot-relax`."
         )
     if n_relax < 1:
         raise ValueError(f"n_relax must be >= 1, got {n_relax}")
@@ -482,17 +482,17 @@ def relax_structure(
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True, env=native_library_env())
         if proc.returncode != 0:
             raise RuntimeError(
-                f"cudesign-relax failed (exit {proc.returncode}) on {in_pdb}: "
+                f"vprot-relax failed (exit {proc.returncode}) on {in_pdb}: "
                 f"{proc.stderr.strip() or proc.stdout.strip()}"
             )
         if not target_out.is_file() or target_out.stat().st_size == 0:
-            raise RuntimeError(f"cudesign-relax exited 0 but failed to write non-empty output PDB: {target_out}")
+            raise RuntimeError(f"vprot-relax exited 0 but failed to write non-empty output PDB: {target_out}")
         # Parse last JSON line emitted by relax_main.cu
         for line in reversed(proc.stdout.strip().splitlines()):
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
                 return json.loads(line)
-        raise RuntimeError(f"Unexpected cudesign-relax stdout (no JSON): {proc.stdout!r}")
+        raise RuntimeError(f"Unexpected vprot-relax stdout (no JSON): {proc.stdout!r}")
 
     with tempfile.TemporaryDirectory(prefix="cudesign_relax_") as tmp:
         tmp_dir = Path(tmp)

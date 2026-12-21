@@ -88,7 +88,7 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
 
-    # Timed steps (selfcond forward pass — exact match to cudesign-rfdiff bench!)
+    # Timed steps (selfcond forward pass — exact match to vprot-rfdiff bench!)
     t0 = time.perf_counter()
     with torch.no_grad():
         for s in range(args.steps):

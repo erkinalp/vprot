@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
 struct InputEmbedderConfig {
@@ -91,4 +91,4 @@ void run_input_embedder_f32(cublasHandle_t cublas, cudaStream_t stream,
                             DeviceArena& scratch);
 
 } // namespace boltzgen
-} // namespace cudesign
+} // namespace vprot

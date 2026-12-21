@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace serve {
 
 struct JsonValue {
@@ -467,4 +467,4 @@ inline bool emit_error_reply(const std::string& req_id, const std::string& err_m
 }
 
 }  // namespace serve
-}  // namespace cudesign
+}  // namespace vprot

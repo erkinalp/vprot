@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <string>
 
-namespace cudesign {
+namespace vprot {
 namespace rfantibody {
 
 enum class PopulateEdgeMode {
@@ -117,4 +117,4 @@ void se3_transformer_forward_f32(
     const BF16Shadow* bf16 = nullptr);
 
 } // namespace rfantibody
-} // namespace cudesign
+} // namespace vprot

@@ -7,7 +7,7 @@
 #include <random>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 namespace mpnn {
 
 namespace {
@@ -1386,4 +1386,4 @@ MultistateResult ProteinMPNNEngine::sample_multistate(
 }
 
 } // namespace mpnn
-} // namespace cudesign
+} // namespace vprot

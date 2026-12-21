@@ -7,8 +7,8 @@
 #include <string>
 #include <vector>
 
-using namespace cudesign;
-using namespace cudesign::rfantibody;
+using namespace vprot;
+using namespace vprot::rfantibody;
 
 namespace {
 
@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
         else if (a == "--check-fast") check_fast = true;
     }
     if (mode.empty() || dir.empty()) {
-        fprintf(stderr, "Usage: cudesign-test-se3 --mode rf2|rfdiff --dir <fixture_dir> --L <L>\n");
+        fprintf(stderr, "Usage: vprot-test-se3 --mode rf2|rfdiff --dir <fixture_dir> --L <L>\n");
         return 1;
     }
 
@@ -178,7 +178,7 @@ int main(int argc, char** argv) {
         float max_d0 = 0.0f, max_d1 = 0.0f;
         for (size_t i = 0; i < h_out0.size(); ++i) max_d0 = std::max(max_d0, std::fabs(h_out0[i] - f_out0[i]));
         for (size_t i = 0; i < h_out1.size(); ++i) max_d1 = std::max(max_d1, std::fabs(h_out1[i] - f_out1[i]));
-        printf("[cudesign-test-se3] fast factorized vs exact: max_abs(out0)=%.3e max_abs(out1)=%.3e\n", max_d0, max_d1);
+        printf("[vprot-test-se3] fast factorized vs exact: max_abs(out0)=%.3e max_abs(out1)=%.3e\n", max_d0, max_d1);
         if (!std::isfinite(max_d0) || !std::isfinite(max_d1) || max_d0 > 5e-2f || max_d1 > 5e-2f) {
             fprintf(stderr, "ERROR: fast SE3 parity failed!\n");
             return 2;

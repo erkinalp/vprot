@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Strict IEEE FP32 Oracle Generator, Verifier & Paired Benchmark for BoltzIF (`cudesign-boltzif`).
+Strict IEEE FP32 Oracle Generator, Verifier & Paired Benchmark for BoltzIF (`vprot-boltzif`).
 
 Modes:
   --mode export-and-verify : Runs upstream `boltzgen1_ifold.ckpt` (`allow_tf32=False`, FP32)
                              on real protein (`1brs.yaml`) and protein+ligand (`4g37.yaml`)
-                             examples, invokes `./build/cudesign-boltzif verify`, and checks
+                             examples, invokes `./build/vprot-boltzif verify`, and checks
                              strict lossless parity on `s_inputs`, `s_enc`, `z_enc`, `logits`,
                              and bit-exact greedy sampled sequences.
-  --mode bench             : Paired L40S / Blackwell throughput benchmark (PyTorch vs `cudesign-boltzif`)
+  --mode bench             : Paired L40S / Blackwell throughput benchmark (PyTorch vs `vprot-boltzif`)
                              at B = 1, 16, 64, 128 in strict FP32.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ BOLTZGEN_EX = ROOT / "third_party" / "boltzgen" / "example"
 IFOLD_CKPT = ROOT / "weights" / "boltzgen" / "boltzgen1_ifold.ckpt"
 IFOLD_CUDW = ROOT / "weights" / "boltzgen" / "boltzgen1_ifold.cudw"
 MOLS_DIR = ROOT / "weights" / "boltzgen" / "mols"
-BIN_BOLTZIF = ROOT / "build" / "cudesign-boltzif"
+BIN_BOLTZIF = ROOT / "build" / "vprot-boltzif"
 
 
 def featurize_yaml(yaml_path: Path) -> dict[str, torch.Tensor]:
@@ -149,7 +149,7 @@ def run_oracle_case(name: str, yaml_path: Path, model, device: torch.device, wor
         py_logits = out["logits"][0].float().cpu().numpy()
         py_tokens = out["res_type"][0].argmax(dim=-1).cpu().numpy().astype(np.int32)
 
-    # Run native CUDA cudesign-boltzif verify
+    # Run native CUDA vprot-boltzif verify
     out_dir = work_dir / "cu_out"
     cmd = [
         str(BIN_BOLTZIF), "verify",

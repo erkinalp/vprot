@@ -28,7 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 
 // Pre-packed FP16 weights for a single TriMul layer (built once at load/fast-mode, graph-capture safe!)
 struct FusedTriMulPacked {
@@ -813,4 +813,4 @@ inline void launch_fused_trimul_resadd(
     }
 }
 
-} // namespace cudesign
+} // namespace vprot

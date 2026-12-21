@@ -1,6 +1,6 @@
 #include "boltz_embedder.cuh"
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
 namespace {
@@ -306,4 +306,4 @@ void run_input_embedder_f32(cublasHandle_t cublas, cudaStream_t stream,
 }
 
 } // namespace boltzgen
-} // namespace cudesign
+} // namespace vprot

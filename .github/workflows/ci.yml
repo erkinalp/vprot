@@ -47,4 +47,4 @@ jobs:
           vprot weights setup --engine all --dry-run
           vprot fetch --dry-run --cuda cuda12 --arch x86_64
           cudesign --version
-          python3 scripts/source_hash.py
+          python3 vprot/_build/source_hash.py

@@ -75,7 +75,7 @@ class DesignResult:
         return data
 
     def write_summary(self, path: Path | None = None) -> Path:
-        target = path or (self.out_dir / "cudesign_run.json")
+        target = path or (self.out_dir / "vprot_run.json")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(self.to_dict(), indent=2) + "\n")
         return target
@@ -89,7 +89,7 @@ def _candidate_weight_roots(weights_dir: Path | str | None = None) -> list[Path]
     roots: list[Path] = []
     if weights_dir is not None:
         roots.append(Path(weights_dir))
-    for env_key in ("CUDESIGN_WEIGHTS_DIR", "CUDESIGN_CACHE_DIR", "BINDCRAFT_WEIGHTS"):
+    for env_key in ("VPROT_WEIGHTS_DIR", "VPROT_CACHE_DIR", "CUDESIGN_WEIGHTS_DIR", "CUDESIGN_CACHE_DIR", "BINDCRAFT_WEIGHTS"):
         val = os.environ.get(env_key)
         if val:
             roots.append(Path(val))
@@ -286,12 +286,12 @@ def _run_rfantibody(
     if recycles < 0:
         raise ValueError(f"recycles must be >= 0, got {recycles}")
 
-    rfab_bin = find_native_binary("cudesign-rfab")
+    rfab_bin = find_native_binary("vprot-rfab")
     if rfab_bin is None and not dry_run:
         raise FileNotFoundError(
-            "Native binary 'cudesign-rfab' not found. Build with `cmake -S . -B build && cmake --build build -j`."
+            "Native binary 'vprot-rfab' not found. Build with `cmake -S . -B build && cmake --build build -j`."
         )
-    rfab_bin_str = str(rfab_bin) if rfab_bin is not None else "cudesign-rfab"
+    rfab_bin_str = str(rfab_bin) if rfab_bin is not None else "vprot-rfab"
 
     w_rfdiff = resolve_weight_path(
         rfdiff_weights,
@@ -299,7 +299,7 @@ def _run_rfantibody(
         weights_dir=weights_dir,
         label="RFdiffusion_Ab weights",
         required=not dry_run,
-        hint="Pack with `python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RFdiffusion_Ab.pt --out weights/rfantibody/rfdiffusion_ab.cudw`.",
+        hint="Pack with `python vprot/design/rfantibody/pack_weights.py --ckpt weights/rfantibody/RFdiffusion_Ab.pt --out weights/rfantibody/rfdiffusion_ab.cudw`.",
     )
     w_mpnn = resolve_weight_path(
         mpnn_weights,
@@ -307,7 +307,7 @@ def _run_rfantibody(
         weights_dir=weights_dir,
         label="ProteinMPNN weights",
         required=not dry_run,
-        hint="Pack with `python cudesign/mpnn/pack_weights.py --ckpt weights/rfantibody/ProteinMPNN_v48_noise_0.2.pt --out weights/rfantibody/proteinmpnn_v48_020.cudw`.",
+        hint="Pack with `python vprot/design/mpnn/pack_weights.py --ckpt weights/rfantibody/ProteinMPNN_v48_noise_0.2.pt --out weights/rfantibody/proteinmpnn_v48_020.cudw`.",
     )
     w_rf2 = resolve_weight_path(
         rf2_weights,
@@ -315,7 +315,7 @@ def _run_rfantibody(
         weights_dir=weights_dir,
         label="RF2_Ab weights",
         required=not dry_run,
-        hint="Pack with `python cudesign/rfantibody/pack_weights.py --ckpt weights/rfantibody/RF2_ab.pt --out weights/rfantibody/rf2_ab.cudw`.",
+        hint="Pack with `python vprot/design/rfantibody/pack_weights.py --ckpt weights/rfantibody/RF2_ab.pt --out weights/rfantibody/rf2_ab.cudw`.",
     )
 
     if not dry_run:
@@ -429,7 +429,7 @@ def _run_boltzgen(
     if unknown:
         raise ValueError(f"Unsupported boltzgen options: {', '.join(sorted(unknown.keys()))}")
     if extra_args:
-        raise ValueError(f"BoltzGen unified run does not accept raw extra_args ({extra_args}); pass named options or use `cudesign boltzgen design`.")
+        raise ValueError(f"BoltzGen unified run does not accept raw extra_args ({extra_args}); pass named options or use `vprot boltzgen design`.")
     if fixture is None and yaml_path is None:
         raise ValueError("BoltzGen requires either --fixture <dir> or --yaml <design.yaml>.")
     if fixture is not None and yaml_path is not None:
@@ -441,7 +441,7 @@ def _run_boltzgen(
         weights_dir=weights_dir,
         label="BoltzGen-1 weights",
         required=not dry_run,
-        hint="Pack with `python cudesign/boltzgen/pack_weights.py --ckpt weights/boltzgen/boltzgen1_diverse.ckpt --out weights/boltzgen/boltzgen1_diverse.cudw`.",
+        hint="Pack with `python vprot/design/boltzgen/pack_weights.py --ckpt weights/boltzgen/boltzgen1_diverse.ckpt --out weights/boltzgen/boltzgen1_diverse.cudw`.",
     )
     w_if = resolve_weight_path(
         if_weights,
@@ -449,7 +449,7 @@ def _run_boltzgen(
         weights_dir=weights_dir,
         label="BoltzIF weights",
         required=not dry_run,
-        hint="Pack with `python cudesign/boltzgen/pack_weights.py --ckpt weights/boltzgen/boltzgen1_ifold.ckpt --out weights/boltzgen/boltzgen1_ifold.cudw`.",
+        hint="Pack with `python vprot/design/boltzgen/pack_weights.py --ckpt weights/boltzgen/boltzgen1_ifold.ckpt --out weights/boltzgen/boltzgen1_ifold.cudw`.",
     )
     w_b2: Path | None = None
     if refold:
@@ -764,7 +764,7 @@ def _run_germinal_common(
         weights_dir=weights_dir,
         label="AbMPNN CUDW weights",
         required=not dry_run,
-        hint="Pack with `python cudesign/mpnn/pack_weights.py --ckpt third_party/germinal/colabdesign/colabdesign/mpnn/weights_abmpnn/abmpnn.pkl --out weights/germinal/abmpnn.cudw`.",
+        hint="Pack with `python vprot/design/mpnn/pack_weights.py --ckpt third_party/germinal/colabdesign/colabdesign/mpnn/weights_abmpnn/abmpnn.pkl --out weights/germinal/abmpnn.cudw`.",
     )
     w_b2: Path | None = None
     if refold_backend == "boltz2":
@@ -938,19 +938,19 @@ def _run_germinal_multi(**kwargs: Any) -> DesignResult:
 
 
 def _probe_rfantibody(weights_dir: Path | None) -> dict[str, Any]:
-    bins = {n: find_native_binary(n) is not None for n in ("cudesign-rfab", "cudesign-rfdiff", "cudesign-rf2", "cudesign-mpnn")}
+    bins = {n: find_native_binary(n) is not None for n in ("vprot-rfab", "vprot-rfdiff", "vprot-rf2", "vprot-mpnn")}
     weights = {
         "rfdiffusion_ab": resolve_weight_path(None, ("rfantibody/rfdiffusion_ab.cudw",), weights_dir=weights_dir, label="rfdiff", required=False) is not None,
         "proteinmpnn": resolve_weight_path(None, ("rfantibody/proteinmpnn_v48_020.cudw",), weights_dir=weights_dir, label="mpnn", required=False) is not None,
         "rf2_ab": resolve_weight_path(None, ("rfantibody/rf2_ab.cudw",), weights_dir=weights_dir, label="rf2", required=False) is not None,
     }
-    return {"ready": bins["cudesign-rfab"], "binaries": bins, "weights": weights}
+    return {"ready": bins["vprot-rfab"], "binaries": bins, "weights": weights}
 
 
 def _probe_boltzgen(weights_dir: Path | None) -> dict[str, Any]:
     bins = {
-        "cudesign-boltzgen": find_native_binary("cudesign-boltzgen") is not None,
-        "cudesign-boltzif": find_native_binary("cudesign-boltzif") is not None,
+        "vprot-boltzgen": find_native_binary("vprot-boltzgen") is not None,
+        "vprot-boltzif": find_native_binary("vprot-boltzif") is not None,
         "cf-af3": find_colabfold_cuda_binary("cf-af3") is not None,
         "af3-featurise": find_colabfold_cuda_binary("af3-featurise") is not None,
     }
@@ -958,7 +958,7 @@ def _probe_boltzgen(weights_dir: Path | None) -> dict[str, Any]:
         "boltzgen1_diverse": resolve_weight_path(None, ("boltzgen/boltzgen1_diverse.cudw",), weights_dir=weights_dir, label="bg", required=False) is not None,
         "boltzgen1_ifold": resolve_weight_path(None, ("boltzgen/boltzgen1_ifold.cudw",), weights_dir=weights_dir, label="if", required=False) is not None,
     }
-    return {"ready": bins["cudesign-boltzgen"] and bins["cudesign-boltzif"], "binaries": bins, "weights": weights}
+    return {"ready": bins["vprot-boltzgen"] and bins["vprot-boltzif"], "binaries": bins, "weights": weights}
 
 
 def _probe_bindcraft2(weights_dir: Path | None) -> dict[str, Any]:
@@ -984,8 +984,8 @@ def _probe_bindcraft2(weights_dir: Path | None) -> dict[str, Any]:
 
 def _probe_germinal(weights_dir: Path | None) -> dict[str, Any]:
     bc2 = _probe_bindcraft2(weights_dir)
-    mpnn_ok = find_native_binary("cudesign-mpnn") is not None
-    relax_ok = find_native_binary("cudesign-relax") is not None
+    mpnn_ok = find_native_binary("vprot-mpnn") is not None
+    relax_ok = find_native_binary("vprot-relax") is not None
     abmpnn_ok = (
         resolve_weight_path(
             None,
@@ -1003,8 +1003,8 @@ def _probe_germinal(weights_dir: Path | None) -> dict[str, Any]:
         "weights_ready": bool(abmpnn_ok and af2_ok),
         "binaries": {
             "vprot.design.bindcraft2._core": bc2["binaries"]["vprot.design.bindcraft2._core"],
-            "cudesign-mpnn": mpnn_ok,
-            "cudesign-relax": relax_ok,
+            "vprot-mpnn": mpnn_ok,
+            "vprot-relax": relax_ok,
             "cf-af3": find_colabfold_cuda_binary("cf-af3") is not None,
         },
         "weights": {
@@ -1060,7 +1060,7 @@ register_engine(
     EngineSpec(
         name="germinal",
         aliases=("germ",),
-        description="PyRosetta-free Germinal antibody hallucination (AF2-Multimer + AbLM + AbMPNN + cudesign-relax)",
+        description="PyRosetta-free Germinal antibody hallucination (AF2-Multimer + AbLM + AbMPNN + vprot-relax)",
         modalities=("antibody", "nanobody", "scfv", "hallucination"),
         runner=_run_germinal,
         readiness_fn=_probe_germinal,
@@ -1070,7 +1070,7 @@ register_engine(
     EngineSpec(
         name="germinal-multi",
         aliases=("germ-multi", "gmulti"),
-        description="PyRosetta-free Germinal-multi simultaneous K-target co-optimization + multi-state AbMPNN + cudesign-relax",
+        description="PyRosetta-free Germinal-multi simultaneous K-target co-optimization + multi-state AbMPNN + vprot-relax",
         modalities=("antibody", "nanobody", "scfv", "multi-target"),
         runner=_run_germinal_multi,
         readiness_fn=_probe_germinal,
@@ -1133,7 +1133,7 @@ def run(
         Engine name or alias: ``"rfantibody"`` (``"rfab"``), ``"boltzgen"`` (``"bg"``),
         or ``"bindcraft2"`` (``"bc2"``).
     out_dir:
-        Output directory where engine artifacts and ``cudesign_run.json`` are written.
+        Output directory where engine artifacts and ``vprot_run.json`` are written.
     precision:
         ``"fast"`` (default, Tensor-Core accelerated) or ``"exact"`` (strict IEEE FP32).
     weights_dir:

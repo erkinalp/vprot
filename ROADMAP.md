@@ -5,17 +5,17 @@
 ---
 
 ## `v0.1.0` — Native Multi-Engine Foundation (Shipped)
-- **Zero-DGL `RFantibody` (`cudesign-rfab`)**: 100% standalone C++/CUDA 3-stage pipeline (`AbPose` → `RFdiffusion_Ab` → `ProteinMPNN` → `RF2_Ab` → `.qv`, `14.3 s` VHH / `25.9 s` Fab).
+- **Zero-DGL `RFantibody` (`vprot-rfab`)**: 100% standalone C++/CUDA 3-stage pipeline (`AbPose` → `RFdiffusion_Ab` → `ProteinMPNN` → `RF2_Ab` → `.qv`, `14.3 s` VHH / `25.9 s` Fab).
 - **`BoltzGen-1` + `BoltzIF` + `Boltz-2`**: Batched all-atom EDM denoiser (`1,831 designs/min` at `B=16`, `4.93×` trunk, `5.42×` EDM) + resident `cf-af3 --model=boltz2` refolding.
 - **`BindCraft2` (`bc2_cuda._core`)**: Differentiable AF2-Multimer/PTM hallucination + resident `cf-af2` refolding.
-- **100% PyRosetta-Free `Germinal` & `Germinal-multi`**: `3.41×–4.67×` faster hallucination vs upstream JAX, bit-exact native CUDA multi-state `AbMPNN` (`13.2×` per-traj), and `~230 ms` GPU Amber99SB relaxation (`cudesign-relax`) + biophysical scoring.
+- **100% PyRosetta-Free `Germinal` & `Germinal-multi`**: `3.41×–4.67×` faster hallucination vs upstream JAX, bit-exact native CUDA multi-state `AbMPNN` (`13.2×` per-traj), and `~230 ms` GPU Amber99SB relaxation (`vprot-relax`) + biophysical scoring.
 - **Unified Hub & Packaging**: `vprot run`, `vprot weights`, `vprot fetch --all`, `vprot relax`, and automated `manylinux_2_28` prebuilt releases (`x86_64` & `aarch64` × CUDA 12/13).
 
 ---
 
 ## `v0.2.0` — Resident Multi-Model Serving (`vprot serve`) & Virtualized GPU Memory (Shipped)
 - **CUDA VMM Virtualized Memory Pool (`csrc/common/vmm_arena.cuh`)**: `cuMemAddressReserve` / `cuMemCreate` / `cuMemMap` 2 MiB physical pages (via dynamic `libcuda.so.1` resolution, preserving static `libcudart` portability) enabling in-place growable `O(L²)` pair-scratch arenas with **bit-exact `0.0` CUDA Graph replay** after `4 → 128 MiB` growth and **100% physical VRAM reclamation** (`1,364 MiB` reclaimed on idle resident daemons via `POST /v1/models/trim`).
-- **Persistent Resident Daemons**: Native JSON-over-stdio `--serve` mode across `cudesign-mpnn`, `cudesign-boltzif`, `cudesign-relax`, `cudesign-rfab`, and `cudesign-boltzgen` + `cf-af2`/`cf-af3 --model=boltz2` with VRAM-budgeted LRU eviction (`--gpu-memory-utilization`), cutting cold latencies (`321–353 ms`) to **`13.5–18.2 ms` (`18×–26×` on MPNN/AbMPNN/BoltzIF)** and **`93.2 ms` (`3.56×` on Amber99SB relax)**.
+- **Persistent Resident Daemons**: Native JSON-over-stdio `--serve` mode across `vprot-mpnn`, `vprot-boltzif`, `vprot-relax`, `vprot-rfab`, and `vprot-boltzgen` + `cf-af2`/`cf-af3 --model=boltz2` with VRAM-budgeted LRU eviction (`--gpu-memory-utilization`), cutting cold latencies (`321–353 ms`) to **`13.5–18.2 ms` (`18×–26×` on MPNN/AbMPNN/BoltzIF)** and **`93.2 ms` (`3.56×` on Amber99SB relax)**.
 - **Continuous Length-Bucketed Batcher & LRU CUDA Graph Pool (`csrc/common/graph_pool.cuh`)**: Coalesces concurrent requests by `(model, L_bucket)` (`8/8` coalescing verified on burst traffic) and caches CUDA Graphs across variable lengths (`15/15` RFdiff + `2/2` RF2 cache hits on `L=369 → 373 → 369`, `2.02×` BoltzGen cached `B=4` replay).
 - **Standard REST / SSE API & Python SDK**: Zero-dependency async HTTP/1.1 + SSE `vprot serve` (`POST /v1/fold`, `/v1/inverse-fold`, `/v1/design`, `/v1/relax`, `POST /v1/models/{load,unload,trim}`, `GET /v1/models`, `GET /health`, `GET /metrics`, `GET /openapi.json`), Bearer auth + path containment, and `VProtClient`.
 

@@ -23,7 +23,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 
 // Pre-packed FP16 fused QKV+G weights [4*D_tot, C_in] + O weight [C_out, D_tot] for FlashAttnPairBias
 struct FusedAttnPacked {
@@ -803,4 +803,4 @@ inline void launch_flash_atom_attn(
     detail::linear_f16_f32out(cublas, stream, o_h16, pw.d_wo, O_proj, rows_q, D_tot, D_tot);
 }
 
-} // namespace cudesign
+} // namespace vprot

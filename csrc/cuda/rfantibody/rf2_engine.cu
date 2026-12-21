@@ -7,7 +7,7 @@
 #include <fstream>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 namespace rfantibody {
 
 namespace {
@@ -768,31 +768,31 @@ void RF2AbEngine::run_pair_str_to_pair(float* d_pair, const float* d_rbf, const 
 
     // Triangle mults (out, in)
     {
-        CUDESIGN_PROF_SCOPE("rf2.p2p.trimul_out", stream_);
+        VPROT_PROF_SCOPE("rf2.p2p.trimul_out", stream_);
         ArenaScope s1(scratch);
         run_trimul_add_f32(cublas_, stream_, d_pair, w.tri_out, L, C_pair, C_hidden, true, scratch, bf16, opt_trimul_cache());
     }
     {
-        CUDESIGN_PROF_SCOPE("rf2.p2p.trimul_in", stream_);
+        VPROT_PROF_SCOPE("rf2.p2p.trimul_in", stream_);
         ArenaScope s2(scratch);
         run_trimul_add_f32(cublas_, stream_, d_pair, w.tri_in, L, C_pair, C_hidden, false, scratch, bf16, opt_trimul_cache());
     }
     // Biased axial attention (row, col)
     {
-        CUDESIGN_PROF_SCOPE("rf2.p2p.axial_row", stream_);
+        VPROT_PROF_SCOPE("rf2.p2p.axial_row", stream_);
         ArenaScope s3(scratch);
         run_biased_axial_attn_add_f32(cublas_, stream_, d_pair, rbf_proj, w.row_attn,
                                       L, C_pair, C_pair, n_head, C_hidden, true, scratch, false, false, bf16, opt_axial_cache());
     }
     {
-        CUDESIGN_PROF_SCOPE("rf2.p2p.axial_col", stream_);
+        VPROT_PROF_SCOPE("rf2.p2p.axial_col", stream_);
         ArenaScope s4(scratch);
         run_biased_axial_attn_add_f32(cublas_, stream_, d_pair, rbf_proj, w.col_attn,
                                       L, C_pair, C_pair, n_head, C_hidden, false, scratch, false, false, bf16, opt_axial_cache());
     }
     // FFN (r_ff = 2)
     {
-        CUDESIGN_PROF_SCOPE("rf2.p2p.ff", stream_);
+        VPROT_PROF_SCOPE("rf2.p2p.ff", stream_);
         run_ffn_add_arena(cublas_, stream_, d_pair, w.ff, LL, C_pair, 2 * C_pair, scratch, bf16, opt_trans_cache());
     }
 }
@@ -912,7 +912,7 @@ void RF2AbEngine::run_str2str(const float* d_msa, const float* d_pair,
 
     SE3Graph graph{L, E, d_src, d_dst, d_rel_pos, d_dst_off, d_dst_eid};
     {
-        CUDESIGN_PROF_SCOPE("rf2.s2s.se3", stream_);
+        VPROT_PROF_SCOPE("rf2.s2s.se3", stream_);
         ArenaScope se3_s(scratch);
         se3_transformer_forward_f32(cublas_, stream_, se3_cfg, w.se3, graph,
                                     node_ln, d_l1, d_edge_feats, d_shift0, d_shift1, scratch, bf16);
@@ -951,7 +951,7 @@ void RF2AbEngine::run_iter_block(float* d_msa, float* d_pair,
     // 2. msa2msa (MSAPairStr2MSA)
     const BF16Shadow* bf16 = opt_bf16();
     {
-        CUDESIGN_PROF_SCOPE("rf2.m2m", stream_);
+        VPROT_PROF_SCOPE("rf2.m2m", stream_);
         ArenaScope m2m_s(scratch);
         float* pair_rbf = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
         float* rbf_emb = scratch.alloc<float>(static_cast<size_t>(LL) * C_pair);
@@ -980,7 +980,7 @@ void RF2AbEngine::run_iter_block(float* d_msa, float* d_pair,
 
     // 3. msa2pair
     {
-        CUDESIGN_PROF_SCOPE("rf2.m2p", stream_);
+        VPROT_PROF_SCOPE("rf2.m2p", stream_);
         ArenaScope m2p_s(scratch);
         run_msa2pair_n1_add_f32(cublas_, stream_, d_msa, d_pair, w.m2p,
                                 L, C_msa, C_pair, cfg_.d_hidden / 2, scratch, bf16);
@@ -992,7 +992,7 @@ void RF2AbEngine::run_iter_block(float* d_msa, float* d_pair,
 
     // 5. str2str (full graph: top_k = -1, no sc_pred needed for intermediate blocks!)
     {
-        CUDESIGN_PROF_SCOPE("rf2.s2s.total", stream_);
+        VPROT_PROF_SCOPE("rf2.s2s.total", stream_);
         run_str2str(d_msa, d_pair, d_R, d_T, d_xyz, d_state, nullptr, d_idx,
                     w.s2s, cfg_.se3_full, L, C_msa, C_pair, C_state, -1, false, scratch);
     }
@@ -1288,4 +1288,4 @@ std::vector<RF2CycleResult> RF2AbEngine::predict(const RF2Inputs& in,
 }
 
 } // namespace rfantibody
-} // namespace cudesign
+} // namespace vprot

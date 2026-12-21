@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace cudesign {
+namespace vprot {
 namespace rfantibody {
 
 struct RF2Config {
@@ -266,4 +266,4 @@ private:
 };
 
 } // namespace rfantibody
-} // namespace cudesign
+} // namespace vprot

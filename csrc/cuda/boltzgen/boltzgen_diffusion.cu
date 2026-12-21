@@ -6,7 +6,7 @@
 #include <random>
 #include <stdexcept>
 
-namespace cudesign {
+namespace vprot {
 namespace boltzgen {
 
 namespace {
@@ -993,7 +993,7 @@ void BoltzGenEngine::run_score_model_on_device(int B_samp) {
     // 2. AtomAttentionEncoder(structure_prediction=True): q = tile(dc_q) + r_to_q(r_in) -> 3x AtomTransformer -> pool to a [B*N, 768]
     float* d_q = scratch_.alloc<float>(static_cast<size_t>(BM) * D_a);
     {
-    CUDESIGN_PROF_SCOPE("bg.edm.atom_enc", stream_);
+    VPROT_PROF_SCOPE("bg.edm.atom_enc", stream_);
     if (B_samp == 1) {
         CUDA_CHECK(cudaMemcpyAsync(d_q, d_dc_q_, static_cast<size_t>(M) * D_a * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
     } else {
@@ -1057,7 +1057,7 @@ void BoltzGenEngine::run_score_model_on_device(int B_samp) {
 
     // 3. 24-layer DiffusionTransformer(dim=768, heads=16)
     {
-    CUDESIGN_PROF_SCOPE("bg.edm.dit_24L", stream_);
+    VPROT_PROF_SCOPE("bg.edm.dit_24L", stream_);
     int tot_tok_h = cfg_.token_transformer_depth * cfg_.token_transformer_heads;
     int N_pad8 = ((N + 7) / 8) * 8;
     size_t tok_layer_h16 = static_cast<size_t>(cfg_.token_transformer_heads) * N * N_pad8;
@@ -1096,7 +1096,7 @@ void BoltzGenEngine::run_score_model_on_device(int B_samp) {
     }
 
     {
-    CUDESIGN_PROF_SCOPE("bg.edm.atom_dec", stream_);
+    VPROT_PROF_SCOPE("bg.edm.atom_dec", stream_);
     int tot_dec_h = cfg_.atom_decoder_depth * cfg_.atom_decoder_heads;
     size_t dec_layer_h16 = static_cast<size_t>(K_win) * 32 * 128 * cfg_.atom_decoder_heads;
     for (int l = 0; l < cfg_.atom_decoder_depth; ++l) {
@@ -1186,7 +1186,7 @@ void BoltzGenEngine::denoise_step_batched(int B_samp, const float* h_r_noisy, fl
 }
 
 std::vector<float> BoltzGenEngine::build_sigma_schedule(const BoltzGenSamplerParams& params) {
-    return ::cudesign::boltzgen::build_sigma_schedule(params);
+    return ::vprot::boltzgen::build_sigma_schedule(params);
 }
 
 void BoltzGenEngine::sample_trajectory(const BoltzGenSamplerParams& params, uint64_t seed,
@@ -1282,4 +1282,4 @@ void BoltzGenEngine::sample_trajectories_batched(int B_samp, const BoltzGenSampl
 
 
 } // namespace boltzgen
-} // namespace cudesign
+} // namespace vprot

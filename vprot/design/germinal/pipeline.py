@@ -1,9 +1,9 @@
 """End-to-end 3-stage PyRosetta-free Germinal & Germinal-multi native CUDA pipeline.
 
 Stage 1: Native CUDA AF2-Multimer + Antibody LM Hallucination (`GerminalDesignEngine` on `bc2_cuda._core`)
-Stage 2: Native CUDA AbMPNN Single-State (`K=1`) / Multi-State (`K>=2`) Redesign (`cudesign-mpnn multistate`)
+Stage 2: Native CUDA AbMPNN Single-State (`K=1`) / Multi-State (`K>=2`) Redesign (`vprot-mpnn multistate`)
 Stage 3: Blind Resident Co-Folding (`af2` native CUDA or `boltz2` via `cf-af3`) + Native CUDA Amber99SB
-         GPU Relaxation (`cudesign-relax` / `omm-relax`) + PyRosetta-Free Biophysical Filtering.
+         GPU Relaxation (`vprot-relax` / `omm-relax`) + PyRosetta-Free Biophysical Filtering.
 """
 
 from __future__ import annotations
@@ -211,11 +211,11 @@ def run_abmpnn_multistate(
     seed: int = 42,
     exclude_sequences: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run native CUDA `cudesign-mpnn multistate` (K=1 Germinal or K>=2 Germinal-multi)."""
-    mpnn_bin = find_native_binary("cudesign-mpnn")
+    """Run native CUDA `vprot-mpnn multistate` (K=1 Germinal or K>=2 Germinal-multi)."""
+    mpnn_bin = find_native_binary("vprot-mpnn")
     if mpnn_bin is None:
         raise FileNotFoundError(
-            "Native binary 'cudesign-mpnn' not found. Build with `cmake --build build --target cudesign-mpnn`."
+            "Native binary 'vprot-mpnn' not found. Build with `cmake --build build --target vprot-mpnn`."
         )
 
     t_chains = [c.strip() for c in target_chain.split(",") if c.strip()]
@@ -703,7 +703,7 @@ def run_germinal_pipeline(
                 }
             )
 
-            # Stage 3: Blind Resident Co-Folding + Native CUDA cudesign-relax + Biophysical Scoring
+            # Stage 3: Blind Resident Co-Folding + Native CUDA vprot-relax + Biophysical Scoring
             for s_idx, entry in enumerate(seq_pool):
                 cand_id = f"{d_name}_{entry['source']}"
                 refold_dir = out_path / "validated" / cand_id

@@ -9,11 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-import fetch_prebuilt  # noqa: E402
-import source_hash  # noqa: E402
+from vprot._build import fetch_prebuilt, source_hash  # noqa: E402
 
 
 class PrebuiltFetchTests(unittest.TestCase):
@@ -95,14 +92,14 @@ class PrebuiltFetchTests(unittest.TestCase):
             root.mkdir()
             good_tar = Path(td) / "good.tar.gz"
             with tarfile.open(good_tar, "w:gz") as tf:
-                for rel in ("build/cudesign-mpnn", "build/cudesign-relax", "third_party/colabfold-cuda/cf-af3"):
+                for rel in ("build/vprot-mpnn", "build/vprot-relax", "third_party/colabfold-cuda/cf-af3"):
                     data = f"bin:{rel}".encode("utf-8")
                     info = tarfile.TarInfo(name=rel)
                     info.size = len(data)
                     tf.addfile(info, io.BytesIO(data))
             extracted = fetch_prebuilt.extract_verified_bundle(good_tar, repo_root=root)
             self.assertEqual(len(extracted), 3)
-            self.assertEqual((root / "build/cudesign-relax").read_bytes(), b"bin:build/cudesign-relax")
+            self.assertEqual((root / "build/vprot-relax").read_bytes(), b"bin:build/vprot-relax")
 
             bad_tar = Path(td) / "bad.tar.gz"
             with tarfile.open(bad_tar, "w:gz") as tf:

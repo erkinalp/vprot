@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Strict IEEE FP32 Stage-by-Stage Oracle Verifier & Paired Benchmark for BoltzGen-1 (`cudesign-boltzgen`).
+Strict IEEE FP32 Stage-by-Stage Oracle Verifier & Paired Benchmark for BoltzGen-1 (`vprot-boltzgen`).
 
-Compares `./build/cudesign-boltzgen verify` against upstream `boltzgen1_diverse.ckpt`
+Compares `./build/vprot-boltzgen verify` against upstream `boltzgen1_diverse.ckpt`
 (`allow_tf32=False`, FP32, `use_kernels=False`) on real BoltzGen design inputs (`3ivq.yaml`):
   - InputEmbedder (`s_inputs`)
   - RelativePositionEncoder (`rel_pos`) & `z_init` (incl. cyclic wrap, token_bonds, ContactConditioning)
@@ -27,7 +27,7 @@ BOLTZGEN_EX = ROOT / "third_party" / "boltzgen" / "example"
 BG_CKPT = ROOT / "weights" / "boltzgen" / "boltzgen1_diverse.ckpt"
 BG_CUDW = ROOT / "weights" / "boltzgen" / "boltzgen1_diverse.cudw"
 MOLS_DIR = ROOT / "weights" / "boltzgen" / "mols"
-BIN_BG = ROOT / "build" / "cudesign-boltzgen"
+BIN_BG = ROOT / "build" / "vprot-boltzgen"
 
 
 def featurize_design_yaml(yaml_path: Path) -> dict[str, torch.Tensor]:
@@ -267,7 +267,7 @@ def main():
         py_step_ms = (time.perf_counter() - t_ps0) * 1000.0
         print(f"  [Upstream PyTorch FP32] trunk+cond={py_trunk_ms:.1f}ms | single_step={py_step_ms:.2f}ms")
 
-    # Run native CUDA cudesign-boltzgen verify
+    # Run native CUDA vprot-boltzgen verify
     out_dir = work_dir / "cu_out"
     res = subprocess.run(
         [
@@ -343,7 +343,7 @@ def main():
             py_50_ms = (time.perf_counter() - t_b0) * 1000.0
             py_vram_mib = torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
             print(f"  [Upstream PyTorch FP32] trunk+cond={py_trunk_ms:.1f}ms | 50_steps={py_50_ms:.1f}ms ({py_50_ms/50.0:.2f} ms/step) | peak_alloc={py_vram_mib:.1f} MiB")
-        # Release parent PyTorch GPU allocations before measuring standalone cudesign-boltzgen VRAM
+        # Release parent PyTorch GPU allocations before measuring standalone vprot-boltzgen VRAM
         del model, feats, s_inputs, s_init, z_init, rel_pos, td_a_ij, msa_pre, s, z, q, c, to_keys, atom_enc_bias, atom_dec_bias, tok_trans_bias, dc, r_noisy, out_dm, r_update_py, x_denoised_py
         import gc
         gc.collect()
