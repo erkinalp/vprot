@@ -17,3 +17,6 @@
 [submodule "third_party/germinal-multi"]
 	path = third_party/germinal-multi
 	url = https://github.com/twidatalla/germinal-multi.git
+[submodule "third_party/colabfold-metal"]
+	path = third_party/colabfold-metal
+	url = https://github.com/sokrypton/colabfold-metal.git
