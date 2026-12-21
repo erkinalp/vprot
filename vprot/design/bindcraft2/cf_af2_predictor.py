@@ -77,8 +77,14 @@ def find_cf_af2_binary() -> Path | None:
 
 
 def cf_af2_enabled() -> bool:
-    """Return True when `BC2_CF_AF2_REFOLD` is enabled (default on when `cf-af2` is built)."""
-    raw = os.environ.get("BC2_CF_AF2_REFOLD", "1").strip().lower()
+    """Return True when `BC2_CF_AF2_REFOLD` is enabled (default on when `cf-af2` is built).
+
+    Note: `colabfold-metal`'s `cf-af2` binary does not implement `colabfold-cuda`'s
+    `--multi - --raw-confidences` server protocol, so default off on macOS (use native
+    Metal `_core` `bc2_af2_forward` directly unless explicitly forced with `BC2_CF_AF2_REFOLD=1`).
+    """
+    default_val = "0" if sys.platform == "darwin" else "1"
+    raw = os.environ.get("BC2_CF_AF2_REFOLD", default_val).strip().lower()
     if raw in ("0", "false", "no", "off"):
         return False
     return find_cf_af2_binary() is not None
