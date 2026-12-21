@@ -11,11 +11,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from cudesign.boltzgen.refold_bridge import Boltz2RefoldServer, build_af3_job_spec
-from cudesign.boltzgen.runner import find_colabfold_cuda_binary
-from cudesign.hub import resolve_weight_path
-from cudesign.rfantibody.runner import find_native_binary
-from cudesign.runtime import native_library_env
+from vprot.design.boltzgen.refold_bridge import Boltz2RefoldServer, build_af3_job_spec
+from vprot.design.boltzgen.runner import find_colabfold_cuda_binary
+from vprot.hub import resolve_weight_path
+from vprot.design.rfantibody.runner import find_native_binary
+from vprot.runtime import native_library_env
 
 
 class WorkerError(RuntimeError):
@@ -395,10 +395,10 @@ class Af2Worker:
         if cf is None:
             raise WorkerError("cf-af2 binary not found; build third_party/colabfold-cuda/cf-af2 first.")
         try:
-            import bc2_cuda.cf_af2_predictor  # type: ignore[import-not-found]  # noqa: F401
+            import vprot.design.bindcraft2.cf_af2_predictor  # type: ignore[import-not-found]  # noqa: F401
         except ImportError as exc:
             raise WorkerError(
-                "Resident AF2 folding requires bc2_cuda (install optional cuda12/cuda13 deps or add bindcraft2/ to PYTHONPATH)."
+                "Resident AF2 folding requires vprot.design.bindcraft2 (install optional cuda12/cuda13 deps).",
             ) from exc
         af2_weights = self.weights_dir or resolve_weight_path(
             None,
@@ -422,7 +422,7 @@ class Af2Worker:
             if not self._running or self._cf_bin is None or self._af2_weights is None:
                 raise WorkerError("AF2 worker is not running")
             t0 = time.monotonic()
-            from bc2_cuda.cf_af2_predictor import predict_complex_cf_af2  # type: ignore[import-not-found]
+            from vprot.design.bindcraft2.cf_af2_predictor import predict_complex_cf_af2  # type: ignore[import-not-found]
 
             sequences = payload.get("sequences") or []
             if not sequences:
@@ -468,7 +468,7 @@ class Af2Worker:
         async with self._lock:
             self._running = False
             try:
-                from bc2_cuda.cf_af2_predictor import shutdown_cf_af2_server  # type: ignore[import-not-found]
+                from vprot.design.bindcraft2.cf_af2_predictor import shutdown_cf_af2_server  # type: ignore[import-not-found]
 
                 await asyncio.to_thread(shutdown_cf_af2_server)
             except Exception:

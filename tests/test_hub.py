@@ -1,4 +1,4 @@
-"""Unit tests for the unified cuDesign Hub (`cudesign.hub` and `cudesign run` / `cudesign engines`)."""
+"""Unit tests for the unified cuDesign Hub (`vprot.hub` and `cudesign run` / `cudesign engines`)."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ from types import SimpleNamespace
 
 import pytest
 
-import cudesign
-from cudesign.cli import main as cli_main
-from cudesign.hub import DesignResult, EngineSpec, list_engines, parse_quiver_scores, register_engine
+import vprot
+from vprot.cli import main as cli_main
+from vprot.hub import DesignResult, EngineSpec, list_engines, parse_quiver_scores, register_engine
 
 
 def _make_fake_weights(root: Path) -> Path:
@@ -30,8 +30,8 @@ def _make_fake_weights(root: Path) -> Path:
 
 
 def test_top_level_exports_and_engines_cli(capsys, tmp_path: Path) -> None:
-    assert callable(cudesign.run)
-    assert callable(cudesign.list_engines)
+    assert callable(vprot.run)
+    assert callable(vprot.list_engines)
     w_dir = _make_fake_weights(tmp_path / "weights")
 
     engines = list_engines(weights_dir=w_dir)
@@ -69,7 +69,7 @@ def test_parse_quiver_scores_ranks_by_plddt_and_ipae(tmp_path: Path) -> None:
 
 
 def test_hub_rfantibody_run_and_dry_run(tmp_path: Path, monkeypatch) -> None:
-    from cudesign import hub
+    from vprot import hub
 
     w_dir = _make_fake_weights(tmp_path / "weights")
     out_dir = tmp_path / "out_rfab"
@@ -88,7 +88,7 @@ def test_hub_rfantibody_run_and_dry_run(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(hub.subprocess, "run", fake_run)
 
     # Dry-run defaults to --fast and resolves weights automatically without running subprocess
-    dry = cudesign.run(
+    dry = vprot.run(
         "rfab",
         out_dir=out_dir,
         weights_dir=w_dir,
@@ -107,7 +107,7 @@ def test_hub_rfantibody_run_and_dry_run(tmp_path: Path, monkeypatch) -> None:
     assert captured == []
 
     # Live mocked execution with --exact
-    res = cudesign.run(
+    res = vprot.run(
         "rfantibody",
         out_dir=out_dir,
         precision="exact",
@@ -132,7 +132,7 @@ def test_hub_rfantibody_run_and_dry_run(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_hub_boltzgen_run_and_cli_config_override(tmp_path: Path, monkeypatch, capsys) -> None:
-    from cudesign.boltzgen import pipeline as bg_pipe
+    from vprot.design.boltzgen import pipeline as bg_pipe
 
     w_dir = _make_fake_weights(tmp_path / "weights")
     fixture = tmp_path / "fix_3ivq"
@@ -205,11 +205,11 @@ def test_hub_bindcraft2_precision_env_and_csv_parsing(tmp_path: Path, monkeypatc
         return 0
 
     fake_bc2_pkg = SimpleNamespace(cli=SimpleNamespace(main=fake_bc2_main))
-    monkeypatch.setitem(sys.modules, "bc2_cuda", fake_bc2_pkg)
-    monkeypatch.setitem(sys.modules, "bc2_cuda.cli", fake_bc2_pkg.cli)
+    monkeypatch.setitem(sys.modules, "vprot.design.bindcraft2", fake_bc2_pkg)
+    monkeypatch.setitem(sys.modules, "vprot.design.bindcraft2.cli", fake_bc2_pkg.cli)
     monkeypatch.delenv("BC2_CUDA_BF16", raising=False)
 
-    res = cudesign.run(
+    res = vprot.run(
         "bc2",
         out_dir=out_dir,
         precision="exact",
@@ -253,18 +253,18 @@ def test_hub_extensible_register_engine_and_error_handling(tmp_path: Path) -> No
         )
     )
     try:
-        res = cudesign.run("dt", out_dir=tmp_path / "dummy", tag="germinal-ready")
+        res = vprot.run("dt", out_dir=tmp_path / "dummy", tag="germinal-ready")
         assert res.engine == "dummy_test"
         assert res.precision == "fast"
         assert res.metadata["tag"] == "germinal-ready"
     finally:
-        from cudesign import hub
+        from vprot import hub
 
         hub._ENGINE_REGISTRY.pop("dummy_test", None)
         hub.ENGINE_ALIASES.pop("dummy_test", None)
         hub.ENGINE_ALIASES.pop("dt", None)
 
     with pytest.raises(ValueError, match="Unknown engine"):
-        cudesign.run("nonexistent", out_dir=tmp_path)
+        vprot.run("nonexistent", out_dir=tmp_path)
     with pytest.raises(ValueError, match="precision must be"):
-        cudesign.run("rfantibody", out_dir=tmp_path, precision="fp8")
+        vprot.run("rfantibody", out_dir=tmp_path, precision="fp8")

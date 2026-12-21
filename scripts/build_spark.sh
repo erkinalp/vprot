@@ -100,7 +100,7 @@ export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
 export BC2_UNIFIED_MEM_ADVISE="${BC2_UNIFIED_MEM_ADVISE:-1}"
 # Fail on CPU fallback before downloading weights or doing expensive compilation.
 "$PYTHON_BIN" - <<'PY'
-from bc2_cuda.runtime import configure_cuda_runtime
+from vprot.design.bindcraft2.runtime import configure_cuda_runtime
 configure_cuda_runtime()
 import jax
 import jax.numpy as jnp
@@ -122,13 +122,13 @@ echo "=== Building cf-af2 and featurisers for sm_${ARCH} ==="
 bash "${ROOT}/third_party/colabfold-cuda/build.sh" --archs="${ARCH}" af2
 rm -f "${ROOT}/third_party/colabfold-cuda/cf-af2.srchash"
 
-echo "=== Building bc2_cuda._core for sm_${ARCH} ==="
-cmake -S "${ROOT}/bindcraft2/csrc" -B "${ROOT}/build_spark" \
+echo "=== Building vprot.design.bindcraft2._core for sm_${ARCH} ==="
+cmake -S "${ROOT}/csrc/cuda/bindcraft2" -B "${ROOT}/build_spark" \
   -DPython_EXECUTABLE="$PYTHON_BIN" \
   -DCMAKE_CUDA_ARCHITECTURES="$ARCH" \
   -DBC2_ENABLE_UNIFIED_MEM_ADVISE=ON
 cmake --build "${ROOT}/build_spark" -j"${BC2_BUILD_JOBS:-$(nproc)}"
-rm -f "${ROOT}/bindcraft2/bc2_cuda/_core.srchash"
+rm -f "${ROOT}/vprot/design/bindcraft2/_core.srchash"
 "${ROOT}/.venv/bin/bc2-cuda" selfcheck
 
 # Save exact installed package versions alongside the build identity for benchmarks.
@@ -149,13 +149,13 @@ if [[ "$TESTS" != none ]]; then
     fail "Model tests require repo/weights/alphafold. Download weights, link your existing checkpoint directory there, or use --skip-tests."
   if [[ "$TESTS" == full ]]; then
     echo "=== Full regression suite (oracle-dependent tests may skip) ==="
-    "$PYTHON_BIN" -m pytest -v -rs bindcraft2/tests
+    "$PYTHON_BIN" -m pytest -v -rs tests/bindcraft2
   else
     echo "=== Native design and ProteinMPNN smoke tests ==="
     "$PYTHON_BIN" -m pytest -v -s \
-      bindcraft2/tests/test_weight_mapping.py::test_residue_geometry_tables \
-      'bindcraft2/tests/test_weight_mapping.py::test_checkpoint_mapping_completeness[model_1_multimer_v3]' \
-      bindcraft2/tests/test_phase_a_pipeline.py::test_design_workspace_release_and_fast_mpnn_gpu
+      tests/bindcraft2/test_weight_mapping.py::test_residue_geometry_tables \
+      'tests/bindcraft2/test_weight_mapping.py::test_checkpoint_mapping_completeness[model_1_multimer_v3]' \
+      tests/bindcraft2/test_phase_a_pipeline.py::test_design_workspace_release_and_fast_mpnn_gpu
   fi
 fi
 

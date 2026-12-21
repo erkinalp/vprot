@@ -15,8 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _SOURCE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("csrc", ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")),
-    ("bindcraft2/csrc", ("CMakeLists.txt", "*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")),
+    ("csrc", ("CMakeLists.txt", "*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")),
     ("third_party/colabfold-cuda/grad", ("*.cuh", "*.cu", "*.h")),
     ("third_party/colabfold-cuda/af2/src", ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")),
     ("third_party/colabfold-cuda/af3/src", ("*.cuh", "*.hpp", "*.h")),

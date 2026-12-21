@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from cudesign import __version__
-from cudesign.runtime import detect_gpus
+from vprot import __version__
+from vprot.runtime import detect_gpus
 from vprot.serve.batcher import (
     DEFAULT_L_BUCKETS,
     LengthBucketedBatcher,
@@ -46,7 +46,7 @@ _STATUS_TEXT = {
     503: "Service Unavailable",
 }
 
-# Explicit allowlist of kwargs permitted to reach cudesign.hub.run() via HTTP /v1/design
+# Explicit allowlist of kwargs permitted to reach vprot.hub.run() via HTTP /v1/design
 _HUB_DESIGN_ALLOWED_KWARGS: frozenset[str] = frozenset(
     {
         "target",
@@ -360,7 +360,7 @@ class VProtServer:
             best_resp["out_path"] = str(out_path)
 
         if want_score:
-            from cudesign.relax.biophysics import score_interface_pyrosetta_free
+            from vprot.design.relax.biophysics import score_interface_pyrosetta_free
 
             target_chain = str(body.get("target_chain", "A"))
             binder_chain = str(body.get("binder_chain", "B"))
@@ -634,7 +634,7 @@ class VProtServer:
             return await self.batcher.submit("boltzgen", "design", req, length=N, coalesce=False)
 
         # Fallback to unified hub runner with strict kwargs allowlist (no CLI flag/weight injection!)
-        from cudesign.hub import normalize_engine_name, run as hub_run
+        from vprot.hub import normalize_engine_name, run as hub_run
 
         canonical_eng = normalize_engine_name(engine_raw)
         out_dir_raw = body.get("out_dir")

@@ -9,13 +9,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import cudesign
-from cudesign.cli import main
-from cudesign.rfantibody.runner import list_available_binaries
+import vprot
+from vprot.cli import main
+from vprot.design.rfantibody.runner import list_available_binaries
 
 
 def test_version_and_cli_info(capsys) -> None:
-    assert cudesign.__version__
+    assert vprot.__version__
     rc = main(["info"])
     assert rc == 0
     out = capsys.readouterr().out
@@ -41,7 +41,7 @@ def test_native_binary_discovery() -> None:
 
 
 def test_cudw_packer_roundtrip(tmp_path: Path) -> None:
-    from cudesign.mpnn.pack_weights import write_cudw
+    from vprot.design.mpnn.pack_weights import write_cudw
 
     w0 = np.arange(12, dtype=np.float32).reshape(3, 4)
     b0 = np.array([0.5, -1.0, 2.25], dtype=np.float32)
@@ -78,14 +78,14 @@ def test_cli_passthrough_preserves_help_flag(monkeypatch) -> None:
         seen.append((name, args))
         return 0
 
-    monkeypatch.setattr("cudesign.cli.run_native_binary", fake_run)
+    monkeypatch.setattr("vprot.cli.run_native_binary", fake_run)
     cf_seen = []
 
     def fake_cf(args: list[str], check: bool = False) -> int:
         cf_seen.append(args)
         return 0
 
-    monkeypatch.setattr("cudesign.cli.run_cf_af3", fake_cf)
+    monkeypatch.setattr("vprot.cli.run_cf_af3", fake_cf)
     assert main(["mpnn", "--help"]) == 0
     assert main(["rfantibody", "run", "--help"]) == 0
     assert main(["rfantibody", "rfdiff", "bench", "--cuda-graph"]) == 0
@@ -107,7 +107,7 @@ def test_cli_passthrough_preserves_help_flag(monkeypatch) -> None:
 
 
 def test_boltz2_refold_job_spec_and_discovery() -> None:
-    from cudesign.boltzgen import build_af3_job_spec, list_boltzgen_binaries
+    from vprot.design.boltzgen import build_af3_job_spec, list_boltzgen_binaries
 
     bins = list_boltzgen_binaries()
     assert set(bins.keys()) >= {"cudesign-boltzif", "cudesign-boltzgen", "cudesign-mpnn", "cf-af3", "af3-featurise"}
@@ -127,8 +127,8 @@ def test_boltz2_refold_job_spec_and_discovery() -> None:
 
 
 def test_refold_bridge_protocol_and_validation(tmp_path: Path, monkeypatch) -> None:
-    from cudesign.boltzgen import Boltz2RefoldServer, build_af3_job_spec, refold_oneshot
-    from cudesign.boltzgen.refold_bridge import _load_summary_confidences
+    from vprot.design.boltzgen import Boltz2RefoldServer, build_af3_job_spec, refold_oneshot
+    from vprot.design.boltzgen.refold_bridge import _load_summary_confidences
 
     with pytest.raises(ValueError):
         build_af3_job_spec("../escape", [{"id": "A", "kind": "protein", "sequence": "ACDE"}])
@@ -150,8 +150,8 @@ def test_refold_bridge_protocol_and_validation(tmp_path: Path, monkeypatch) -> N
         captured.append(list(cmd))
         return _FakeProc()
 
-    monkeypatch.setattr("cudesign.boltzgen.refold_bridge.find_colabfold_cuda_binary", lambda n: Path(f"/fake/{n}"))
-    monkeypatch.setattr("cudesign.boltzgen.refold_bridge.subprocess.run", fake_run)
+    monkeypatch.setattr("vprot.design.boltzgen.refold_bridge.find_colabfold_cuda_binary", lambda n: Path(f"/fake/{n}"))
+    monkeypatch.setattr("vprot.design.boltzgen.refold_bridge.subprocess.run", fake_run)
     spec = build_af3_job_spec("binder_1", [{"id": "A", "kind": "protein", "sequence": "ACDE"}])
     refold_oneshot(spec, out_cif, weights_dir="/fake/weights", exact_fp32=True)
     assert any(a == "--weights-dir=/fake/weights" for a in captured[0])
@@ -181,8 +181,8 @@ def test_refold_bridge_protocol_and_validation(tmp_path: Path, monkeypatch) -> N
         def wait(self, timeout=None):
             return 0
 
-    monkeypatch.setattr("cudesign.boltzgen.refold_bridge.subprocess.Popen", _FakePopen)
-    monkeypatch.setattr("cudesign.boltzgen.refold_bridge.select.select", lambda r, w, x, t: (r, [], []))
+    monkeypatch.setattr("vprot.design.boltzgen.refold_bridge.subprocess.Popen", _FakePopen)
+    monkeypatch.setattr("vprot.design.boltzgen.refold_bridge.select.select", lambda r, w, x, t: (r, [], []))
     srv = Boltz2RefoldServer(tmp_path / "serve", weights_dir="/fake/w")
     srv.start()
     try:
@@ -256,7 +256,7 @@ def test_native_abpose_featurize_vhh_and_fab(tmp_path: Path) -> None:
 
 def test_bindcraft2_cli_passthrough(capsys) -> None:
     try:
-        import bc2_cuda  # noqa: F401
+        import vprot.design.bindcraft2 as bc2_cuda  # noqa: F401
     except ImportError:
         pytest.skip("bc2_cuda not installed in this environment")
     assert main(["bindcraft2", "--version"]) == 0
@@ -273,7 +273,7 @@ def test_bindcraft2_namespace_and_manifest_resolution(tmp_path: Path, monkeypatc
     assert "bindcraft2" not in Path(spec.origin).parts
 
     # Migrated oracle fixture manifests with legacy absolute paths resolve to cuDesign's submodule.
-    from bindcraft2.tests.test_grad_parity import _resolve_manifest_settings
+    from tests.bindcraft2.test_grad_parity import _resolve_manifest_settings
 
     legacy = "/nonexistent/legacy/bindcraft2-cuda/third_party/BindCraft2/examples/pdl1_denovo.json"
     resolved = _resolve_manifest_settings(legacy)
@@ -283,7 +283,7 @@ def test_bindcraft2_namespace_and_manifest_resolution(tmp_path: Path, monkeypatc
 
     # CUDESIGN_COLABFOLD_CUDA_DIR fallback discovers cf-af2 even for non-editable installs.
     try:
-        from bc2_cuda.cf_af2_predictor import find_cf_af2_binary
+        from vprot.design.bindcraft2.cf_af2_predictor import find_cf_af2_binary
     except ImportError:
         pytest.skip("bc2_cuda not installed in this environment")
     fake_cf = tmp_path / "cf-af2"
@@ -295,8 +295,8 @@ def test_bindcraft2_namespace_and_manifest_resolution(tmp_path: Path, monkeypatc
 
 
 def test_boltzgen_pipeline_chain_mapping_and_cli_help(capsys, tmp_path: Path, monkeypatch) -> None:
-    from cudesign.boltzgen import pipeline as bg_pipe
-    from cudesign.boltzgen.refold_bridge import RefoldResult
+    from vprot.design.boltzgen import pipeline as bg_pipe
+    from vprot.design.boltzgen.refold_bridge import RefoldResult
 
     chains = bg_pipe.build_refold_chains_from_record(
         {"1": "ACDEF", "0": "GHIKL", "2": "ACGU"},

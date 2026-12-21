@@ -1,19 +1,17 @@
 """vProt: High-throughput, memory-efficient GPU inference, serving, and design engine for protein foundation models."""
 from __future__ import annotations
 
-from cudesign import (
+__version__ = "0.2.0"
+
+from vprot.client import VProtClient, VProtClientError
+from vprot.hub import (
     DesignResult,
     EngineSpec,
-    WeightSpec,
-    __version__,
     list_engines,
     load_job_config,
     register_engine,
     run,
-    setup_weights,
-    weights_status,
 )
-from vprot.client import VProtClient, VProtClientError
 from vprot.serve import (
     LengthBucketedBatcher,
     ModelPool,
@@ -21,6 +19,7 @@ from vprot.serve import (
     VProtServer,
     VramBudgetError,
 )
+from vprot.weights import WeightSpec, setup_weights, weights_status
 
 __all__ = [
     "__version__",

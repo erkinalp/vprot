@@ -70,12 +70,12 @@ dev = [
 
 [project.scripts]
 vprot = "vprot.cli:main"
-cudesign = "cudesign.cli:main"
-bc2-cuda = "bc2_cuda.cli:main"
+cudesign = "vprot.cli:main"
+bc2-cuda = "vprot.design.bindcraft2.cli:main"
 
 [tool.setuptools.packages.find]
-where = [".", "bindcraft2"]
-include = ["vprot*", "cudesign*", "bc2_cuda*"]
+where = ["."]
+include = ["vprot*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -207,8 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     stamp = f"{src_hash} {cuda_major} {arch}"
 
     core_asset = f"_core-cp312-{cuda_major}-{arch}.so"
-    core_dest = REPO_ROOT / "bindcraft2" / "bc2_cuda" / f"_core.cpython-312-{arch}-linux-gnu.so"
-    core_marker = REPO_ROOT / "bindcraft2" / "bc2_cuda" / "_core.srchash"
+    core_dest = REPO_ROOT / "vprot" / "design" / "bindcraft2" / f"_core.cpython-312-{arch}-linux-gnu.so"
+    core_marker = REPO_ROOT / "vprot" / "design" / "bindcraft2" / "_core.srchash"
 
     cf_asset = f"cf-af2-{cuda_major}-{arch}"
     cf_dest = REPO_ROOT / "third_party" / "colabfold-cuda" / "cf-af2"

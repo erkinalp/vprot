@@ -1,6 +1,8 @@
 #pragma once
 
+#if defined(__CUDACC__) || defined(VPROT_CUDA_BACKEND)
 #include <cuda_runtime.h>
+#endif
 #include <csignal>
 
 #include <cctype>
@@ -401,6 +403,7 @@ inline std::string json_escape(const std::string& s) {
 }
 
 inline void query_vram_mb(double& used_mb, double& free_mb, double& total_mb) {
+#if defined(__CUDACC__) || defined(VPROT_CUDA_BACKEND)
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         constexpr double kMib = 1024.0 * 1024.0;
@@ -410,6 +413,17 @@ inline void query_vram_mb(double& used_mb, double& free_mb, double& total_mb) {
     } else {
         used_mb = free_mb = total_mb = 0.0;
     }
+#elif defined(__APPLE__) && defined(VPROT_METAL_BACKEND)
+    extern void vprot_metal_query_memory_bytes(size_t* free_bytes, size_t* total_bytes);
+    size_t free_b = 0, total_b = 0;
+    vprot_metal_query_memory_bytes(&free_b, &total_b);
+    constexpr double kMib = 1024.0 * 1024.0;
+    free_mb = free_b / kMib;
+    total_mb = total_b / kMib;
+    used_mb = (total_b > free_b) ? ((total_b - free_b) / kMib) : 0.0;
+#else
+    used_mb = free_mb = total_mb = 0.0;
+#endif
 }
 
 inline bool emit_json_line(const std::string& json_line) {

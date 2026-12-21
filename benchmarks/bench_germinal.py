@@ -145,7 +145,7 @@ def _run_upstream_stage1(
         fw_lengths = [25, 17, 38, 52, 17, 36, 10]
         hotspots = "A43,A98,A133"
 
-    from cudesign.germinal.hallucination import compute_cdr_positions
+    from vprot.design.germinal.hallucination import compute_cdr_positions
 
     cdr_pos, _ = compute_cdr_positions(fw_lengths, cdr_lengths)
     binder_len = sum(fw_lengths) + sum(cdr_lengths)
@@ -270,7 +270,7 @@ def _run_cudesign_stage1(
 ) -> dict[str, Any]:
     import jax
     import jax.numpy as jnp
-    from cudesign.germinal.hallucination import AF2_AA_TO_IDX, GerminalDesignEngine, compute_cdr_positions
+    from vprot.design.germinal.hallucination import AF2_AA_TO_IDX, GerminalDesignEngine, compute_cdr_positions
 
     if preset == "vhh":
         cdr_lengths = [11, 8, 18]
@@ -372,7 +372,7 @@ def _run_stage2_abmpnn(target_pdb: Path, framework_pdb: Path, batch_sizes: list[
     _install_colabdesign_stubs()
     import jax
     from colabdesign.mpnn import mk_mpnn_model
-    from cudesign.rfantibody.runner import find_native_binary
+    from vprot.design.rfantibody.runner import find_native_binary
 
     mpnn_bin = find_native_binary("cudesign-mpnn")
     assert mpnn_bin is not None
@@ -439,7 +439,7 @@ def _run_stage2_abmpnn(target_pdb: Path, framework_pdb: Path, batch_sizes: list[
 
 
 def _run_stage3_relax() -> dict[str, Any]:
-    from cudesign.relax.biophysics import relax_structure
+    from vprot.design.relax.biophysics import relax_structure
 
     pdl1 = ROOT / "third_party/germinal/pdbs/pdl1.pdb"
     nb = ROOT / "third_party/germinal/pdbs/nb.pdb"

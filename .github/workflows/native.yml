@@ -15,7 +15,6 @@ on:
     paths:
       - "CMakeLists.txt"
       - "csrc/**"
-      - "bindcraft2/csrc/**"
       - "third_party/colabfold-cuda"
       - "scripts/build_ext.sh"
       - "scripts/fetch_prebuilt.py"
@@ -25,7 +24,6 @@ on:
     paths:
       - "CMakeLists.txt"
       - "csrc/**"
-      - "bindcraft2/csrc/**"
       - "third_party/colabfold-cuda"
       - "scripts/build_ext.sh"
       - "scripts/fetch_prebuilt.py"
@@ -114,7 +112,7 @@ jobs:
             exit 1
           }
 
-          core_src="bindcraft2/bc2_cuda/_core.cpython-312-${{ matrix.arch }}-linux-gnu.so"
+          core_src="vprot/design/bindcraft2/_core.cpython-312-${{ matrix.arch }}-linux-gnu.so"
           cf2_src="third_party/colabfold-cuda/cf-af2"
           cf3_src="third_party/colabfold-cuda/cf-af3"
           feat_src="third_party/colabfold-cuda/cpp/featurise/af3-featurise"

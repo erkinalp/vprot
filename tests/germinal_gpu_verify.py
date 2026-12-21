@@ -12,9 +12,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-import cudesign
-from cudesign.germinal.hallucination import GerminalDesignEngine, compute_cdr_positions
-from cudesign.relax.biophysics import relax_structure, score_interface_pyrosetta_free
+import vprot
+from vprot.design.germinal.hallucination import GerminalDesignEngine, compute_cdr_positions
+from vprot.design.relax.biophysics import relax_structure, score_interface_pyrosetta_free
 
 ROOT = Path(__file__).resolve().parents[1]
 AF2_WEIGHTS = ROOT / "weights" / "alphafold"
@@ -70,7 +70,7 @@ def test_fast_vs_exact_grad_parity() -> None:
     cdr_mask = np.zeros((bL,), dtype=np.float32)
     cdr_mask[cdr_pos] = 1.0
     cdr_mask_j = jnp.asarray(cdr_mask)
-    from cudesign.germinal.hallucination import AF2_AA_TO_IDX
+    from vprot.design.germinal.hallucination import AF2_AA_TO_IDX
     fw_oh = jax.nn.one_hot(jnp.asarray([AF2_AA_TO_IDX.get(c, 0) for c in fw_seq]), 20, dtype=jnp.float32)
     t_oh = jax.nn.one_hot(jnp.asarray(st_f.target_aatype), 20, dtype=jnp.float32)
     omit_b = jnp.zeros((20,), dtype=jnp.float32)
@@ -122,7 +122,7 @@ def test_e2e_germinal_single_target() -> None:
     pdl1 = ROOT / "third_party/germinal/pdbs/pdl1.pdb"
     nb = ROOT / "third_party/germinal/pdbs/nb.pdb"
     with tempfile.TemporaryDirectory(prefix="cudesign_germ_e2e_") as tmp:
-        res = cudesign.run(
+        res = vprot.run(
             "germinal",
             out_dir=Path(tmp) / "out_germ",
             target=pdl1,
@@ -168,7 +168,7 @@ def test_e2e_germinal_multi_egfr() -> None:
     egfr_mut = ROOT / "third_party/germinal-multi/pdbs/egfr_diii_challenge.pdb"
     scfv = ROOT / "third_party/germinal-multi/pdbs/scfv.pdb"
     with tempfile.TemporaryDirectory(prefix="cudesign_gmulti_e2e_") as tmp:
-        res = cudesign.run(
+        res = vprot.run(
             "germinal-multi",
             out_dir=Path(tmp) / "out_gmulti",
             targets=[egfr_wt, egfr_mut],

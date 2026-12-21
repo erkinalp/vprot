@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(cuDesign LANGUAGES CXX CUDA)
+project(vprot LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,6 +31,7 @@ endif()
 add_library(cudesign_common INTERFACE)
 target_include_directories(cudesign_common INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/csrc/common"
+  "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cuda/common"
 )
 if(CUDESIGN_BUILD_BOLTZGEN)
   target_include_directories(cudesign_common INTERFACE
@@ -44,13 +45,14 @@ target_link_libraries(cudesign_common INTERFACE
   CUDA::cublasLt
   ${CMAKE_DL_LIBS}
 )
+target_compile_definitions(cudesign_common INTERFACE VPROT_CUDA_BACKEND=1)
 target_compile_options(cudesign_common INTERFACE
   $<$<COMPILE_LANGUAGE:CUDA>:-O3>
   $<$<COMPILE_LANGUAGE:CXX>:-O3>
 )
 
 add_executable(cudesign-test-vmm
-  csrc/common/test_vmm_main.cu
+  csrc/cuda/common/test_vmm_main.cu
 )
 target_link_libraries(cudesign-test-vmm PRIVATE cudesign_common)
 target_compile_options(cudesign-test-vmm PRIVATE
@@ -60,10 +62,10 @@ target_compile_options(cudesign-test-vmm PRIVATE
 
 if(CUDESIGN_BUILD_MPNN)
   add_library(cudesign_mpnn STATIC
-    csrc/mpnn/mpnn.cu
+    csrc/cuda/mpnn/mpnn.cu
   )
   target_include_directories(cudesign_mpnn PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/mpnn"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cuda/mpnn"
   )
   target_link_libraries(cudesign_mpnn PUBLIC cudesign_common)
   target_compile_options(cudesign_mpnn PRIVATE
@@ -72,19 +74,19 @@ if(CUDESIGN_BUILD_MPNN)
   )
 
   add_executable(cudesign-mpnn
-    csrc/mpnn/main.cu
+    csrc/cuda/mpnn/main.cu
   )
   target_link_libraries(cudesign-mpnn PRIVATE cudesign_mpnn)
 endif()
 
 if(CUDESIGN_BUILD_RFANTIBODY)
   add_library(cudesign_rfantibody STATIC
-    csrc/rfantibody/se3.cu
-    csrc/rfantibody/rf2_engine.cu
-    csrc/rfantibody/rfdiff_engine.cu
+    csrc/cuda/rfantibody/se3.cu
+    csrc/cuda/rfantibody/rf2_engine.cu
+    csrc/cuda/rfantibody/rfdiff_engine.cu
   )
   target_include_directories(cudesign_rfantibody PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rfantibody"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cuda/rfantibody"
   )
   target_link_libraries(cudesign_rfantibody PUBLIC cudesign_common)
   target_compile_options(cudesign_rfantibody PRIVATE
@@ -93,23 +95,23 @@ if(CUDESIGN_BUILD_RFANTIBODY)
   )
 
   add_executable(cudesign-test-se3
-    csrc/rfantibody/test_se3_main.cu
+    csrc/cuda/rfantibody/test_se3_main.cu
   )
   target_link_libraries(cudesign-test-se3 PRIVATE cudesign_rfantibody)
 
   add_executable(cudesign-rf2
-    csrc/rfantibody/rf2_main.cu
+    csrc/cuda/rfantibody/rf2_main.cu
   )
   target_link_libraries(cudesign-rf2 PRIVATE cudesign_rfantibody)
 
   add_executable(cudesign-rfdiff
-    csrc/rfantibody/rfdiff_main.cu
+    csrc/cuda/rfantibody/rfdiff_main.cu
   )
   target_link_libraries(cudesign-rfdiff PRIVATE cudesign_rfantibody)
 
   if(CUDESIGN_BUILD_MPNN)
     add_executable(cudesign-rfab
-      csrc/rfantibody/pipeline_main.cu
+      csrc/cuda/rfantibody/pipeline_main.cu
     )
     target_link_libraries(cudesign-rfab PRIVATE cudesign_rfantibody cudesign_mpnn)
   endif()
@@ -117,13 +119,13 @@ endif()
 
 if(CUDESIGN_BUILD_BOLTZGEN)
   add_library(cudesign_boltzgen STATIC
-    csrc/boltzgen/boltz_embedder.cu
-    csrc/boltzgen/boltzif_engine.cu
-    csrc/boltzgen/boltzgen_trunk.cu
-    csrc/boltzgen/boltzgen_diffusion.cu
+    csrc/cuda/boltzgen/boltz_embedder.cu
+    csrc/cuda/boltzgen/boltzif_engine.cu
+    csrc/cuda/boltzgen/boltzgen_trunk.cu
+    csrc/cuda/boltzgen/boltzgen_diffusion.cu
   )
   target_include_directories(cudesign_boltzgen PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/boltzgen"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cuda/boltzgen"
   )
   target_link_libraries(cudesign_boltzgen PUBLIC cudesign_common)
   target_compile_options(cudesign_boltzgen PRIVATE
@@ -132,25 +134,27 @@ if(CUDESIGN_BUILD_BOLTZGEN)
   )
 
   add_executable(cudesign-boltzif
-    csrc/boltzgen/boltzif_main.cu
+    csrc/cuda/boltzgen/boltzif_main.cu
   )
   target_link_libraries(cudesign-boltzif PRIVATE cudesign_boltzgen)
 
   add_executable(cudesign-boltzgen
-    csrc/boltzgen/boltzgen_main.cu
+    csrc/cuda/boltzgen/boltzgen_main.cu
   )
   target_link_libraries(cudesign-boltzgen PRIVATE cudesign_boltzgen)
 endif()
 
 if(CUDESIGN_BUILD_RELAX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/omm/relax/pipeline.h")
   add_executable(cudesign-relax
-    csrc/relax/relax_main.cu
+    csrc/cuda/relax/relax_main.cu
     third_party/colabfold-cuda/omm/relax/lbfgs/lbfgs.cpp
   )
   target_include_directories(cudesign-relax PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/common"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cuda/common"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/colabfold-cuda/omm/relax"
   )
+  target_compile_definitions(cudesign-relax PRIVATE VPROT_CUDA_BACKEND=1)
   target_link_libraries(cudesign-relax PRIVATE ${CUDESIGN_CUDART_TARGET} ${CMAKE_DL_LIBS})
   target_compile_options(cudesign-relax PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3>
@@ -158,4 +162,4 @@ if(CUDESIGN_BUILD_RELAX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cola
   )
 endif()
 
-message(STATUS "cuDesign configured for CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
+message(STATUS "vProt configured for CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")

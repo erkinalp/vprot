@@ -1,7 +1,7 @@
 vProt (formerly cuDesign) — High-Throughput GPU Inference & Design Engine for Protein Foundation Models
 ========================================================================================================
 
-Original code in `csrc/`, `vprot/`, `cudesign/`, `bindcraft2/` (except where noted below),
+Original code in `csrc/`, `vprot/` (except where noted below),
 `scripts/`, `benchmarks/`, and `tests/` is licensed under the Apache License, Version 2.0
 (see `LICENSE`). Upstream models, submodules, optional runtime libraries, and model
 parameters remain governed by their original licenses:
@@ -35,11 +35,11 @@ parameters remain governed by their original licenses:
      (`SPDX-License-Identifier: LicenseRef-AriaxBio-SAL-1.0`, verbatim in
      `LICENSES/AriaxBio-SAL-1.0.txt`; commercial licensing: licensing@ariax.bio).
    - Attribution & covered material:
-     - `bindcraft2/bc2_cuda/async_stage.py` (`_retire_pending` and the single-target
+     - `vprot/design/bindcraft2/async_stage.py` (`_retire_pending` and the single-target
        schedule guard) closely mirrors TurboCraft2's `bindcraft/trajectory.py`
        (`_consume_pending`) and is governed by `LicenseRef-AriaxBio-SAL-1.0`
        (alongside upstream BindCraft2's `LicenseRef-BindCraft2-SAL`).
-     - `bindcraft2/` also builds on optimization patterns pioneered or popularized
+     - `vprot/design/bindcraft2/` also builds on optimization patterns pioneered or popularized
        by TurboCraft2, including `cuda_async` allocator defaults, submodule
        rematerialization, and fixed-batch `vmap` ProteinMPNN redesign.
 

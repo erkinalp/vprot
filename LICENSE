@@ -178,7 +178,7 @@
    Copyright 2026 vBio Project Contributors
 
    Note on file-specific and third-party licenses:
-   - `bindcraft2/bc2_cuda/async_stage.py` is adapted from BindCraft2 / TurboCraft2
+   - `vprot/design/bindcraft2/async_stage.py` is adapted from BindCraft2 / TurboCraft2
      and remains governed by the AriaxBio Source-Available License 1.0
      (`LICENSES/AriaxBio-SAL-1.0.txt`).
    - Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`,

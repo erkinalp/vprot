@@ -104,14 +104,14 @@ PY
 mkdir -p "${ROOT}/tmp"
 export TMPDIR="${TMPDIR:-${ROOT}/tmp}"
 
-echo "=== Building bc2_cuda._core (python: ${PYTHON_BIN}, CUDA archs: ${ARCHS}) ==="
-"${CMAKE_BIN}" -S "${ROOT}/bindcraft2/csrc" -B "${BUILD_DIR}" \
+echo "=== Building vprot.design.bindcraft2._core (python: ${PYTHON_BIN}, CUDA archs: ${ARCHS}) ==="
+"${CMAKE_BIN}" -S "${ROOT}/csrc/cuda/bindcraft2" -B "${BUILD_DIR}" \
   -DPython_EXECUTABLE="${PYTHON_BIN}" \
   -DCMAKE_CUDA_ARCHITECTURES="${ARCHS}" \
   -DBC2_ENABLE_UNIFIED_MEM_ADVISE="${BC2_ENABLE_UNIFIED_MEM_ADVISE:-OFF}"
 "${CMAKE_BIN}" --build "${BUILD_DIR}" -j"${BC2_BUILD_JOBS:-$(nproc)}"
-rm -f "${ROOT}/bindcraft2/bc2_cuda/_core.srchash"
-ls -lh "${ROOT}"/bindcraft2/bc2_cuda/_core*.so
+rm -f "${ROOT}/vprot/design/bindcraft2/_core.srchash"
+ls -lh "${ROOT}"/vprot/design/bindcraft2/_core*.so
 
 if [[ "${BUILD_CF_AF2}" == "1" ]]; then
   cf_archs="${ARCHS//;/ }"

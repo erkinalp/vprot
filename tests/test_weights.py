@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 import pytest
 
-import cudesign
-from cudesign.cli import main as cli_main
-from cudesign.weights import (
+import vprot
+from vprot.cli import main as cli_main
+from vprot.weights import (
     WEIGHT_BY_ID,
     _safe_extract_tar,
     _safe_extract_zip,
@@ -96,8 +96,8 @@ def test_safe_tar_and_zip_extraction_and_mocked_alphafold_setup(tmp_path: Path) 
         dest.write_bytes(tar_path.read_bytes())
         return dest
 
-    with patch("cudesign.weights._download_file", side_effect=fake_download):
-        acts = cudesign.setup_weights(engine="bindcraft2", weights_dir=wdir, keep_raw=False)
+    with patch("vprot.weights._download_file", side_effect=fake_download):
+        acts = vprot.setup_weights(engine="bindcraft2", weights_dir=wdir, keep_raw=False)
     assert acts[0]["id"] == "alphafold2"
     assert (wdir / "alphafold" / "params_model_1_multimer_v3.npz").is_file()
     assert not (wdir / "alphafold" / "alphafold_params_2022-12-06.tar").exists()

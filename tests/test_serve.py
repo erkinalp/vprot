@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from cudesign.cli import main as cli_main
+from vprot.cli import main as cli_main
 from vprot import VProtClient, VProtClientError, VProtServer, ServeConfig, __version__
 from vprot.serve.batcher import (
     LengthBucketedBatcher,

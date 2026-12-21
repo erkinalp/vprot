@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from cudesign.mpnn.pack_weights import write_cudw
+from vprot.design.mpnn.pack_weights import write_cudw
 
 
 def dump_e3nn_constants() -> None:

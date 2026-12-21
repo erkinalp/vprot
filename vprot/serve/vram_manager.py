@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
-from cudesign.runtime import detect_gpus
+from vprot.runtime import detect_gpus
 
 
 class VramBudgetError(RuntimeError):

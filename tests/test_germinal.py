@@ -10,11 +10,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import cudesign
-from cudesign.cli import main as cli_main
-from cudesign.germinal.ablm import GermlinePriorGuidance, make_ablm_guidance
-from cudesign.germinal.hallucination import compute_cdr_positions
-from cudesign.germinal.losses import (
+import vprot
+from vprot.cli import main as cli_main
+from vprot.design.germinal.ablm import GermlinePriorGuidance, make_ablm_guidance
+from vprot.design.germinal.hallucination import compute_cdr_positions
+from vprot.design.germinal.losses import (
     ablm_scale_schedule,
     build_beta_sheet_masks,
     compute_germinal_losses,
@@ -23,7 +23,7 @@ from cudesign.germinal.losses import (
     normalize_ablm_grad,
     pcgrad,
 )
-from cudesign.relax.biophysics import (
+from vprot.design.relax.biophysics import (
     cif_to_pdb,
     compute_ipsae,
     compute_kabsch_rmsd,
@@ -227,7 +227,7 @@ def test_biophysics_kabsch_sasa_pdockq2_ipsae_and_interface_scorer() -> None:
 
 
 def test_hub_germinal_and_germinal_multi_dry_run_and_cli(tmp_path: Path, capsys) -> None:
-    engines = cudesign.list_engines()
+    engines = vprot.list_engines()
     assert "germinal" in engines and "germinal-multi" in engines
 
     # Dry-run single-target Germinal via alias `germ`
@@ -277,7 +277,7 @@ def test_hub_germinal_and_germinal_multi_dry_run_and_cli(tmp_path: Path, capsys)
 
     # Reject germinal-multi with < 2 targets
     with pytest.raises(ValueError, match="at least 2 target PDBs"):
-        cudesign.run(
+        vprot.run(
             "germinal-multi",
             out_dir=tmp_path / "bad_multi",
             target="third_party/germinal/pdbs/pdl1.pdb",
@@ -287,7 +287,7 @@ def test_hub_germinal_and_germinal_multi_dry_run_and_cli(tmp_path: Path, capsys)
 
 
 def test_cif_to_pdb_and_boltz2_confidence_parser(tmp_path: Path) -> None:
-    from cudesign.germinal.pipeline import _parse_boltz2_confidences
+    from vprot.design.germinal.pipeline import _parse_boltz2_confidences
 
     cif_text = (
         "data_test\n"

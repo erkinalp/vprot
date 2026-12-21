@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from cudesign.runtime import detect_gpus, native_library_env
+from vprot.runtime import detect_gpus, native_library_env
 from vprot import ServeConfig, VProtClient, VProtServer
 
 OUT_DIR = REPO / "tmp" / "vprot_v02_verify"
