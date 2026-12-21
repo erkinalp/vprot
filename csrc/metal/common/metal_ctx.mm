@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
+#include "cudw_reader.hpp"
 #include "metal_ctx.hpp"
 
 #include <algorithm>
@@ -83,6 +84,16 @@ void query_metal_memory_bytes(size_t* free_bytes, size_t* total_bytes) {
         if (free_bytes) *free_bytes = (total > used) ? (total - used) : 0;
     }
 }
+
+}  // namespace metal
+
+namespace serve {
+void vprot_metal_query_memory_bytes(size_t* free_bytes, size_t* total_bytes) {
+    cudesign::metal::query_metal_memory_bytes(free_bytes, total_bytes);
+}
+}  // namespace serve
+
+namespace metal {
 
 // ---------------------------------------------------------------------------
 // MetalBuffer
@@ -214,85 +225,37 @@ void MetalWeightSlab::release() {
 
 void MetalWeightSlab::load(const std::string& path) {
     release();
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    std::ifstream f(path, std::ios::binary);
     if (!f) {
         throw std::runtime_error("Failed to open weight pack: " + path);
     }
-    std::streamoff file_size_off = f.tellg();
-    if (file_size_off < 24) {
-        throw std::runtime_error("Weight pack too small or unreadable: " + path);
-    }
-    uint64_t file_size = static_cast<uint64_t>(file_size_off);
-    f.seekg(0, std::ios::beg);
-
-    char magic[4];
-    f.read(magic, 4);
-    if (!f || std::string(magic, 4) != "CUDW") {
-        throw std::runtime_error("Invalid weight pack magic in: " + path);
-    }
-    uint32_t version = 0, num_tensors = 0, reserved = 0;
-    f.read(reinterpret_cast<char*>(&version), 4);
-    f.read(reinterpret_cast<char*>(&num_tensors), 4);
-    f.read(reinterpret_cast<char*>(&reserved), 4);
-    if (!f || version != 1 || num_tensors > 1000000u) {
-        throw std::runtime_error("Unsupported or invalid weight pack header in: " + path);
-    }
-
-    std::vector<MetalTensorView> entries(num_tensors);
-    uint64_t max_end = 0;
-    for (uint32_t i = 0; i < num_tensors; ++i) {
-        uint32_t name_len = 0;
-        f.read(reinterpret_cast<char*>(&name_len), 4);
-        if (!f || name_len > 4096u) {
-            throw std::runtime_error("Invalid tensor name length in: " + path);
-        }
-        entries[i].name.resize(name_len);
-        f.read(entries[i].name.data(), name_len);
-        uint32_t ndim = 0;
-        f.read(reinterpret_cast<char*>(&ndim), 4);
-        if (!f || ndim > 16u) {
-            throw std::runtime_error("Invalid tensor ndim in: " + path);
-        }
-        entries[i].shape.resize(ndim);
-        if (ndim > 0) {
-            f.read(reinterpret_cast<char*>(entries[i].shape.data()),
-                   static_cast<std::streamsize>(static_cast<size_t>(ndim) * sizeof(int64_t)));
-        }
-        f.read(reinterpret_cast<char*>(&entries[i].dtype), 4);
-        f.read(reinterpret_cast<char*>(&entries[i].offset), 8);
-        f.read(reinterpret_cast<char*>(&entries[i].nbytes), 8);
-        if (!f || entries[i].offset > file_size || entries[i].nbytes > file_size - entries[i].offset) {
-            throw std::runtime_error("Tensor offset/size out of bounds in: " + path);
-        }
-        uint64_t end = entries[i].offset + entries[i].nbytes;
-        if (end > max_end) max_end = end;
-    }
-
-    uint64_t data_offset = 0;
-    f.read(reinterpret_cast<char*>(&data_offset), 8);
-    if (!f || max_end == 0 || data_offset > file_size || max_end > file_size - data_offset) {
-        throw std::runtime_error("Invalid weight pack data slab bounds in: " + path);
-    }
-    f.seekg(static_cast<std::streamoff>(data_offset), std::ios::beg);
+    CudwManifest manifest = parse_cudw_stream(f, path);
 
     // Zero-copy read directly into shared Metal unified memory buffer!
-    slab_bytes_ = max_end;
+    slab_bytes_ = manifest.slab_bytes;
     slab_buf_.allocate(static_cast<size_t>(slab_bytes_));
-    f.read(reinterpret_cast<char*>(slab_buf_.cpu_ptr), static_cast<std::streamsize>(slab_bytes_));
-    if (!f) {
+    try {
+        read_cudw_slab_into(f, manifest, slab_buf_.cpu_ptr, path);
+    } catch (...) {
         release();
-        throw std::runtime_error("Truncated weight pack data in: " + path);
+        throw;
     }
 
     auto* base = reinterpret_cast<uint8_t*>(slab_buf_.cpu_ptr);
-    for (auto& e : entries) {
-        e.slice = MetalSlice{
+    for (const auto& m : manifest.tensors) {
+        MetalTensorView tv;
+        tv.name = m.name;
+        tv.shape = m.shape;
+        tv.dtype = m.dtype;
+        tv.offset = m.offset;
+        tv.nbytes = m.nbytes;
+        tv.slice = MetalSlice{
             slab_buf_.mtl_buf,
-            base + e.offset,
-            static_cast<size_t>(e.offset),
-            static_cast<size_t>(e.nbytes),
+            base + m.offset,
+            static_cast<size_t>(m.offset),
+            static_cast<size_t>(m.nbytes),
         };
-        tensors_[e.name] = e;
+        tensors_[tv.name] = std::move(tv);
     }
 }
 

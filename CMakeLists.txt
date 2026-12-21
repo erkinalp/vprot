@@ -1,22 +1,122 @@
 cmake_minimum_required(VERSION 3.24)
-project(vprot LANGUAGES CXX CUDA)
+
+if(APPLE)
+  project(vprot LANGUAGES CXX OBJCXX)
+else()
+  project(vprot LANGUAGES CXX CUDA)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(VPROT_BUILD_BOLTZGEN "Build native BoltzGen / BoltzIF engine" ON)
+option(VPROT_BUILD_RFANTIBODY "Build native RFantibody engine" ON)
+option(VPROT_BUILD_MPNN "Build native ProteinMPNN / AbMPNN engine" ON)
+option(VPROT_BUILD_RELAX "Build native Amber99SB GPU relaxer (omm-relax)" ON)
+option(VPROT_STATIC_CUDART "Link CUDA runtime statically for portable prebuilt binaries" ON)
+option(VPROT_BUILD_PYTHON "Build nanobind Python bindings" OFF)
+
+if(APPLE)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+  function(vprot_embed_metal out_cpp symbol_name metal_file)
+    set(abs_metal "${CMAKE_CURRENT_SOURCE_DIR}/${metal_file}")
+    set(gen_cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/${out_cpp}")
+    add_custom_command(
+      OUTPUT "${gen_cpp}"
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/common/embed_msl.py"
+              "${symbol_name}" "${abs_metal}" "${gen_cpp}"
+      DEPENDS "${abs_metal}" "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/common/embed_msl.py"
+      COMMENT "Embedding Metal shader ${metal_file} -> ${symbol_name}"
+      VERBATIM
+    )
+    set(${out_cpp}_PATH "${gen_cpp}" PARENT_SCOPE)
+  endfunction()
+
+  vprot_embed_metal(common_ops_msl.cpp COMMON_OPS_MSL csrc/metal/common/common_ops.metal)
+
+  add_library(vprot_metal_common STATIC
+    csrc/metal/common/metal_ctx.mm
+    "${common_ops_msl.cpp_PATH}"
+  )
+  target_include_directories(vprot_metal_common PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/common"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/common"
+  )
+  target_compile_definitions(vprot_metal_common PUBLIC VPROT_METAL_BACKEND=1)
+  target_compile_options(vprot_metal_common PRIVATE
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc -Wall -Wno-unused-function>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  )
+  target_link_libraries(vprot_metal_common PUBLIC
+    "-framework Metal"
+    "-framework MetalPerformanceShaders"
+    "-framework Foundation"
+  )
+
+  if(VPROT_BUILD_MPNN)
+    vprot_embed_metal(mpnn_metal_msl.cpp MPNN_METAL_MSL csrc/metal/mpnn/mpnn_metal.metal)
+    add_library(vprot_mpnn STATIC
+      csrc/metal/mpnn/mpnn_metal.mm
+      "${mpnn_metal_msl.cpp_PATH}"
+    )
+    target_include_directories(vprot_mpnn PUBLIC
+      "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/mpnn"
+    )
+    target_link_libraries(vprot_mpnn PUBLIC vprot_metal_common)
+    target_compile_options(vprot_mpnn PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc -Wall -Wno-unused-function>
+      $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    )
+
+    add_executable(vprot-mpnn
+      csrc/metal/mpnn/mpnn_main.mm
+    )
+    target_link_libraries(vprot-mpnn PRIVATE vprot_mpnn)
+    target_compile_options(vprot-mpnn PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc>
+    )
+  endif()
+
+  if(VPROT_BUILD_BOLTZGEN)
+    vprot_embed_metal(boltz_embedder_msl.cpp BOLTZ_EMBEDDER_METAL_MSL csrc/metal/boltzgen/boltz_embedder_metal.metal)
+    vprot_embed_metal(boltzif_metal_msl.cpp BOLTZIF_METAL_MSL csrc/metal/boltzgen/boltzif_metal.metal)
+    add_library(vprot_boltzif STATIC
+      csrc/metal/boltzgen/boltz_embedder_metal.mm
+      csrc/metal/boltzgen/boltzif_metal.mm
+      "${boltz_embedder_msl.cpp_PATH}"
+      "${boltzif_metal_msl.cpp_PATH}"
+    )
+    target_include_directories(vprot_boltzif PUBLIC
+      "${CMAKE_CURRENT_SOURCE_DIR}/csrc/metal/boltzgen"
+    )
+    target_link_libraries(vprot_boltzif PUBLIC vprot_metal_common)
+    target_compile_options(vprot_boltzif PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc -Wall -Wno-unused-function>
+      $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    )
+
+    add_executable(vprot-boltzif
+      csrc/metal/boltzgen/boltzif_main.mm
+    )
+    target_link_libraries(vprot-boltzif PRIVATE vprot_boltzif)
+    target_compile_options(vprot-boltzif PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-O3 -fobjc-arc>
+    )
+  endif()
+
+  message(STATUS "vProt configured for Apple Silicon Metal backend (arm64)")
+  return()
+endif()
+
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES "80;89;90;120;121")
 endif()
-
-option(VPROT_BUILD_BOLTZGEN "Build native CUDA BoltzGen engine" ON)
-option(VPROT_BUILD_RFANTIBODY "Build native CUDA RFantibody engine" ON)
-option(VPROT_BUILD_MPNN "Build native CUDA ProteinMPNN / BoltzIF engine" ON)
-option(VPROT_BUILD_RELAX "Build native CUDA Amber99SB GPU relaxer (omm-relax)" ON)
-option(VPROT_STATIC_CUDART "Link CUDA runtime statically for portable prebuilt binaries" ON)
-option(VPROT_BUILD_PYTHON "Build nanobind Python bindings" OFF)
 
 find_package(CUDAToolkit REQUIRED)
 set(CMAKE_BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
