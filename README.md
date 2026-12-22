@@ -2,6 +2,13 @@
 
 **A high-throughput, memory-efficient GPU inference and design engine for protein foundation models** — part of the **[vBio Project](https://github.com/vbio-project)** *(formerly `cuDesign`; inspired by [vLLM](https://github.com/vllm-project/vllm), [ColabDesign](https://github.com/sokrypton/ColabDesign), [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda), and [bindcraft2-cuda](https://github.com/sanjyotshenoy/bindcraft2-cuda))*.
 
+> [!CAUTION]
+> **Important Disclaimers — Please Read Before Using `vProt`**
+>
+> 1. **License Scope & Upstream Ownership:** `vProt`'s Apache License 2.0 covers **only** code explicitly written for `vProt`. We do **not** claim ownership over any upstream reference implementations, model weights, or original oracle code used directly (all third-party code and weights remain under their respective licenses — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [LICENSES/](LICENSES/)).
+> 2. **Upstream Model Behavior & Accuracy:** These optimized native implementations have no bearing on how the original upstream models work or on their scientific accuracy. `vProt` aims to maintain numerical parity with each upstream oracle as closely as possible, and we continue working to preserve and verify that parity.
+> 3. **Vibecoded — Issues & PRs Welcome:** This project is **vibecoded**, so things can break. If something isn't working as expected, please [open an issue](https://github.com/vbio-project/vprot/issues), and you are welcome to open pull requests (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
 `vProt` replaces fragile Python/PyTorch/JAX/DGL/PyRosetta stacks with resident-weight native C++/CUDA and Apple Silicon Metal engines, whole-step CUDA Graphs, shared Tensor Core / MPS micro-kernels, and zero-copy memory arenas — delivering multi-× speedups and major VRAM reductions with **strict numerical parity** against upstream PyTorch/JAX oracles across NVIDIA Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_120`), DGX Spark (`sm_121`), and **Apple Silicon Metal (`arm64`, M1–M4)**.
 
 > **Note:** `vprot` (`import vprot`) is the primary CLI and Python package (the legacy `cudesign` CLI alias remains supported for backward compatibility). **`vProt v0.2.0`** ships resident multi-model GPU serving (`vprot serve`), CUDA VMM virtualized arenas (`csrc/cuda/common/vmm_arena.cuh`), LRU CUDA Graph pools, continuous length-bucketed batching, the `VProtClient` Python SDK, and a full native Apple Silicon Metal backend (`csrc/metal/`) — see [docs/SERVING_ARCHITECTURE.md](docs/SERVING_ARCHITECTURE.md), [docs/METAL_BACKEND.md](docs/METAL_BACKEND.md), [ROADMAP.md](ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
