@@ -306,3 +306,7 @@ vprot/
 - **BindCraft2** (`third_party/BindCraft2`): Governed by the **BindCraft2 Source-Available License (Hosting-Restricted)** ([`third_party/BindCraft2/LICENSE`](third_party/BindCraft2/LICENSE)). Free for internal academic and commercial use; offering BindCraft2 (e.g., via `vprot serve`) as a hosted/SaaS service to third parties requires a commercial hosting license from the University of Zurich / Pacesa Lab.
 - **TurboCraft2** (`vprot/design/bindcraft2/async_stage.py`): Adapted from TurboCraft2 and governed by the **AriaxBio Source-Available License 1.0** ([`LICENSES/AriaxBio-SAL-1.0.txt`](LICENSES/AriaxBio-SAL-1.0.txt)).
 - **Other submodules** (`RFantibody`, `boltzgen`, `colabfold-cuda`, `colabfold-metal`, `germinal`, `germinal-multi`) and optional runtime-loaded libraries (`cuequivariance-ops`) remain under their own respective licenses — see [NOTICE](NOTICE) for full attribution.
+
+## Acknowledgements
+
+Development, verification, and GPU benchmarking of `vProt` were supported in part by the **University of Pittsburgh Center for Research Computing and Data** (`RRID:SCR_022735`) through the computing resources provided—specifically the HTC cluster, which is supported by NIH award number `S10OD028483`.
