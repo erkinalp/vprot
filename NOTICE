@@ -66,3 +66,10 @@ parameters remain governed by their original licenses:
     - Repository: https://github.com/twidatalla/germinal-multi
     - License: See `third_party/germinal-multi/LICENSE`.
     - Components: Multi-target antibody co-optimization formulation, multi-state ProteinMPNN reference, and EGFR benchmark inputs.
+
+11. colabfold-metal (`third_party/colabfold-metal`, unmodified submodule)
+    - Repository: https://github.com/sokrypton/colabfold-metal
+    - Author: Sergey Ovchinnikov (`sokrypton`)
+    - License: THE BEER-WARE LICENSE (Revision 42)
+      (see `third_party/colabfold-metal/LICENSE`).
+    - Components: Native Apple Silicon Metal AF3/Boltz-2 (`cf-af3`), AF2 (`cf-af2`), and Amber99SB GPU relaxer (`af2/relax.metal`, `cpp/relax/` -> `vprot-relax`).

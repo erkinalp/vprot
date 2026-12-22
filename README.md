@@ -2,7 +2,7 @@
 
 **A high-throughput, memory-efficient GPU inference and design engine for protein foundation models** — part of the **[vBio Project](https://github.com/vbio-project)** *(formerly `cuDesign`; inspired by [vLLM](https://github.com/vllm-project/vllm), [ColabDesign](https://github.com/sokrypton/ColabDesign), [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda), and [bindcraft2-cuda](https://github.com/sanjyotshenoy/bindcraft2-cuda))*.
 
-`vProt` replaces fragile Python/PyTorch/JAX/DGL/PyRosetta stacks with resident-weight native C++/CUDA engines, whole-step CUDA Graphs, shared Tensor Core micro-kernels, and zero-copy memory arenas — delivering multi-× speedups and major VRAM reductions with **strict numerical parity** against upstream PyTorch/JAX oracles across Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_120`), and DGX Spark (`sm_121`).
+`vProt` replaces fragile Python/PyTorch/JAX/DGL/PyRosetta stacks with resident-weight native C++/CUDA and Apple Silicon Metal engines, whole-step CUDA Graphs, shared Tensor Core / MPS micro-kernels, and zero-copy memory arenas — delivering multi-× speedups and major VRAM reductions with **strict numerical parity** against upstream PyTorch/JAX oracles across NVIDIA Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_120`), DGX Spark (`sm_121`), and **Apple Silicon Metal (`arm64`, M1–M4)**.
 
 > **Note:** Both the `vprot` CLI (`import vprot`) and legacy `cudesign` CLI (`import cudesign`) aliases are supported seamlessly. **`vProt v0.2.0`** ships resident multi-model GPU serving (`vprot serve`), CUDA VMM virtualized arenas (`csrc/common/vmm_arena.cuh`), LRU CUDA Graph pools, continuous length-bucketed batching, and the `VProtClient` Python SDK — see [docs/SERVING_ARCHITECTURE.md](docs/SERVING_ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -24,7 +24,7 @@ Every engine below is **GPU-verified, audited, Hub-integrated (`vprot run`), and
 1. **Zero-overhead resident GPU execution:** Load model weights once in flat 16B-aligned GPU slabs; run entire multi-design campaigns (diffusion → sequence design → refolding/filtering) without reloading checkpoints or spawning cold Python processes.
 2. **Whole-step CUDA Graphs & custom Tensor Core fusions:** Eliminate thousands of PyTorch eager kernel launches per denoising/recycling step while preserving FP32 geometry and attention accuracy.
 3. **Strict oracle parity gates:** Every engine ships with deterministic PyTorch/JAX oracle fixtures (`tests/`) verifying Cα/all-atom RMSD, CDR loop geometry, sequence log-probabilities, and confidence metrics (`pLDDT`, `i_pAE`, `i_pTM`) before claiming speedups.
-4. **Zero-dependency native portability:** Pure C++/CUDA core (`csrc/`) with optional `nanobind` Python orchestration (`cudesign/`), supporting CUDA 12.x and 13.x on x86_64 data-center GPUs and aarch64 DGX Spark (`sm_121`).
+4. **Zero-dependency native portability:** Pure C++/CUDA & Objective-C++/Metal core (`csrc/`) with optional `nanobind` Python orchestration (`vprot/`), supporting CUDA 12.x and 13.x on x86_64/aarch64 NVIDIA GPUs as well as native Apple Silicon Metal on macOS (`arm64`, Xcode Command Line Tools only).
 
 See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full phased implementation plan, [docs/RFANTIBODY_BENCHMARK.md](docs/RFANTIBODY_BENCHMARK.md) for Phase 1 (`RFantibody` + `ProteinMPNN`), [docs/BOLTZGEN_BENCHMARK.md](docs/BOLTZGEN_BENCHMARK.md) + [docs/BOLTZGEN_ARCHITECTURE.md](docs/BOLTZGEN_ARCHITECTURE.md) for Phase 2 (`BoltzGen-1`, `BoltzIF`, `SolubleMPNN`, `Boltz-2`), and [docs/GERMINAL_BENCHMARK.md](docs/GERMINAL_BENCHMARK.md) for PyRosetta-free `Germinal`, `Germinal-multi`, multi-state `AbMPNN`, and `cudesign-relax`.
 
@@ -212,25 +212,57 @@ cudesign run --engine germinal-multi \
 cudesign relax --pdb complex.pdb --out complex_relaxed.pdb --score --amber-de
 ```
 
+## Apple Silicon (macOS Metal)
+
+All `vProt` engines (`rfantibody`, `boltzgen`, `bindcraft2`, `germinal`, `germinal-multi`, `vprot-mpnn`, `vprot-boltzif`, `vprot-relax`, `vprot serve`) ship with a native **Apple Silicon Metal** backend (`csrc/metal/`) using unified zero-copy `MTLResourceStorageModeShared` buffers, runtime-compiled MSL shaders, and `MPSMatrixMultiplication` — requiring **only Xcode Command Line Tools** (no full Xcode, CUDA, or PyRosetta).
+
+```bash
+# 1. Prerequisites: macOS 14+ (Apple Silicon M1-M4), Xcode Command Line Tools, CMake >= 3.24, Python 3.12
+git clone --recursive https://github.com/vbio-project/vprot.git
+cd vprot
+pip install -e ".[dev]" "jax>=0.11,<0.12"
+
+# 2. Build all native Metal binaries + BindCraft2/Germinal _core + colabfold-metal (cf-af2 / cf-af3)
+bash scripts/build_ext.sh --all
+
+# 3. Download & pack weights (reuses the exact same .cudw format as CUDA)
+vprot weights setup --engine all
+
+# 4. Verify Metal GPU, all 10/10 native binaries, and all 5/5 registered engines
+vprot info
+vprot engines
+```
+
+**Verified Apple M4 Pro (48 GB unified memory, warm) highlights:**
+
+| Engine / Binary | Verified Parity vs CPU Oracle | Warm M4 Pro Metal Performance |
+|---|---|---|
+| **`vprot-mpnn`** (`ProteinMPNN` / `SolubleMPNN` / `AbMPNN`) | `--exact` `max diff 1.55e-5` (`100%` greedy VHH `1456/1456`, Fab `1912/1912`, AbMPNN `12/12`) | `43.5 ms` (`hPDL1` `B=1`, `1.42×` vs `--exact`), `425.7 seq/s` (`B=128`); `80.7 ms` VHH `--serve` |
+| **`vprot-boltzif`** (`BoltzIF`) | `max diff 1.72e-5` (`1brs` `197/197`), `1.91e-5` (`4g37` `576/576`), `B=8` `0.000e+00` | `35.5 ms` (`1brs` `B=1`, `36.3 ms` `--serve`), up to `1,455–1,523 seq/s` (`B=128`) |
+| **`vprot-relax`** (Amber99SB Metal) | `0` violations, `+1462.2 → −2784.5 kcal/mol`, `0.40 Å` RMSD (`hPDL1`) | `255.5 ms/struct` median warm `--serve` (`3.91 struct/s`), `100%` PyRosetta-free |
+| **`vprot-boltzgen`** (`BoltzGen-1` + `BoltzIF` + `cf-af3` Boltz-2) | Strict FP32 lossless parity across all 12 stages | `73.5 s` (`3ivq`, `4 designs × 200 EDM steps` + `16 BoltzIF`, `~18.4 s/design`); `cf-af3` `9.12 s` (`68 aa`) |
+| **`vprot-rfab`** (`RFdiff_Ab` + `MPNN` + `RF2_Ab`) | Strict FP32 SE(3), RF2_Ab, and RFdiffusion_Ab parity | `17.0 min` VHH (`L=368`) / `27.5 min` Fab (`L=467`) for `2 designs × 2 seqs` (`T=50, rec=10`) |
+| **`BindCraft2` / `Germinal` (`_core` Metal AF2)** | Strict FP32 `CA RMSD 0.000018 Å`, `|ΔL| = 0.0`, grad `cos = 1.000000`; FP16 fwd `mean|ΔpLDDT| 1.08e-4` (`0.045 Å`) | `5.28–5.69 s` warm FP16 fwd (`L=180, nr=0`), `23.2 s` (`nr=3`); `25.0 s` strict FP32 `nr=1` design step; `cf-af2` `~100 ms/pass` (`68 aa`) |
+
+> **Precision note on Metal:** `--exact` enforces strict IEEE FP32 oracle parity everywhere; default `--fast` uses Metal FP16 `MPSMatrixMultiplication` where verified. Differentiable AF2 hallucination (`bc2_af2_design_fwd`/`bwd`) runs in strict FP32 on Metal because Apple Silicon MPS does not expose native BF16 GEMM (preserving `grad cos = 1.000000` across 48 Evoformer blocks).
+
 ## Repository Layout
 
 ```text
-cuDesign/
+vprot/
 ├── csrc/
-│   ├── common/       # Shared VMM arena, cuBLASLt plans, CUDA Graph helpers, CIF/Quiver I/O
-│   ├── mpnn/         # Native CUDA ProteinMPNN / SolubleMPNN / BoltzIF
-│   ├── boltzgen/     # Native CUDA BoltzGen (Pairformer + EDM denoiser + Boltz-2 refold bridge)
-│   └── rfantibody/   # Native CUDA RFdiffusion_Ab + RF2_Ab (3-track 1D/2D/SE(3) kernels)
-├── cudesign/         # Unified Hub CLI, germinal/germinal-multi, native relax/biophysics, refold bridges
-├── bindcraft2/       # Integrated bindcraft2-cuda v0.3.0 (bc2_cuda, nanobind csrc, tests, benchmarks)
-├── third_party/      # Upstream submodules (RFantibody, boltzgen, BindCraft2, colabfold-cuda, germinal, germinal-multi)
-├── scripts/          # Build, DGX Spark setup, source hashing, and verified prebuilt fetch helpers
-├── tests/            # Top-level smoke & deterministic oracle parity test suites
-├── benchmarks/       # Paired upstream-vs-cuDesign throughput, latency & NVML VRAM harnesses
+│   ├── common/       # Shared backend-agnostic C++ headers (cudw_reader.hpp, serve_ipc.hpp)
+│   ├── cuda/         # Native CUDA backends (common/, mpnn/, boltzgen/, rfantibody/, relax/, bindcraft2/)
+│   └── metal/        # Native Apple Silicon Metal backends (common/, mpnn/, boltzgen/, rfantibody/, relax/, bindcraft2/)
+├── vprot/            # Unified Hub CLI, design/{rfantibody,boltzgen,bindcraft2,germinal,mpnn,relax}, serve/
+├── third_party/      # Upstream submodules (RFantibody, boltzgen, BindCraft2, colabfold-cuda, colabfold-metal, germinal, germinal-multi)
+├── scripts/          # Build, DGX Spark setup, and verified prebuilt helpers
+├── tests/            # Smoke, serving, deterministic oracle parity, and BindCraft2 test suites
+├── benchmarks/       # Paired upstream-vs-vProt throughput, latency & VRAM harnesses
 ├── LICENSES/         # Upstream / file-specific licenses (AriaxBio-SAL-1.0 for async_stage.py)
 └── docs/             # Architecture blueprint & technical reports
 ```
 
 ## License
 
-`vProt` original code is released under the **Apache License 2.0** ([LICENSE](LICENSE)). `bindcraft2/bc2_cuda/async_stage.py` is adapted from BindCraft2 and remains governed by the **AriaxBio Source-Available License 1.0** ([LICENSES/AriaxBio-SAL-1.0.txt](LICENSES/AriaxBio-SAL-1.0.txt)). Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`, `BindCraft2`, `colabfold-cuda`, `germinal`, `germinal-multi`) remain under their own original licenses ([NOTICE](NOTICE)).
+`vProt` original code is released under the **Apache License 2.0** ([LICENSE](LICENSE)). `vprot/design/bindcraft2/async_stage.py` is adapted from BindCraft2 and remains governed by the **AriaxBio Source-Available License 1.0** ([LICENSES/AriaxBio-SAL-1.0.txt](LICENSES/AriaxBio-SAL-1.0.txt)). Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`, `BindCraft2`, `colabfold-cuda`, `colabfold-metal`, `germinal`, `germinal-multi`) remain under their own original licenses ([NOTICE](NOTICE)).
