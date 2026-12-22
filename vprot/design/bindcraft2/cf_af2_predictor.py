@@ -447,6 +447,144 @@ def get_cf_af2_manager() -> CfAf2ServerManager:
     return _GLOBAL_MANAGER
 
 
+_AF2_AA_ORDER = "ARNDCQEGHILKMFPSTWYV"
+_AA1_TO_3 = {
+    "A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS",
+    "Q": "GLN", "E": "GLU", "G": "GLY", "H": "HIS", "I": "ILE",
+    "L": "LEU", "K": "LYS", "M": "MET", "F": "PHE", "P": "PRO",
+    "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL",
+    "X": "UNK",
+}
+_ATOM37_BACKBONE = (
+    (0, "N", "N"),
+    (1, "CA", "C"),
+    (2, "C", "C"),
+    (3, "O", "O"),
+    (4, "CB", "C"),
+)
+
+
+def _write_pos37_pdb(
+    out_pdb: Path,
+    *,
+    chain_sequences: list[str],
+    pos37: np.ndarray,
+    atom37_mask: np.ndarray,
+    plddt: np.ndarray | None = None,
+) -> None:
+    """Write an AF2 atom37 prediction as a backbone+CB PDB file."""
+    lines: list[str] = []
+    serial = 1
+    residue_offset = 0
+    for chain_idx, sequence in enumerate(chain_sequences):
+        chain_id = chr(ord("A") + (chain_idx % 26))
+        for local_idx, aa in enumerate(sequence.upper()):
+            res_idx = residue_offset + local_idx
+            resname = _AA1_TO_3.get(aa, "UNK")
+            bfac = float(plddt[res_idx]) if plddt is not None else 0.0
+            for atom_idx, atom_name, element in _ATOM37_BACKBONE:
+                if not bool(atom37_mask[res_idx, atom_idx]):
+                    continue
+                x, y, z = (float(v) for v in pos37[res_idx, atom_idx])
+                lines.append(
+                    f"ATOM  {serial:5d}  {atom_name:<3s} {resname:>3s} {chain_id}"
+                    f"{local_idx + 1:4d}    {x:8.3f}{y:8.3f}{z:8.3f}  1.00{bfac:6.2f}"
+                    f"          {element:>2s}\n"
+                )
+                serial += 1
+        residue_offset += len(sequence)
+    lines.append("END\n")
+    Path(out_pdb).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_pdb).write_text("".join(lines), encoding="utf-8")
+
+
+def predict_complex_cf_af2(
+    chain_sequences: list[str],
+    *,
+    weights_dir: Path | str,
+    model_name: str = "model_1_multimer_v3",
+    num_recycles: int = 3,
+    out_pdb: Path | str | None = None,
+    timeout_s: float = 600.0,
+) -> dict[str, Any]:
+    """Fold one or more protein chains with the resident ``cf-af2`` server.
+
+    Returns metrics (pLDDT, per-chain lengths) and optionally writes a PDB to
+    ``out_pdb``. This is the shared entrypoint used by both ``vprot-af2`` in
+    the unified Hub and the resident ``vprot serve`` AF2 worker.
+    """
+    seq_list = [str(s).strip().upper() for s in chain_sequences if str(s).strip()]
+    if not seq_list:
+        raise ValueError("predict_complex_cf_af2 requires at least one non-empty protein sequence")
+    lengths = [len(s) for s in seq_list]
+    total = sum(lengths)
+
+    aatype = np.zeros(total, dtype=np.int32)
+    asym_id = np.zeros(total, dtype=np.int32)
+    residue_index = np.zeros(total, dtype=np.int32)
+    offset = 0
+    for chain_idx, sequence in enumerate(seq_list):
+        for local_idx, aa in enumerate(sequence):
+            aatype[offset + local_idx] = _AF2_AA_ORDER.find(aa) if aa in _AF2_AA_ORDER else 20
+            asym_id[offset + local_idx] = chain_idx + 1
+            residue_index[offset + local_idx] = local_idx + 1
+        offset += len(sequence)
+
+    seq_mask = np.ones(total, dtype=np.float32)
+    entity_id = asym_id.copy()
+    sym_id = asym_id.copy()
+    msa_feat = np.zeros((1, total, 49), dtype=np.float32)
+    one_hot = np.zeros((total, 21), dtype=np.float32)
+    one_hot[np.arange(total), aatype] = 1.0
+    msa_feat[0, :, 0:20] = one_hot[:, :20]
+    msa_feat[0, :, 25:45] = one_hot[:, :20]
+    msa_mask = np.ones((1, total), dtype=np.float32)
+
+    manager = get_cf_af2_manager()
+    manager.register_models(str(weights_dir), (model_name,))
+    pos37, mask37, plddt_logits, pae_logits = manager.fold_raw(
+        model_name,
+        aatype=aatype,
+        residue_index=residue_index,
+        seq_mask=seq_mask,
+        asym_id=asym_id,
+        entity_id=entity_id,
+        sym_id=sym_id,
+        msa_feat=msa_feat,
+        msa_mask=msa_mask,
+        template_aatype=None,
+        template_pos=None,
+        template_mask=None,
+        num_recycle=int(num_recycles),
+        mask_template_interchain=False,
+        timeout_s=timeout_s,
+    )
+
+    bins = np.linspace(0.0, 1.0, plddt_logits.shape[-1], dtype=np.float32)
+    shifted = plddt_logits - plddt_logits.max(axis=-1, keepdims=True)
+    probs = np.exp(shifted)
+    probs /= probs.sum(axis=-1, keepdims=True)
+    plddt = (probs * bins).sum(axis=-1).astype(np.float32) * 100.0
+    mean_plddt = float(plddt.mean()) if total else 0.0
+
+    if out_pdb is not None:
+        _write_pos37_pdb(
+            Path(out_pdb),
+            chain_sequences=seq_list,
+            pos37=pos37,
+            atom37_mask=mask37,
+            plddt=plddt,
+        )
+    return {
+        "plddt": mean_plddt,
+        "plddt_per_residue": [float(v) for v in plddt],
+        "num_residues": int(total),
+        "chain_lengths": lengths,
+        "model": model_name,
+        "pae_shape": list(pae_logits.shape),
+    }
+
+
 def shutdown_cf_af2_servers() -> None:
     """Stop the resident `cf-af2` subprocess and release its GPU memory immediately."""
     _GLOBAL_MANAGER.shutdown()
