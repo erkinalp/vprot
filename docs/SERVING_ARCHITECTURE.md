@@ -121,29 +121,29 @@ with VProtClient("http://127.0.0.1:8000") as client:
 
 ---
 
-## 6. Verified GPU Benchmarks (`NVIDIA RTX PRO 6000 Blackwell`)
+## 6. Verified Warm Serving Benchmarks (`NVIDIA RTX PRO 6000 Blackwell`)
 
-Measured end-to-end via `benchmarks/bench_vprot_v02_serve.py` (`v0.2.0`, post-audit):
+Measured end-to-end via `benchmarks/bench_vprot_v02_serve.py` (`v0.2.0`, post-audit). Because spawning a fresh CLI process includes ~300 ms of one-time process, CUDA context, and checkpoint-load startup overhead (not kernel compute), we report warm steady-state latencies directly and list cold subprocess time separately for startup-amortization reference only:
 
-| Workload / Benchmark | Cold CLI Subprocess | Warm Resident `vprot serve` | Speedup | Notes |
-|---|---:|---:|---:|---|
-| **ProteinMPNN (`B=1`, `L=127`)** | `328.0 ms` | **`15.0 ms` GPU / `28.3 ms` HTTP** | **`21.8×` GPU / `11.6×` HTTP** | HTTP includes `10 ms` batcher wait window |
-| **ProteinMPNN (`B=8`, `L=127`)** | `332.1 ms` | **`18.2 ms` GPU / `31.5 ms` HTTP** | **`18.2×` GPU / `10.6×` HTTP** | `8×4=32` burst coalesced `8/8` (`176.6 ms` wall) |
-| **Multi-State AbMPNN (`S=2, B=8`)** | `321.4 ms` | **`15.0 ms` HTTP** | **`21.4×`** | Tied multi-state resident daemon |
-| **BoltzIF All-Atom (`1brs`, `B=8`)** | `353.4 ms` | **`13.5 ms` HTTP** | **`26.1×`** | `M=1536, N=197` |
-| **Amber99SB Relax (`pdl1.pdb`)** | `331.9 ms` | **`93.2 ms` GPU / `102.3 ms` HTTP** | **`3.56×` GPU / `3.24×` HTTP** | `-6411.65 kcal/mol`, `0` violations |
-| **CUDA VMM (`4 → 128 MiB` grow)** | — | **`0.0` replay error / `128 MiB` reclaimed** | Bit-exact | Live CUDA Graph replay after in-place growth |
-| **RFantibody (`L=369 → 373 → 369`)** | `5,254.8 ms` | **`4,570.1 ms`** | **`15/15` RFdiff + `2/2` RF2 hits** | Cross-length `LruGraphPool` + SSE streaming |
-| **BoltzGen-1 (`B=4 → B=1 → B=4`)** | `683.4 ms` | **`338.5 ms`** | **`2.02×` cached replay** | `POST /v1/models/trim` reclaimed **`1,364 MiB`** |
+| Workload / Benchmark | Warm Resident `vprot serve` | Cold CLI Subprocess *(incl. startup)* | Notes |
+|---|---:|---:|---|
+| **`vprot-mpnn` (`B=1`, `L=127`)** | **`28.3 ms` HTTP (`15.0 ms` GPU)** | `328.0 ms` | HTTP includes `10 ms` batch-coalescing wait window |
+| **`vprot-mpnn` (`B=8`, `L=127`)** | **`31.5 ms` HTTP (`18.2 ms` GPU)** | `332.1 ms` | `8×4=32` burst coalesced `8/8` (`176.6 ms` wall) |
+| **`vprot-abmpnn` (`S=2, B=8`)** | **`15.0 ms` HTTP** | `321.4 ms` | Tied multi-state resident daemon |
+| **`vprot-boltzif` (`1brs`, `B=8`)** | **`13.5 ms` HTTP** | `353.4 ms` | `M=1536, N=197` |
+| **`vprot-relax` (`pdl1.pdb`)** | **`102.3 ms` HTTP (`93.2 ms` GPU)** | `331.9 ms` | `-6411.65 kcal/mol`, `0` violations |
+| **CUDA VMM (`4 → 128 MiB` grow)** | **`0.0` replay error / `128 MiB` reclaimed** | — | Live CUDA Graph replay after in-place growth |
+| **`vprot-rfantibody` (`L=369 → 373 → 369`)** | **`4,570.1 ms`** (cached replay vs `5,254.8 ms` initial capture) | — | **`15/15` RFdiff + `2/2` RF2** cross-length `LruGraphPool` hits + SSE |
+| **`vprot-boltzgen` (`B=4 → B=1 → B=4`)** | **`338.5 ms`** (cached replay vs `683.4 ms` initial capture) | — | `2.02×` cached graph replay; `POST /v1/models/trim` reclaimed **`1,364 MiB`** |
 
 ### Verified Apple Silicon Metal Serving (`Apple M4 Pro`, 48 GB Unified Memory)
 
 Measured over the identical `VProtServer` / `ModelPool` (`--gpu-memory-utilization 0.85` → `41.8 GiB` budget) and native `--serve` JSON-stdio daemons (see [docs/METAL_BACKEND.md](METAL_BACKEND.md)):
 
-| Workload / Benchmark | Cold CLI Subprocess | Warm Resident Metal `--serve` | Speedup | Notes |
-|---|---:|---:|---:|---|
-| **ProteinMPNN VHH (`L=364, B=1, --fast`)** | `143.7 ms` | **`80.7 ms`** (min `78.6 ms`) | **`1.78×`** | Zero weight reload / MSL recompile |
-| **Multi-State AbMPNN (`S=2, B=4, --fast`)** | — | **`152.5 ms`** | — | Tied multi-state resident Metal daemon |
-| **BoltzIF All-Atom (`1brs`, `B=1, --fast`)** | `113.9 ms` | **`36.3 ms`** (min `35.5 ms`) | **`3.14×`** | `trim` reclaimed `134.1–392.2 MiB` unified scratch |
-| **Amber99SB Relax (`hPDL1`, 115 aa)** | — | **`255.5 ms`** median (`3.91 struct/s`) | — | `0.45 MiB` GPU footprint, `0` violations |
+| Workload / Benchmark | Warm Resident Metal `--serve` | Cold CLI Subprocess *(incl. startup)* | Notes |
+|---|---:|---:|---|
+| **`vprot-mpnn` VHH (`L=364, B=1, --fast`)** | **`80.7 ms`** (min `78.6 ms`) | `143.7 ms` | Avoids per-call weight reload & MSL pipeline setup |
+| **`vprot-abmpnn` (`S=2, B=4, --fast`)** | **`152.5 ms`** | — | Tied multi-state resident Metal daemon |
+| **`vprot-boltzif` (`1brs`, `B=1, --fast`)** | **`36.3 ms`** (min `35.5 ms`) | `113.9 ms` | `trim` reclaimed `134.1–392.2 MiB` unified scratch |
+| **`vprot-relax` (`hPDL1`, 115 aa)** | **`255.5 ms`** median (`3.91 struct/s`) | — | `0.45 MiB` GPU footprint, `0` violations |
 

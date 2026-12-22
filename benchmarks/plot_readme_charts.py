@@ -252,13 +252,13 @@ def build_inverse_folding_scaling() -> Path:
 
 
 def build_serving_latency() -> Path:
-    """Chart 3: Resident Serving (vprot serve) Cold CLI vs Warm GPU Latency (CUDA + Metal)."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.8, 4.7), gridspec_kw={"width_ratios": [1.15, 1.0]})
-    fig.subplots_adjust(left=0.17, right=0.97, top=0.80, bottom=0.16, wspace=0.38)
+    """Chart 3: Warm Steady-State Resident Serving Latency (`vprot serve`, Breakdown + 4-Arch Soak)."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 4.9), gridspec_kw={"width_ratios": [1.08, 1.05]})
+    fig.subplots_adjust(left=0.17, right=0.97, top=0.79, bottom=0.18, wspace=0.34)
 
     fig.suptitle(
-        "Resident Multi-Model Serving (vprot serve): Cold Subprocess vs Warm Daemon",
-        fontsize=13.5,
+        "Resident Multi-Model Serving (vprot serve): Warm Steady-State HTTP Latency",
+        fontsize=13.4,
         fontweight="bold",
         x=0.02,
         ha="left",
@@ -267,76 +267,75 @@ def build_serving_latency() -> Path:
     fig.text(
         0.02,
         0.895,
-        "Persistent JSON-over-stdio daemons eliminate model reload & context startup overhead on both CUDA and Apple Silicon Metal",
-        fontsize=9.3,
+        "End-to-end warm HTTP latency (GPU compute + HTTP/batcher overhead) and 4-architecture 1,000-request sustained soak",
+        fontsize=9.2,
         color=C_MUTED,
     )
 
-    # Panel A: NVIDIA RTX PRO 6000 Blackwell
+    # Panel A: RTX PRO 6000 Blackwell warm end-to-end HTTP latency breakdown
     lbl1 = [
-        "BoltzIF (1brs, B=8)\nHTTP",
-        "ProteinMPNN (B=1)\nGPU daemon",
-        "AbMPNN (S=2, B=8)\nHTTP",
-        "ProteinMPNN (B=8)\nGPU daemon",
-        "Amber99SB Relax\nGPU daemon",
+        "vprot-boltzif\n(1brs, B=8)",
+        "vprot-abmpnn\n(S=2, B=8)",
+        "vprot-mpnn\n(L=127, B=1)",
+        "vprot-mpnn\n(L=127, B=8)",
+        "vprot-relax\n(pdl1, 115 aa)",
     ][::-1]
-    cold1 = [353.4, 328.0, 321.4, 332.1, 331.9][::-1]
-    warm1 = [13.5, 15.0, 15.0, 18.2, 93.2][::-1]
+    # Where GPU inner time was separately instrumented, split into GPU + HTTP/batcher overhead;
+    # otherwise plot total warm end-to-end HTTP latency as a single bar.
+    gpu1 = [13.5, 15.0, 15.0, 18.2, 93.2][::-1]
+    http_ovh1 = [0.0, 0.0, 13.3, 13.3, 9.1][::-1]
+    tot1 = [g + o for g, o in zip(gpu1, http_ovh1)]
     y1 = np.arange(len(lbl1))
-    h = 0.35
+    h = 0.56
 
-    ax1.barh(y1 + h / 2, cold1, height=h, color=C_REF_LT, label="Cold CLI Subprocess")
-    ax1.barh(y1 - h / 2, warm1, height=h, color=C_BLUE, label="Warm vprot serve")
-    ax1.set_xlim(0, 460)
-    ax1.set_ylim(-1.15, 4.60)
+    ax1.barh(y1, gpu1, height=h, color=C_BLUE, label="Warm GPU / End-to-End HTTP")
+    ax1.barh(y1, http_ovh1, left=gpu1, height=h, color="#93C5FD", label="HTTP + Batch-Wait Overhead (10 ms)")
+    ax1.set_xlim(0, 172)
     ax1.set_yticks(y1)
     ax1.set_yticklabels(lbl1, fontsize=8.5)
-    ax1.set_xlabel("Latency (milliseconds, lower is better)", fontsize=9.0, color=C_MUTED)
-    ax1.set_title("A. NVIDIA RTX PRO 6000 Blackwell (CUDA VMM)", fontsize=10.3, fontweight="bold", loc="left", pad=10)
+    ax1.set_xlabel("Warm End-to-End HTTP Latency (ms, lower is better)", fontsize=9.0, color=C_MUTED)
+    ax1.set_title("A. Steady-State HTTP Breakdown (RTX PRO 6000)", fontsize=10.3, fontweight="bold", loc="left", pad=10)
     _style_ax(ax1, "x")
-    ax1.legend(loc="lower right", frameon=True, facecolor=C_PANEL, edgecolor=C_GRID, fontsize=8.2)
+    ax1.legend(loc="upper right", frameon=True, facecolor=C_PANEL, edgecolor=C_GRID, fontsize=7.9)
 
-    for yi, c, w in zip(y1, cold1, warm1):
-        ax1.text(c + 6, yi + h / 2, f"{c:.1f} ms", va="center", fontsize=8.0, color=C_MUTED)
-        _badge(ax1, w + 8, yi - h / 2, f"{w:.1f} ms ({c/w:.1f}×)", C_BLUE, fontsize=7.8)
-
-    # Panel B: Apple M4 Pro Metal
-    lbl2 = [
-        "BoltzIF (1brs, B=1)\n--fast",
-        "ProteinMPNN (VHH L=364)\n--fast",
-        "AbMPNN (S=2, B=4)\nwarm --serve",
-        "Amber99SB Relax\nhPDL1 warm --serve",
-    ][::-1]
-    cold2 = [113.9, 143.7, np.nan, np.nan][::-1]
-    warm2 = [36.3, 80.7, 152.5, 255.5][::-1]
-    y2 = np.arange(len(lbl2))
-
-    for yi, c, w in zip(y2, cold2, warm2):
-        if not np.isnan(c):
-            ax2.barh(yi + h / 2, c, height=h, color=C_REF_LT)
-            ax2.barh(yi - h / 2, w, height=h, color=C_TEAL)
-            ax2.text(c + 5, yi + h / 2, f"{c:.1f} ms", va="center", fontsize=8.0, color=C_MUTED)
-            _badge(ax2, w + 7, yi - h / 2, f"{w:.1f} ms ({c/w:.2f}×)", C_TEAL, fontsize=7.8)
+    for yi, g, o, t in zip(y1, gpu1, http_ovh1, tot1):
+        if o > 0:
+            ax1.text(t + 2.5, yi, f"{t:.1f} ms ({g:.1f} GPU)", va="center", fontsize=8.1, fontweight="bold", color=C_INK)
         else:
-            ax2.barh(yi, w, height=h * 1.1, color=C_TEAL)
-            ax2.text(w + 7, yi, f"{w:.1f} ms warm", va="center", fontsize=8.2, fontweight="bold", color=C_TEAL)
+            ax1.text(t + 2.5, yi, f"{t:.1f} ms HTTP", va="center", fontsize=8.1, fontweight="bold", color=C_INK)
 
-    ax2.set_xlim(0, 365)
+    # Panel B: 4-Architecture 1,000-Request Sustained Warm Soak (p50 HTTP latency)
+    models = ["vprot-boltzif", "vprot-abmpnn", "vprot-relax"]
+    archs = [
+        ("RTX PRO 6000 (sm_120)", [11.8, 14.9, 110.2], C_BLUE),
+        ("H200 (sm_90)", [27.1, 29.9, 100.5], C_PURPLE),
+        ("L40S (sm_89)", [14.7, 18.9, 98.5], C_TEAL),
+        ("A100 (sm_80)", [21.7, 29.4, 138.4], C_SLATE),
+    ]
+    y2 = np.arange(len(models))
+    bh = 0.19
+    offsets = [1.5 * bh, 0.5 * bh, -0.5 * bh, -1.5 * bh]
+
+    for (aname, vals, col), off in zip(archs, offsets):
+        ax2.barh(y2 + off, vals, height=bh * 0.92, color=col, label=aname, alpha=0.93)
+        for yi, v in zip(y2, vals):
+            ax2.text(v + 2.2, yi + off, f"{v:.1f}", va="center", fontsize=7.3, color=C_MUTED)
+
+    ax2.set_xlim(0, 165)
     ax2.set_yticks(y2)
-    ax2.set_yticklabels(lbl2, fontsize=8.5)
-    ax2.set_xlabel("Latency (milliseconds, lower is better)", fontsize=9.0, color=C_MUTED)
-    ax2.set_title("B. Apple M4 Pro (48 GB Unified Metal)", fontsize=10.3, fontweight="bold", loc="left", pad=10)
+    ax2.set_yticklabels(models, fontsize=8.8, fontweight="bold")
+    ax2.set_xlabel("Warm p50 HTTP Latency (ms, lower is better)", fontsize=9.0, color=C_MUTED)
+    ax2.set_title("B. 1,000-Request Multi-Model Soak (4 NVIDIA GPUs)", fontsize=10.3, fontweight="bold", loc="left", pad=10)
     _style_ax(ax2, "x")
-    ax2.legend(
-        handles=[
-            Patch(facecolor=C_REF_LT, label="Cold CLI Subprocess"),
-            Patch(facecolor=C_TEAL, label="Warm Metal --serve"),
-        ],
-        loc="upper right",
-        frameon=True,
-        facecolor=C_PANEL,
-        edgecolor=C_GRID,
-        fontsize=8.2,
+    ax2.legend(loc="lower right", frameon=True, facecolor=C_PANEL, edgecolor=C_GRID, fontsize=7.9)
+
+    fig.text(
+        0.02,
+        0.025,
+        "All bars report warm resident steady-state HTTP latency (no cold-vs-warm speedup claims). Keeping weights resident avoids ~300 ms/call of process, CUDA context, and checkpoint-reload startup overhead.",
+        fontsize=7.7,
+        color=C_MUTED,
+        style="italic",
     )
 
     out = OUT_DIR / "vprot_serving_latency.png"

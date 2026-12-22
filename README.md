@@ -119,11 +119,11 @@ vprot serve --host 127.0.0.1 --port 8000 \
 from vprot import VProtClient
 
 with VProtClient("http://127.0.0.1:8000") as client:
-    # 13.5–18.2 ms warm GPU inverse folding (18×–26× faster than cold CLI subprocess)
+    # 13.5–31.5 ms warm HTTP inverse folding (avoids ~300 ms/call process & weight-load startup)
     mpnn = client.inverse_fold(pdb_path="vhh.pdb", model="vprot-mpnn", num_seqs=8, temp=0.1)
     ab   = client.inverse_fold(pdbs=["wt.pdb", "mut.pdb"], model="vprot-abmpnn", binder_chain="B", design_positions="26-36")
 
-    # 93 ms warm Amber99SB GPU relaxation + PyRosetta-free biophysics (3.56× faster than cold CLI)
+    # 102 ms warm HTTP (93 ms GPU) Amber99SB relaxation + PyRosetta-free biophysics
     rel  = client.relax(pdb_path="complex.pdb", score=True)
 
     # Streaming vprot-rfantibody / vprot-boltzgen design over Server-Sent Events (SSE)
@@ -133,7 +133,7 @@ with VProtClient("http://127.0.0.1:8000") as client:
 
 See [docs/SERVING_ARCHITECTURE.md](docs/SERVING_ARCHITECTURE.md) for the full API reference, VMM/GraphPool design, security flags (`--api-key`, `--allow-read-root`), and verified RTX PRO 6000 Blackwell & Apple M4 Pro benchmarks.
 
-![Resident Multi-Model Serving: Cold Subprocess vs Warm Daemon](docs/assets/vprot_serving_latency.png)
+![Resident Multi-Model Serving: Warm Steady-State HTTP Latency & 4-Arch Soak](docs/assets/vprot_serving_latency.png)
 
 ## Quick Start — Zero-DGL `RFantibody` & `ProteinMPNN`
 
