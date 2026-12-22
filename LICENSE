@@ -177,10 +177,14 @@
 
    Copyright 2026 vBio Project Contributors
 
-   Note on file-specific and third-party licenses:
+   Note on file-specific, third-party, and model-weight licenses:
    - `vprot/design/bindcraft2/async_stage.py` is adapted from BindCraft2 / TurboCraft2
      and remains governed by the AriaxBio Source-Available License 1.0
      (`LICENSES/AriaxBio-SAL-1.0.txt`).
    - Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`,
-     `BindCraft2`, `colabfold-cuda`, `germinal`, `germinal-multi`) remain
-     governed by their own respective licenses (see `NOTICE`).
+     `BindCraft2`, `colabfold-cuda`, `colabfold-metal`, `germinal`, `germinal-multi`)
+     remain governed by their own respective licenses (see `NOTICE`).
+   - Model weights and parameters downloaded and executed by `vProt` are never
+     redistributed by this repository, are NOT covered by Apache License 2.0,
+     and remain governed solely by their original authors' licenses (see
+     `NOTICE` and `README.md`, "Model Weights & Third-Party Licenses").

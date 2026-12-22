@@ -42,18 +42,28 @@ def test_select_weights_by_engine_alias_and_optional() -> None:
 
 
 def test_weights_status_cli_and_dry_run(tmp_path: Path, capsys) -> None:
-    # Empty weights dir -> everything missing
+    # Empty weights dir -> everything missing, and every artifact declares license + URL
     rc = cli_main(["weights", "status", "--weights-dir", str(tmp_path), "--json"])
     assert rc == 0
     rows = json.loads(capsys.readouterr().out)
     assert len(rows) == len(WEIGHT_BY_ID)
     assert all(not r["ready"] for r in rows)
+    assert all(r["license"] and r["license_url"] for r in rows)
+
+    # Human-readable status prints upstream-license notice and per-artifact licenses
+    rc_txt = cli_main(["weights", "status", "--weights-dir", str(tmp_path)])
+    assert rc_txt == 0
+    txt_out = capsys.readouterr().out
+    assert "upstream licenses" in txt_out
+    assert "MIT (RFantibody code & weights)" in txt_out
+    assert "CC BY 4.0 (Google DeepMind AlphaFold 2)" in txt_out
 
     # Dry-run setup for germinal should plan download for alphafold2 and local/download for abmpnn without writing
     rc2 = cli_main(["weights", "setup", "--engine", "germinal", "--weights-dir", str(tmp_path), "--dry-run"])
     assert rc2 == 0
     out = capsys.readouterr().out
     assert "alphafold2" in out and "abmpnn" in out
+    assert "CC BY 4.0" in out
     assert not (tmp_path / "germinal" / "abmpnn.cudw").exists()
 
 
@@ -80,7 +90,7 @@ def test_weights_setup_packs_vendored_abmpnn_without_torch(tmp_path: Path) -> No
     assert st["alphafold2"]["ready"] is False
 
 
-def test_safe_tar_and_zip_extraction_and_mocked_alphafold_setup(tmp_path: Path) -> None:
+def test_safe_tar_and_zip_extraction_and_mocked_alphafold_setup(tmp_path: Path, capsys) -> None:
     # Build synthetic alphafold tar and verify mocked setup extracts .npz safely
     tar_path = tmp_path / "fake_af2.tar"
     with tarfile.open(tar_path, "w") as tf:
@@ -98,7 +108,10 @@ def test_safe_tar_and_zip_extraction_and_mocked_alphafold_setup(tmp_path: Path) 
 
     with patch("vprot.weights._download_file", side_effect=fake_download):
         acts = vprot.setup_weights(engine="bindcraft2", weights_dir=wdir, keep_raw=False)
+    out = capsys.readouterr().out
+    assert "Upstream license: CC BY 4.0 (Google DeepMind AlphaFold 2)" in out
     assert acts[0]["id"] == "alphafold2"
+    assert acts[0]["license"] == "CC BY 4.0 (Google DeepMind AlphaFold 2)"
     assert (wdir / "alphafold" / "params_model_1_multimer_v3.npz").is_file()
     assert not (wdir / "alphafold" / "alphafold_params_2022-12-06.tar").exists()
 

@@ -3,16 +3,21 @@ vProt (formerly cuDesign) — High-Throughput GPU Inference & Design Engine for 
 
 Original code in `csrc/`, `vprot/` (except where noted below),
 `scripts/`, `benchmarks/`, and `tests/` is licensed under the Apache License, Version 2.0
-(see `LICENSE`). Upstream models, submodules, optional runtime libraries, and model
-parameters remain governed by their original licenses:
+(see `LICENSE`). `vProt` does NOT bundle, mirror, or re-license any model weights.
+Upstream models, submodules, optional runtime libraries, and model parameters downloaded
+by users remain governed solely by their original authors' licenses:
 
-1. RFantibody (RosettaCommons)
+1. RFantibody (RosettaCommons / IPD, University of Washington)
    - Repository: https://github.com/RosettaCommons/RFantibody
-   - Components: Antibody-finetuned RFdiffusion, ProteinMPNN, RoseTTAFold2 (RF2)
+   - License: MIT License (explicitly covers both source code and model weights:
+     `RFdiffusion_Ab.pt`, `RF2_ab.pt`; see `third_party/RFantibody/LICENSE`).
+   - ProteinMPNN (`ProteinMPNN_v48_noise_0.2.pt`): MIT License
+     (https://github.com/dauparas/ProteinMPNN/blob/main/LICENSE).
 
-2. BoltzGen (MIT / Hannes Stark, Gabriele Corso, Jeremy Wohlwend, et al.)
-   - Repository: https://github.com/HannesStark/boltzgen
-   - Components: All-atom generative binder design (Pairformer + EDM + BoltzIF + Boltz-2)
+2. BoltzGen & Boltz-2 (MIT / Hannes Stark, Gabriele Corso, Jeremy Wohlwend, et al.)
+   - Repositories: https://github.com/HannesStark/boltzgen, https://github.com/jwohlwend/boltz
+   - License: MIT License (code and weights: `boltzgen1_diverse`, `boltzgen1_adherence`,
+     `boltzgen1_ifold`, `mols/`, and optional `Boltz-2` refolding weights).
 
 3. BindCraft2 (`third_party/BindCraft2`, unmodified submodule)
    - Upstream: https://github.com/PacesaLab/BindCraft2
@@ -57,14 +62,17 @@ parameters remain governed by their original licenses:
    - Repository: https://github.com/sokrypton/ColabDesign
    - Architectural inspiration for a unified, hackable biomolecular design suite.
 
-9. Germinal (`third_party/germinal`, unmodified submodule)
+9. Germinal (`third_party/germinal`, unmodified submodule) & AbMPNN
    - Repository: https://github.com/SantiagoMille/germinal
-   - License: See `third_party/germinal/LICENSE`.
-   - Components: Antibody hallucination loss formulation, AbMPNN weights (`abmpnn.pkl`), and framework/target benchmark inputs.
+   - Code License: Apache License 2.0 (see `third_party/germinal/LICENSE`).
+   - AbMPNN Weights (`abmpnn.pkl`, OPIG / University of Oxford): Creative Commons
+     Attribution 4.0 International (CC BY 4.0), Zenodo DOI: 10.5281/zenodo.8164693.
+   - Optional IgLM (only if explicitly enabled via `--ablm-model iglm`, never bundled):
+     Johns Hopkins University non-commercial academic license.
 
 10. Germinal-multi (`third_party/germinal-multi`, unmodified submodule)
     - Repository: https://github.com/twidatalla/germinal-multi
-    - License: See `third_party/germinal-multi/LICENSE`.
+    - License: Apache License 2.0 (see `third_party/germinal-multi/LICENSE`).
     - Components: Multi-target antibody co-optimization formulation, multi-state ProteinMPNN reference, and EGFR benchmark inputs.
 
 11. colabfold-metal (`third_party/colabfold-metal`, unmodified submodule)
@@ -73,3 +81,9 @@ parameters remain governed by their original licenses:
     - License: THE BEER-WARE LICENSE (Revision 42)
       (see `third_party/colabfold-metal/LICENSE`).
     - Components: Native Apple Silicon Metal AF3/Boltz-2 (`cf-af3`), AF2 (`cf-af2`), and Amber99SB GPU relaxer (`af2/relax.metal`, `cpp/relax/` -> `vprot-relax`).
+
+12. Optional AlphaFold 3 Model Parameters (never bundled; only if user invokes `cf-af3 --model=af3`)
+    - Source: Google DeepMind AlphaFold 3
+    - License: AlphaFold 3 Model Parameters Terms of Use (academic non-commercial use only;
+      https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md;
+      requires explicit `--accept-model-terms=alphafold3` in `colabfold-cuda`/`colabfold-metal`).

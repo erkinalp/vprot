@@ -5,7 +5,7 @@
 > [!CAUTION]
 > **Important Disclaimers — Please Read Before Using `vProt`**
 >
-> 1. **License Scope & Upstream Ownership:** `vProt`'s Apache License 2.0 covers **only** code explicitly written for `vProt`. We do **not** claim ownership over any upstream reference implementations, model weights, or original oracle code used directly (all third-party code and weights remain under their respective licenses — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [LICENSES/](LICENSES/)).
+> 1. **License Scope, Weights & Upstream Ownership:** `vProt`'s Apache License 2.0 covers **only** original code written for `vProt`. `vProt` does **not** bundle, mirror, or re-license any model weights—checkpoints are downloaded directly from upstream hosts and remain governed solely by their authors' terms (reimplementing inference kernels does not alter upstream weight or third-party code licenses). See [Model Weights & Third-Party Licenses](#model-weights--third-party-licenses), [LICENSE](LICENSE), [NOTICE](NOTICE), and [LICENSES/](LICENSES/).
 > 2. **Upstream Model Behavior & Accuracy:** These optimized native implementations have no bearing on how the original upstream models work or on their scientific accuracy. `vProt` aims to maintain numerical parity with each upstream oracle as closely as possible, and we continue working to preserve and verify that parity.
 > 3. **Vibecoded — Issues & PRs Welcome:** This project is **vibecoded**, so things can break. If something isn't working as expected, please [open an issue](https://github.com/vbio-project/vprot/issues), and you are welcome to open pull requests (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
@@ -282,6 +282,27 @@ vprot/
 └── docs/             # Architecture blueprint & technical reports
 ```
 
-## License
+## Model Weights & Third-Party Licenses
 
-`vProt` original code is released under the **Apache License 2.0** ([LICENSE](LICENSE)). `vprot/design/bindcraft2/async_stage.py` is adapted from BindCraft2 and remains governed by the **AriaxBio Source-Available License 1.0** ([LICENSES/AriaxBio-SAL-1.0.txt](LICENSES/AriaxBio-SAL-1.0.txt)). Third-party submodules under `third_party/` (`RFantibody`, `boltzgen`, `BindCraft2`, `colabfold-cuda`, `colabfold-metal`, `germinal`, `germinal-multi`) remain under their own original licenses ([NOTICE](NOTICE)).
+`vProt` original code (`csrc/`, `vprot/` except where noted below, `scripts/`, `benchmarks/`, `tests/`) is licensed under the **Apache License 2.0** ([LICENSE](LICENSE)).
+
+**Model weights are never bundled, mirrored, or re-licensed by `vProt`.** Reimplementing inference kernels under Apache 2.0 does not alter or supersede any upstream weight license or third-party code restriction. `vprot weights setup` downloads checkpoints directly from each upstream project's official host, displays the upstream license before downloading, and packs them locally on your machine into `.cudw` format. Check each upstream license before commercial or hosted deployment:
+
+### Model Weights
+
+| Model / Weights | Used By | Official Upstream Source | Weight License | Notes |
+|---|---|---|---|---|
+| **RFdiffusion_Ab** & **RF2_Ab** | `rfantibody` | [IPD / UW (`RFantibody`)](https://github.com/RosettaCommons/RFantibody/blob/main/LICENSE) | **MIT** | Upstream MIT license explicitly covers both code and weights |
+| **ProteinMPNN** (`v_48_020`) & **SolubleMPNN** | `rfantibody`, `mpnn`, `boltzgen` | [ProteinMPNN](https://github.com/dauparas/ProteinMPNN/blob/main/LICENSE) / IPD | **MIT** | Permissive |
+| **BoltzGen-1** (`diverse` / `adherence`), **BoltzIF**, `mols/` | `boltzgen`, `mpnn` | [HuggingFace `boltzgen/boltzgen-1`](https://github.com/HannesStark/boltzgen/blob/main/LICENSE) | **MIT** | Permissive |
+| **Boltz-2** *(optional refolding via `cf-af3 --model=boltz2`)* | `boltzgen`, `germinal` | [Boltz (`jwohlwend/boltz`)](https://github.com/jwohlwend/boltz/blob/main/LICENSE) | **MIT** | Permissive |
+| **AlphaFold 2** (`params_model_*.npz`) | `bindcraft2`, `germinal`, `germinal-multi` | [Google DeepMind AlphaFold 2](https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE) | **CC BY 4.0** | Attribution required |
+| **AbMPNN** (`abmpnn.pkl`) | `germinal`, `germinal-multi`, `mpnn` | [OPIG / Zenodo `10.5281/zenodo.8164693`](https://doi.org/10.5281/zenodo.8164693) | **CC BY 4.0** | Attribution required |
+| **AlphaFold 3** *(optional; only if explicitly run via `cf-af3 --model=af3`)* | `cf-af3` (`colabfold-cuda`/`metal`) | [Google DeepMind AF3](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md) | **Non-Commercial Academic Only** | Not bundled; gated behind `--accept-model-terms=alphafold3` |
+| **IgLM** *(optional; only if `--ablm-model iglm`)* | `germinal` | Johns Hopkins University | **Non-Commercial Academic Only** | Not bundled; `vProt` defaults to pure-NumPy `germline` (no IgLM / no PyRosetta) |
+
+### Third-Party Code & Hosting Restrictions
+
+- **BindCraft2** (`third_party/BindCraft2`): Governed by the **BindCraft2 Source-Available License (Hosting-Restricted)** ([`third_party/BindCraft2/LICENSE`](third_party/BindCraft2/LICENSE)). Free for internal academic and commercial use; offering BindCraft2 (e.g., via `vprot serve`) as a hosted/SaaS service to third parties requires a commercial hosting license from the University of Zurich / Pacesa Lab.
+- **TurboCraft2** (`vprot/design/bindcraft2/async_stage.py`): Adapted from TurboCraft2 and governed by the **AriaxBio Source-Available License 1.0** ([`LICENSES/AriaxBio-SAL-1.0.txt`](LICENSES/AriaxBio-SAL-1.0.txt)).
+- **Other submodules** (`RFantibody`, `boltzgen`, `colabfold-cuda`, `colabfold-metal`, `germinal`, `germinal-multi`) and optional runtime-loaded libraries (`cuequivariance-ops`) remain under their own respective licenses — see [NOTICE](NOTICE) for full attribution.

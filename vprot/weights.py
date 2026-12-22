@@ -1,9 +1,12 @@
-"""Unified weight discovery, downloading, and CUDW packing for all cuDesign engines.
+"""Unified weight discovery, downloading, and CUDW packing for all vProt engines.
+
+Model weights are downloaded directly from upstream hosts and remain governed by
+their respective upstream licenses (not vProt's Apache-2.0 code license).
 
 Supports:
-  - `cudesign weights status [--engine <name|all>] [--weights-dir <dir>] [--json]`
-  - `cudesign weights setup --engine <name|all> [--weights-dir <dir>] [--dry-run]`
-  - `cudesign weights pack --engine <name|all> [--weights-dir <dir>]`
+  - `vprot weights status [--engine <name|all>] [--weights-dir <dir>] [--json]`
+  - `vprot weights setup --engine <name|all> [--weights-dir <dir>] [--dry-run]`
+  - `vprot weights pack --engine <name|all> [--weights-dir <dir>]`
 """
 from __future__ import annotations
 
@@ -27,7 +30,7 @@ from vprot.hub import normalize_engine_name
 
 @dataclass(frozen=True)
 class WeightSpec:
-    """Metadata and setup recipe for a model checkpoint used by cuDesign."""
+    """Metadata and setup recipe for a model checkpoint used by vProt."""
 
     id: str
     description: str
@@ -42,6 +45,7 @@ class WeightSpec:
     needs_torch: bool = False
     approx_size_mb: int = 0
     license_note: str = ""
+    license_url: str = ""
 
 
 WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
@@ -56,7 +60,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         packer="rfantibody",
         needs_torch=True,
         approx_size_mb=240,
-        license_note="RosettaCommons / IPD RFantibody weights",
+        license_note="MIT (RFantibody code & weights)",
+        license_url="https://github.com/RosettaCommons/RFantibody/blob/main/LICENSE",
     ),
     WeightSpec(
         id="proteinmpnn",
@@ -69,7 +74,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         packer="mpnn",
         needs_torch=True,
         approx_size_mb=7,
-        license_note="ProteinMPNN MIT license",
+        license_note="MIT (ProteinMPNN)",
+        license_url="https://github.com/dauparas/ProteinMPNN/blob/main/LICENSE",
     ),
     WeightSpec(
         id="rf2_ab",
@@ -82,7 +88,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         packer="rfantibody",
         needs_torch=True,
         approx_size_mb=460,
-        license_note="RosettaCommons / IPD RFantibody weights",
+        license_note="MIT (RFantibody code & weights)",
+        license_url="https://github.com/RosettaCommons/RFantibody/blob/main/LICENSE",
     ),
     WeightSpec(
         id="boltzgen1_diverse",
@@ -95,7 +102,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         packer="boltzgen",
         needs_torch=True,
         approx_size_mb=1990,
-        license_note="MIT (Hannes Stark et al. / BoltzGen)",
+        license_note="MIT (BoltzGen)",
+        license_url="https://github.com/HannesStark/boltzgen/blob/main/LICENSE",
     ),
     WeightSpec(
         id="boltzgen1_ifold",
@@ -108,7 +116,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         packer="boltzgen",
         needs_torch=True,
         approx_size_mb=13,
-        license_note="MIT (Hannes Stark et al. / BoltzGen)",
+        license_note="MIT (BoltzGen)",
+        license_url="https://github.com/HannesStark/boltzgen/blob/main/LICENSE",
     ),
     WeightSpec(
         id="boltzgen1_adherence",
@@ -121,7 +130,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         packer="boltzgen",
         needs_torch=True,
         approx_size_mb=1990,
-        license_note="MIT (Hannes Stark et al. / BoltzGen)",
+        license_note="MIT (BoltzGen)",
+        license_url="https://github.com/HannesStark/boltzgen/blob/main/LICENSE",
     ),
     WeightSpec(
         id="boltzgen_mols",
@@ -136,6 +146,7 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         needs_torch=False,
         approx_size_mb=80,
         license_note="MIT (BoltzGen inference data)",
+        license_url="https://github.com/HannesStark/boltzgen/blob/main/LICENSE",
     ),
     WeightSpec(
         id="alphafold2",
@@ -150,6 +161,7 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         needs_torch=False,
         approx_size_mb=5300,
         license_note="CC BY 4.0 (Google DeepMind AlphaFold 2)",
+        license_url="https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE",
     ),
     WeightSpec(
         id="abmpnn",
@@ -163,7 +175,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
         packer="mpnn",
         needs_torch=False,
         approx_size_mb=7,
-        license_note="AbMPNN (arXiv:2310.19513) / Germinal",
+        license_note="CC BY 4.0 (OPIG AbMPNN, Zenodo 8164693)",
+        license_url="https://doi.org/10.5281/zenodo.8164693",
     ),
 )
 
@@ -275,6 +288,7 @@ def inspect_weight(spec: WeightSpec, weights_dir: Path) -> dict[str, Any]:
         "needs_torch": spec.needs_torch,
         "approx_size_mb": spec.approx_size_mb,
         "license": spec.license_note,
+        "license_url": spec.license_url,
     }
 
 
@@ -444,6 +458,7 @@ def setup_weights(
     wdir = default_weights_dir(weights_dir)
     specs = select_weights(engine=engine, artifacts=artifacts, include_optional=include_optional)
     actions: list[dict[str, Any]] = []
+    printed_notice = False
 
     for spec in specs:
         status = inspect_weight(spec, wdir)
@@ -452,7 +467,16 @@ def setup_weights(
         local_src = (_repo_root() / spec.local_source) if spec.local_source else None
 
         if status["ready"] and not force and not download_only:
-            actions.append({"id": spec.id, "action": "skip_ready", "target": str(target), "detail": status["detail"]})
+            actions.append(
+                {
+                    "id": spec.id,
+                    "action": "skip_ready",
+                    "target": str(target),
+                    "detail": status["detail"],
+                    "license": spec.license_note,
+                    "license_url": spec.license_url,
+                }
+            )
             continue
 
         use_local = local_src is not None and local_src.is_file()
@@ -470,16 +494,33 @@ def setup_weights(
             "packer": spec.packer if need_pack else None,
             "target": str(target),
             "needs_torch": bool(need_pack and spec.needs_torch),
+            "license": spec.license_note,
+            "license_url": spec.license_url,
         }
         if dry_run:
             actions.append(plan)
             continue
 
+        if not printed_notice:
+            print(
+                "[weights] Note: model weights are downloaded from upstream hosts and remain governed by "
+                "their respective upstream licenses (not vProt's Apache-2.0 code license).",
+                flush=True,
+            )
+            printed_notice = True
+
+        lic_suffix = f" ({spec.license_url})" if spec.license_url else ""
         if need_download:
-            print(f"[weights] Downloading {spec.id} (~{spec.approx_size_mb} MB) from {spec.url}...", flush=True)
+            print(
+                f"[weights] Downloading {spec.id} (~{spec.approx_size_mb} MB) from {spec.url}\n"
+                f"          Upstream license: {spec.license_note}{lic_suffix}",
+                flush=True,
+            )
             _download_file(spec.url, raw)
 
         if need_pack:
+            if not need_download:
+                print(f"[weights] Upstream license for {spec.id}: {spec.license_note}{lic_suffix}", flush=True)
             print(f"[weights] Packing {spec.id} ({src_path.name} -> {target})...", flush=True)
             pack_weight(spec, src_path, target)
             if not keep_raw and not use_local and raw.is_file() and raw.resolve() != target.resolve():
@@ -529,11 +570,13 @@ def weights_cli_main(argv: list[str] | None = None) -> int:
         if as_json:
             print(json.dumps(rows, indent=2))
             return 0
-        print(f"cuDesign Weights ({default_weights_dir(wdir)}):")
+        print(f"vProt Weights ({default_weights_dir(wdir)}):")
+        print("  Note: model weights remain under their upstream licenses (not vProt's Apache-2.0 code license).")
         for r in rows:
             tag = "READY  " if r["ready"] else ("RAW    " if r["raw_present"] else "MISSING")
             engs = ", ".join(r["engines"])
-            print(f"  [{tag}] {r['id']:20s} | {r['detail']:24s} | engines: {engs}")
+            lic = r.get("license", "")
+            print(f"  [{tag}] {r['id']:20s} | {r['detail']:24s} | {lic:40s} | engines: {engs}")
         return 0
 
     try:
@@ -558,7 +601,8 @@ def weights_cli_main(argv: list[str] | None = None) -> int:
         elif act["action"] == "dry_run":
             dl = f"download({act['url']})" if act["download"] else f"local({act['source_path']})"
             pk = f"pack({act['packer']})" if act["pack"] else "no-pack"
-            print(f"  [DRY-RUN] {act['id']:20s} | {dl} -> {pk} -> {act['target']}")
+            lic = act.get("license", "")
+            print(f"  [DRY-RUN] {act['id']:20s} | {lic} | {dl} -> {pk} -> {act['target']}")
         else:
             print(f"  [DONE]    {act['id']:20s} -> {act['target']}")
     return 0
