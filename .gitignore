@@ -13,6 +13,7 @@ build/
 build_csrc/
 build_spark/
 dist/
+site/
 *.so
 *.o
 *.a

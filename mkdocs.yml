@@ -1,0 +1,64 @@
+site_name: vProt
+site_description: High-throughput, memory-efficient native CUDA and Apple Silicon Metal inference and design engine for protein foundation models.
+site_url: https://vbio-project.github.io/vprot/
+repo_url: https://github.com/vbio-project/vprot
+repo_name: vbio-project/vprot
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - tables
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - Quick Start & Hub CLI: getting-started/quickstart.md
+      - Apple Silicon (Metal): METAL_BACKEND.md
+  - Engines:
+      - vProt-RFantibody & MPNN: engines/rfantibody.md
+      - vProt-BoltzGen & BoltzIF: engines/boltzgen.md
+      - vProt-BindCraft2: engines/bindcraft2.md
+      - vProt-Germinal & Relax: engines/germinal.md
+  - Serving:
+      - Resident Serving & VMM: SERVING_ARCHITECTURE.md
+  - Architecture & Benchmarks:
+      - Architecture Blueprint: ARCHITECTURE_BLUEPRINT.md
+      - BoltzGen Architecture: BOLTZGEN_ARCHITECTURE.md
+      - RFantibody Benchmarks: RFANTIBODY_BENCHMARK.md
+      - BoltzGen Benchmarks: BOLTZGEN_BENCHMARK.md
+      - Germinal Benchmarks: GERMINAL_BENCHMARK.md
+  - Licensing:
+      - Model Weights & Licenses: licensing.md

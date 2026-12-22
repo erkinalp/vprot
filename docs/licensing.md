@@ -1,0 +1,25 @@
+# Model Weights & Third-Party Licenses
+
+`vProt` original code (`csrc/`, `vprot/` except where noted below, `scripts/`, `benchmarks/`, `tests/`) is licensed under the **[Apache License 2.0](https://github.com/vbio-project/vprot/blob/main/LICENSE)**.
+
+!!! important "Weights Are Never Bundled or Re-Licensed"
+    **Model weights are never bundled, mirrored, or re-licensed by `vProt`.** Reimplementing inference kernels under Apache 2.0 does not alter or supersede any upstream weight license or third-party code restriction. `vprot weights setup` downloads checkpoints directly from each upstream project's official host, prints the upstream license before downloading, and packs them locally on your machine into `.cudw` format.
+
+## Model Weights
+
+| Model / Weights | Used By | Official Upstream Source | Weight License | Notes |
+|---|---|---|---|---|
+| **RFdiffusion_Ab** & **RF2_Ab** | `vprot-rfantibody`, `vprot-rf2` | [IPD / UW (`RFantibody`)](https://github.com/RosettaCommons/RFantibody/blob/main/LICENSE) | **MIT** | Upstream MIT license explicitly covers both code and weights |
+| **ProteinMPNN** (`v_48_020`) & **SolubleMPNN** | `vprot-rfantibody`, `vprot-mpnn`, `vprot-solublempnn`, `vprot-boltzgen` | [ProteinMPNN](https://github.com/dauparas/ProteinMPNN/blob/main/LICENSE) / IPD | **MIT** | Permissive |
+| **BoltzGen-1** (`diverse` / `adherence`), **BoltzIF**, `mols/` | `vprot-boltzgen`, `vprot-boltzif`, `vprot-mpnn` | [HuggingFace `boltzgen/boltzgen-1`](https://github.com/HannesStark/boltzgen/blob/main/LICENSE) | **MIT** | Permissive |
+| **Boltz-2** *(optional refolding via `cf-af3 --model=boltz2`)* | `vprot-boltz2`, `vprot-boltzgen`, `vprot-germinal` | [Boltz (`jwohlwend/boltz`)](https://github.com/jwohlwend/boltz/blob/main/LICENSE) | **MIT** | Permissive |
+| **AlphaFold 2** (`params_model_*.npz`) | `vprot-af2`, `vprot-bindcraft2`, `vprot-germinal`, `vprot-germinal-multi` | [Google DeepMind AlphaFold 2](https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE) | **CC BY 4.0** | Attribution required |
+| **AbMPNN** (`abmpnn.pkl`) | `vprot-abmpnn`, `vprot-germinal`, `vprot-germinal-multi`, `vprot-mpnn` | [OPIG / Zenodo `10.5281/zenodo.8164693`](https://doi.org/10.5281/zenodo.8164693) | **CC BY 4.0** | Attribution required |
+| **AlphaFold 3** *(optional; only if explicitly run via `cf-af3 --model=af3`)* | `cf-af3` (`colabfold-cuda`/`metal`) | [Google DeepMind AF3](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md) | **Non-Commercial Academic Only** | Not bundled; gated behind `--accept-model-terms=alphafold3` |
+| **IgLM** *(optional; only if `--ablm-model iglm`)* | `vprot-germinal` | Johns Hopkins University | **Non-Commercial Academic Only** | Not bundled; `vProt` defaults to pure-NumPy `germline` (no IgLM / no PyRosetta) |
+
+## Third-Party Code & Hosting Restrictions
+
+- **BindCraft2** (`third_party/BindCraft2`): Governed by the **BindCraft2 Source-Available License (Hosting-Restricted)**. Free for internal academic and commercial use; offering BindCraft2 (e.g., via `vprot serve`) as a hosted/SaaS service to third parties requires a commercial hosting license from the University of Zurich / Pacesa Lab.
+- **TurboCraft2** (`vprot/design/bindcraft2/async_stage.py`): Adapted from TurboCraft2 and governed by the **AriaxBio Source-Available License 1.0** (`LICENSES/AriaxBio-SAL-1.0.txt`).
+- **Other submodules** (`RFantibody`, `boltzgen`, `colabfold-cuda`, `colabfold-metal`, `germinal`, `germinal-multi`) and optional runtime-loaded libraries (`cuequivariance-ops`) remain under their own respective licenses — see [`NOTICE`](https://github.com/vbio-project/vprot/blob/main/NOTICE) for full attribution.
