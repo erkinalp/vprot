@@ -1,19 +1,20 @@
-# `cuDesign` Architecture & Implementation Blueprint
+# `vProt` Architecture & Implementation Blueprint
 
 ## Vision
 
-`cuDesign` is a standalone native C++/CUDA suite for biomolecular and antibody binder design, conceived in the spirit of `ColabDesign` + `colabfold-cuda` + `bindcraft2-cuda`. Rather than wrapping slow Python/PyTorch execution loops, each model family compiles to a resident-weight native CUDA engine with whole-step CUDA Graphs, zero-copy device arenas, batched multi-design scheduling, and strict numerical parity against the upstream reference implementation.
+`vProt` *(formerly `cuDesign`)* is a standalone native C++/CUDA and Apple Silicon Metal suite for biomolecular and antibody binder design, conceived in the spirit of `ColabDesign` + `colabfold-cuda` + `colabfold-metal` + `bindcraft2-cuda`. Rather than wrapping slow Python/PyTorch execution loops, each model family compiles to a resident-weight native GPU engine with whole-step CUDA Graphs (NVIDIA) or unified-memory MPS/MSL pipelines (Apple Silicon), zero-copy device arenas, batched multi-design scheduling, and strict numerical parity against the upstream reference implementation.
 
 ## Architectural Synergy Across Engines
 
-| Layer | Shared Across | Native CUDA Strategy |
-|---|---|---|
-| **Weight Slab & Arena (`csrc/common/`)** | All engines | Single-slab 16B-aligned GPU upload (eliminates thousands of `cudaMalloc`/`cudaMemcpy` calls), growable VMM scratch arena (`cuMemCreate`/`cuMemMap`), resident multi-checkpoint pool |
-| **Pairformer / Triangle Core** | `boltzgen`, `rfantibody` (2D track), `af2`/`af3` | Direct reuse & extension of `colabfold-cuda/af3/src/` (`trunk.cuh`, `pairtrack.cuh`, `fusedtriangle.cuh`, `flash.cuh`, `diffusion.cuh`, `atom.cuh`) |
-| **Graph Inverse Folding (`csrc/mpnn/`)** | `rfantibody` (`ProteinMPNN`), `boltzgen` (`BoltzIF`), general binder design | Fused k-NN distance/RBF edge featurizer + resident BF16/FP16 message-passing encoder/decoder + batched autoregressive sampling (100+ sequences in milliseconds, bit-identical deterministic seed parity) |
-| **3-Track SE(3) Core (`csrc/rfantibody/`)** | `RFdiffusion_Ab` & `RF2_Ab` | Shared 1D/2D Evoformer-like track + native CUDA SE(3)-Transformer / Tensor-Field-Network spherical harmonics & Clebsch-Gordan message passing + rigid-body IPA/frame updates |
-| **Validation Refolding** | `boltzgen` (Boltz-2), `rfantibody` (RF2_Ab), general (AF2/AF3) | Resident `cf-af3 --model=boltz2`, native `RF2_Ab`, and `cf-af2` (zero cold reloads between designs) |
-| **Streaming I/O** | All engines | Native C++ `.qv` Quiver + mmCIF/PDB reader/writer keeping multi-design campaigns resident in GPU memory from generation through filtering |
+| Layer | Shared Across | Native CUDA (`csrc/cuda/`) | Native Apple Silicon Metal (`csrc/metal/`) |
+|---|---|---|---|
+| **Shared Formats & IPC (`csrc/common/`)** | All engines | Backend-agnostic `.cudw` slab reader (`cudw_reader.hpp`), `.qv` Quiver/PDB I/O (`pdb_quiver.hpp`), and JSON-over-stdio `--serve` protocol (`serve_ipc.hpp`) | Identical headers and `.cudw` weight files shared verbatim |
+| **Weight Slab & Arena** | All engines | Single-slab 16B-aligned GPU upload, growable CUDA VMM scratch arena (`csrc/cuda/common/vmm_arena.cuh`), resident multi-checkpoint pool | Zero-copy `MTLResourceStorageModeShared` slabs, bump-allocated `MetalArena` / `ChunkedArena`, unified memory reporting |
+| **Pairformer / Triangle Core** | `boltzgen`, `rfantibody` (2D), `af2`/`af3` | Direct reuse & extension of `colabfold-cuda/af3/src/` (`trunk.cuh`, `pairtrack.cuh`, `fusedtriangle.cuh`, `flash.cuh`, `diffusion.cuh`) | Runtime-compiled embedded MSL (`embed_msl.py`, Xcode CLT only) + cached `MPSMatrixMultiplication` + 32×32 tiled TriMul + hardware `simd_sum`/`simd_max` reductions |
+| **Graph Inverse Folding** | `ProteinMPNN`, `SolubleMPNN`, `AbMPNN`, `BoltzIF` | Fused k-NN RBF edge featurizer + BF16/FP16 encoder/decoder + batched & multi-state autoregressive sampling (`csrc/cuda/mpnn/`) | Fused small-`M` (`M <= 16`) simdgroup-reduction kernels + MPS GEMMs + 1-ULP minimax `erf_exact` (`csrc/metal/mpnn/`, `csrc/metal/boltzgen/`) |
+| **3-Track SE(3) Core** | `RFdiffusion_Ab` & `RF2_Ab` | Zero-DGL 1D/2D + SE(3)-Transformer spherical harmonics/Clebsch-Gordan CUDA kernels + rigid-body frame updates (`csrc/cuda/rfantibody/`) | Zero-DGL native Metal SE(3)-Transformer, `RF2_Ab`, `RFdiffusion_Ab`, and fused 3-stage `vprot-rfab` (`csrc/metal/rfantibody/`) |
+| **Differentiable AF2 & Physics** | `bindcraft2`, `germinal`, `germinal-multi`, `relax` | `nanobind` XLA FFI `_core` (`csrc/cuda/bindcraft2/`) + CUDA Graphs + optional cuEquivariance + native CUDA `vprot-relax` (`csrc/cuda/relax/`) | Zero-atomic-float Metal AF2 forward+backward XLA FFI `_core` (`csrc/metal/bindcraft2/`) + native Metal Amber99SB `vprot-relax` (`csrc/metal/relax/`) |
+| **Validation Refolding** | `boltzgen` (Boltz-2), `rfantibody` (`RF2_Ab`), general (`AF2`/`AF3`) | Resident `cf-af3 --model=boltz2`, native `RF2_Ab`, and `cf-af2` (`third_party/colabfold-cuda`) | Resident Metal `cf-af3 --model=boltz2`, native Metal `RF2_Ab`, Metal `_core` (`bc2_af2_forward`), and `cf-af2` (`third_party/colabfold-metal`) |
 
 ---
 
@@ -68,3 +69,8 @@
 - Optional differentiable gradient-based antibody/binder hallucination bridging `bindcraft2-cuda` (`af2`/`grad`) and `colabfold-cuda/grad` (`train-boltz2` / `train-of3`).
 - Prebuilt native binary releases (`x86_64` CUDA 12/13 + `aarch64` DGX Spark `sm_121`).
 - **Formal PTX Verification Track (Planned — [Lachesis](https://github.com/builtin-pb/Lachesis)):** Formally verify custom PTX/fused CUDA kernels (`fused_attention_se3_kernel`, `versatile_conv`, and Phase 2 BoltzGen Tensor-Core kernels) for memory safety, data-race freedom, termination, and strict numerical bounds using Lean 4 PTX semantics.
+
+### Phase 4 — Native Apple Silicon Metal Backend (`csrc/metal/`, Shipped)
+- **Full Feature Parity on macOS (`arm64`):** Ported all 5 engine families (`vprot-mpnn`, `vprot-boltzif`, `vprot-boltzgen`, `vprot-relax`, `vprot-rfab`/`vprot-rf2`/`vprot-rfdiff`/`vprot-test-se3`, and differentiable AF2 `_core` for `BindCraft2`/`Germinal`/`Germinal-multi`) plus `third_party/colabfold-metal` (`cf-af2`/`cf-af3`) behind an `if(APPLE)` CMake dispatch.
+- **Zero-Xcode Build & Strict Oracle Gate:** Runtime-compiled embedded MSL shaders (`csrc/metal/common/embed_msl.py`, Xcode Command Line Tools only) verified against upstream CPU PyTorch/JAX FP32 oracles (`100%` MPNN/BoltzIF greedy parity, `0.000018 Å` AF2 Cα RMSD, `grad cos = 1.000000`, `59 passed` unit gate, `macos-15` GitHub Actions CI).
+- See [docs/METAL_BACKEND.md](METAL_BACKEND.md) for the complete Metal architecture, parity tables, and Apple M4 Pro benchmarks.

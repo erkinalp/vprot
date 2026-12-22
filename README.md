@@ -26,7 +26,7 @@ Every engine below is **GPU-verified, audited, Hub-integrated (`vprot run`), and
 3. **Strict oracle parity gates:** Every engine ships with deterministic PyTorch/JAX oracle fixtures (`tests/`) verifying Cα/all-atom RMSD, CDR loop geometry, sequence log-probabilities, and confidence metrics (`pLDDT`, `i_pAE`, `i_pTM`) before claiming speedups.
 4. **Zero-dependency native portability:** Pure C++/CUDA & Objective-C++/Metal core (`csrc/`) with optional `nanobind` Python orchestration (`vprot/`), supporting CUDA 12.x and 13.x on x86_64/aarch64 NVIDIA GPUs as well as native Apple Silicon Metal on macOS (`arm64`, Xcode Command Line Tools only).
 
-See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full phased implementation plan, [docs/RFANTIBODY_BENCHMARK.md](docs/RFANTIBODY_BENCHMARK.md) for Phase 1 (`RFantibody` + `ProteinMPNN`), [docs/BOLTZGEN_BENCHMARK.md](docs/BOLTZGEN_BENCHMARK.md) + [docs/BOLTZGEN_ARCHITECTURE.md](docs/BOLTZGEN_ARCHITECTURE.md) for Phase 2 (`BoltzGen-1`, `BoltzIF`, `SolubleMPNN`, `Boltz-2`), and [docs/GERMINAL_BENCHMARK.md](docs/GERMINAL_BENCHMARK.md) for PyRosetta-free `Germinal`, `Germinal-multi`, multi-state `AbMPNN`, and `cudesign-relax`.
+See [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) for the full phased implementation plan, [docs/METAL_BACKEND.md](docs/METAL_BACKEND.md) for the native Apple Silicon Metal architecture, parity & M4 Pro benchmarks, [docs/RFANTIBODY_BENCHMARK.md](docs/RFANTIBODY_BENCHMARK.md) for Phase 1 (`RFantibody` + `ProteinMPNN`), [docs/BOLTZGEN_BENCHMARK.md](docs/BOLTZGEN_BENCHMARK.md) + [docs/BOLTZGEN_ARCHITECTURE.md](docs/BOLTZGEN_ARCHITECTURE.md) for Phase 2 (`BoltzGen-1`, `BoltzIF`, `SolubleMPNN`, `Boltz-2`), and [docs/GERMINAL_BENCHMARK.md](docs/GERMINAL_BENCHMARK.md) for PyRosetta-free `Germinal`, `Germinal-multi`, multi-state `AbMPNN`, and `vprot-relax`.
 
 ## Installation (Prebuilt Native Binaries — No Local `nvcc` Required)
 
@@ -244,7 +244,7 @@ vprot engines
 | **`vprot-rfab`** (`RFdiff_Ab` + `MPNN` + `RF2_Ab`) | Strict FP32 SE(3), RF2_Ab, and RFdiffusion_Ab parity | `17.0 min` VHH (`L=368`) / `27.5 min` Fab (`L=467`) for `2 designs × 2 seqs` (`T=50, rec=10`) |
 | **`BindCraft2` / `Germinal` (`_core` Metal AF2)** | Strict FP32 `CA RMSD 0.000018 Å`, `|ΔL| = 0.0`, grad `cos = 1.000000`; FP16 fwd `mean|ΔpLDDT| 1.08e-4` (`0.045 Å`) | `5.28–5.69 s` warm FP16 fwd (`L=180, nr=0`), `23.2 s` (`nr=3`); `25.0 s` strict FP32 `nr=1` design step; `cf-af2` `~100 ms/pass` (`68 aa`) |
 
-> **Precision note on Metal:** `--exact` enforces strict IEEE FP32 oracle parity everywhere; default `--fast` uses Metal FP16 `MPSMatrixMultiplication` where verified. Differentiable AF2 hallucination (`bc2_af2_design_fwd`/`bwd`) runs in strict FP32 on Metal because Apple Silicon MPS does not expose native BF16 GEMM (preserving `grad cos = 1.000000` across 48 Evoformer blocks).
+> **Precision note on Metal:** `--exact` enforces strict IEEE FP32 oracle parity everywhere; default `--fast` uses Metal FP16 `MPSMatrixMultiplication` where verified. Differentiable AF2 hallucination (`bc2_af2_design_fwd`/`bwd`) runs in strict FP32 on Metal because Apple Silicon MPS does not expose native BF16 GEMM (preserving `grad cos = 1.000000` across 48 Evoformer blocks). See [docs/METAL_BACKEND.md](docs/METAL_BACKEND.md) for full architecture details, strict parity tables, and long-horizon M4 Pro benchmarks.
 
 ## Repository Layout
 

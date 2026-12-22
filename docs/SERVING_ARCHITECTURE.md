@@ -1,23 +1,25 @@
 # vProt v0.2 — Resident Multi-Model Serving & Virtualized GPU Memory
 
-`vProt v0.2` brings persistent, multi-model GPU serving (`vprot serve`) and CUDA Virtual Memory Management (VMM) to every native C++/CUDA engine in `vProt`, eliminating subprocess cold starts and CUDA Graph invalidation across variable protein sequence lengths.
+`vProt v0.2` brings persistent, multi-model GPU serving (`vprot serve`) and CUDA Virtual Memory Management (VMM) / Apple Silicon unified memory management to every native C++/CUDA and Metal engine in `vProt`, eliminating subprocess cold starts and CUDA Graph invalidation across variable protein sequence lengths.
 
 ---
 
-## 1. CUDA VMM Virtualized Memory Pool (`csrc/common/vmm_arena.cuh`)
+## 1. CUDA VMM Virtualized Memory Pool (`csrc/cuda/common/vmm_arena.cuh`) & Metal Unified Arena
 
 Protein foundation models allocate `O(L²)` pair-representation scratch buffers (`[L, L, 128]` / `[N, N, 384]`). With standard `cudaMalloc`, serving a longer protein (`L₁ → L₂`) forces `cudaFree` + `cudaMalloc`, relocating the arena base address and invalidating every previously captured CUDA Graph.
 
-`VmmArena` (aliased as `DeviceArena` in `csrc/common/cuda_utils.cuh` for all 5 native engines) solves this using the CUDA Driver VMM API, dynamically loaded from `libcuda.so.1` via `dlopen` (zero link-time `libcuda.so` dependency, preserving static-`libcudart` `manylinux_2_28` portability):
+`VmmArena` (aliased as `DeviceArena` in `csrc/cuda/common/cuda_utils.cuh` for all 5 native CUDA engines) solves this using the CUDA Driver VMM API, dynamically loaded from `libcuda.so.1` via `dlopen` (zero link-time `libcuda.so` dependency, preserving static-`libcudart` `manylinux_2_28` portability):
 
 1. **Zero-VRAM VA Reservation (`cuMemAddressReserve`)**: Reserves a contiguous `8 GiB` virtual address space (configurable via `CUDESIGN_VMM_VA_GB`) aligned to the hardware allocation granularity (2 MiB). Uses **0 bytes of physical VRAM** until mapped.
 2. **Non-Relocating On-Demand Growth (`cuMemCreate` / `cuMemMap` / `cuMemSetAccess`)**: Maps physical 2 MiB-aligned chunks in 16 MiB trim-granularity steps directly at `va_base_ + mapped_bytes_`. Because `base()` never moves and existing pages `[0, old_mapped)` stay untouched, **all previously captured CUDA Graphs remain valid across arena growth**.
 3. **Physical Page Reclamation (`trim_physical`)**: Synchronizes `device_id_` via an RAII device guard, unmaps and releases tail physical chunks (`cuMemUnmap` + `cuMemRelease`), returning physical VRAM directly to the GPU driver without fragmenting `cudaMalloc` or releasing the reserved VA range. Increments `mapping_epoch_` so stale graphs are never replayed.
 4. **Automatic Fallback**: Falls back seamlessly to `cudaMalloc` if VMM is unavailable or disabled (`CUDESIGN_DISABLE_VMM=1`).
 
+On **Apple Silicon (macOS Metal)**, `csrc/metal/common/metal_ctx.hpp` provides zero-copy `MTLResourceStorageModeShared` scratch arenas (`MetalArena`) backed by unified memory, reporting `recommendedMaxWorkingSetSize` and `currentAllocatedSize` to `ModelPool` and releasing scratch buffers directly on `trim`.
+
 ---
 
-## 2. LRU CUDA Graph Pool (`csrc/common/graph_pool.cuh`)
+## 2. LRU CUDA Graph Pool (`csrc/cuda/common/graph_pool.cuh`)
 
 `LruGraphPool` caches instantiated `cudaGraphExec_t` handles keyed by `(L / M / N, B, mode_flags, workspace_base, mapping_epoch)`:
 
@@ -28,18 +30,18 @@ Protein foundation models allocate `O(L²)` pair-representation scratch buffers 
 
 ## 3. Resident Native Daemons (`--serve` / `csrc/common/serve_ipc.hpp`)
 
-All native CUDA engines share a zero-dependency, newline-delimited JSON-over-stdio resident daemon protocol (sub-millisecond IPC, bounded 64 MiB line reader, recursion-depth-limited RFC-8259 JSON parser, automatic EOF cleanup):
+All native CUDA and Apple Silicon Metal engines share a zero-dependency, newline-delimited JSON-over-stdio resident daemon protocol (sub-millisecond IPC, bounded 64 MiB line reader, recursion-depth-limited RFC-8259 JSON parser, automatic EOF cleanup):
 
 | Resident Model | Native Command | Resident Ops |
 |---|---|---|
-| `relax` | `cudesign-relax --serve` | `relax` (inline PDB or path, Amber99SB GPU) |
-| `mpnn` / `solublempnn` / `abmpnn` | `cudesign-mpnn serve --weights <cudw>` | `design`, `design_batch`, `multistate` |
-| `boltzif` | `cudesign-boltzif serve --weights <cudw>` | `ifold` (all-atom protein/ligand/NA) |
-| `rf2` | `cudesign-rfab serve --rf2-weights <cudw>` | `rf2` (antibody-antigen complex folding) |
-| `rfab` | `cudesign-rfab serve --rfdiff-weights ... --mpnn-weights ... --rf2-weights ...` | `design` (3-stage `AbPose→RFdiff→MPNN→RF2`), `rf2` |
-| `boltzgen` | `cudesign-boltzgen serve --weights <bg.cudw> [--if-weights <if.cudw>]` | `design` (batched EDM + resident BoltzIF) |
+| `relax` | `vprot-relax --serve` | `relax` (inline PDB or path, Amber99SB GPU) |
+| `mpnn` / `solublempnn` / `abmpnn` | `vprot-mpnn serve --weights <cudw>` | `design`, `design_batch`, `multistate` |
+| `boltzif` | `vprot-boltzif serve --weights <cudw>` | `ifold` (all-atom protein/ligand/NA) |
+| `rf2` | `vprot-rfab serve --rf2-weights <cudw>` | `rf2` (antibody-antigen complex folding) |
+| `rfab` | `vprot-rfab serve --rfdiff-weights ... --mpnn-weights ... --rf2-weights ...` | `design` (3-stage `AbPose→RFdiff→MPNN→RF2`), `rf2` |
+| `boltzgen` | `vprot-boltzgen serve --weights <bg.cudw> [--if-weights <if.cudw>]` | `design` (batched EDM + resident BoltzIF) |
 | `boltz2` | `cf-af3 --model=boltz2 --serve=<dir>` | `fold` (via `Boltz2RefoldServer`) |
-| `af2` | `cf-af2 --multi --serve=<dir>` | `fold` (via `bc2_cuda.cf_af2_predictor`) |
+| `af2` | `cf-af2 --multi --serve=<dir>` (CUDA) / Metal `_core` (macOS) | `fold` (via `vprot.design.bindcraft2`) |
 
 Every native stdio daemon also supports control ops: `ping` (VRAM, VMM mapped MiB, graph hit/miss stats), `trim` (reclaims VMM physical pages), and `quit`.
 
@@ -133,4 +135,15 @@ Measured end-to-end via `benchmarks/bench_vprot_v02_serve.py` (`v0.2.0`, post-au
 | **CUDA VMM (`4 → 128 MiB` grow)** | — | **`0.0` replay error / `128 MiB` reclaimed** | Bit-exact | Live CUDA Graph replay after in-place growth |
 | **RFantibody (`L=369 → 373 → 369`)** | `5,254.8 ms` | **`4,570.1 ms`** | **`15/15` RFdiff + `2/2` RF2 hits** | Cross-length `LruGraphPool` + SSE streaming |
 | **BoltzGen-1 (`B=4 → B=1 → B=4`)** | `683.4 ms` | **`338.5 ms`** | **`2.02×` cached replay** | `POST /v1/models/trim` reclaimed **`1,364 MiB`** |
+
+### Verified Apple Silicon Metal Serving (`Apple M4 Pro`, 48 GB Unified Memory)
+
+Measured over the identical `VProtServer` / `ModelPool` (`--gpu-memory-utilization 0.85` → `41.8 GiB` budget) and native `--serve` JSON-stdio daemons (see [docs/METAL_BACKEND.md](METAL_BACKEND.md)):
+
+| Workload / Benchmark | Cold CLI Subprocess | Warm Resident Metal `--serve` | Speedup | Notes |
+|---|---:|---:|---:|---|
+| **ProteinMPNN VHH (`L=364, B=1, --fast`)** | `143.7 ms` | **`80.7 ms`** (min `78.6 ms`) | **`1.78×`** | Zero weight reload / MSL recompile |
+| **Multi-State AbMPNN (`S=2, B=4, --fast`)** | — | **`152.5 ms`** | — | Tied multi-state resident Metal daemon |
+| **BoltzIF All-Atom (`1brs`, `B=1, --fast`)** | `113.9 ms` | **`36.3 ms`** (min `35.5 ms`) | **`3.14×`** | `trim` reclaimed `134.1–392.2 MiB` unified scratch |
+| **Amber99SB Relax (`hPDL1`, 115 aa)** | — | **`255.5 ms`** median (`3.91 struct/s`) | — | `0.45 MiB` GPU footprint, `0` violations |
 
