@@ -26,7 +26,7 @@ pip install -e ".[dev]" "jax>=0.11,<0.12"
 JAX_PLATFORMS=cpu pytest -v \
   tests/test_smoke.py tests/test_hub.py tests/test_germinal.py tests/test_weights.py tests/test_serve.py \
   tests/bindcraft2/test_prebuilt_fetch.py tests/bindcraft2/test_weight_mapping.py \
-  tests/bindcraft2/test_scheduler.py tests/bindcraft2/test_benchmark_metadata.py
+  tests/bindcraft2/test_benchmark_metadata.py
 ```
 
 For native C++/CUDA development (requires CMake >= 3.24 and CUDA 12.9+ or 13.0+):
