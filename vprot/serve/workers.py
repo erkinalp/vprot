@@ -254,7 +254,7 @@ class Boltz2Worker:
         exact_fp32: bool = False,
         work_root: Path | None = None,
     ) -> None:
-        self.model_name = "boltz2"
+        self.model_name = "vprot-boltz2"
         self.weights_dir = weights_dir
         self.recycles = recycles
         self.samples = samples
@@ -272,7 +272,7 @@ class Boltz2Worker:
 
     async def start(self) -> dict[str, Any]:
         if self.is_running:
-            return {"event": "ready", "model": "boltz2"}
+            return {"event": "ready", "model": "vprot-boltz2"}
         base_tmp = self._work_root or (Path.cwd() / "tmp" / "vprot_serve")
         base_tmp.mkdir(parents=True, exist_ok=True)
         tmp_dir = Path(tempfile.mkdtemp(prefix="boltz2_serve_", dir=str(base_tmp)))
@@ -295,10 +295,10 @@ class Boltz2Worker:
             raise
         self._tmp_dir = tmp_dir
         self._server = srv
-        return {"event": "ready", "model": "boltz2", "vmm_active": False}
+        return {"event": "ready", "model": "vprot-boltz2", "vmm_active": False}
 
     async def ping(self) -> dict[str, Any]:
-        return {"ok": self.is_running, "model": "boltz2"}
+        return {"ok": self.is_running, "model": "vprot-boltz2"}
 
     async def trim(self) -> float:
         return 0.0
@@ -332,7 +332,7 @@ class Boltz2Worker:
                 return_structure = bool(payload.get("return_structure", not user_out))
                 out: dict[str, Any] = {
                     "ok": True,
-                    "model": "boltz2",
+                    "model": "vprot-boltz2",
                     "name": name,
                     "out_path": str(res.output_path),
                     "confidences": res.confidences,
@@ -376,7 +376,7 @@ class Af2Worker:
         model_name_af2: str = "model_1_multimer_v3",
         work_root: Path | None = None,
     ) -> None:
-        self.model_name = "af2"
+        self.model_name = "vprot-af2"
         self.weights_dir = weights_dir
         self.model_name_af2 = model_name_af2
         self._work_root = work_root
@@ -409,10 +409,10 @@ class Af2Worker:
         self._cf_bin = cf
         self._af2_weights = af2_weights
         self._running = True
-        return {"event": "ready", "model": "af2", "binary": str(cf), "vmm_active": False}
+        return {"event": "ready", "model": "vprot-af2", "binary": str(cf), "vmm_active": False}
 
     async def ping(self) -> dict[str, Any]:
-        return {"ok": self._running, "model": "af2"}
+        return {"ok": self._running, "model": "vprot-af2"}
 
     async def trim(self) -> float:
         return 0.0
@@ -450,7 +450,7 @@ class Af2Worker:
                 )
                 out: dict[str, Any] = {
                     "ok": True,
-                    "model": "af2",
+                    "model": "vprot-af2",
                     "checkpoint": model_ckpt,
                     "out_path": str(out_pdb),
                     "metrics": res if isinstance(res, dict) else {},
@@ -495,10 +495,10 @@ def build_default_worker_factory(
         return str(p)
 
     def factory(model_name: str) -> Any:
-        if model_name == "relax":
-            return JsonStdioWorker("relax", [_need_bin("vprot-relax"), "--serve"])
+        if model_name == "vprot-relax":
+            return JsonStdioWorker("vprot-relax", [_need_bin("vprot-relax"), "--serve"])
 
-        if model_name == "mpnn":
+        if model_name == "vprot-mpnn":
             w = resolve_weight_path(
                 None,
                 ("rfantibody/proteinmpnn_v48_020.cudw", "proteinmpnn_v48_020.cudw"),
@@ -506,9 +506,12 @@ def build_default_worker_factory(
                 label="ProteinMPNN weights",
                 hint="Run `vprot weights setup`.",
             )
-            return JsonStdioWorker("mpnn", [_need_bin("vprot-mpnn"), "serve", "--weights", str(w), "--model-name", "mpnn"])
+            return JsonStdioWorker(
+                "vprot-mpnn",
+                [_need_bin("vprot-mpnn"), "serve", "--weights", str(w), "--model-name", "vprot-mpnn"],
+            )
 
-        if model_name == "solublempnn":
+        if model_name == "vprot-solublempnn":
             w = resolve_weight_path(
                 None,
                 (
@@ -521,38 +524,41 @@ def build_default_worker_factory(
                 label="SolubleMPNN weights",
             )
             return JsonStdioWorker(
-                "solublempnn",
-                [_need_bin("vprot-mpnn"), "serve", "--weights", str(w), "--model-name", "solublempnn"],
+                "vprot-solublempnn",
+                [_need_bin("vprot-mpnn"), "serve", "--weights", str(w), "--model-name", "vprot-solublempnn"],
             )
 
-        if model_name == "abmpnn":
+        if model_name == "vprot-abmpnn":
             w = resolve_weight_path(
                 None,
                 ("germinal/abmpnn.cudw", "abmpnn.cudw", "rfantibody/proteinmpnn_v48_020.cudw"),
                 weights_dir=wdir,
                 label="AbMPNN weights",
             )
-            return JsonStdioWorker("abmpnn", [_need_bin("vprot-mpnn"), "serve", "--weights", str(w), "--model-name", "abmpnn"])
+            return JsonStdioWorker(
+                "vprot-abmpnn",
+                [_need_bin("vprot-mpnn"), "serve", "--weights", str(w), "--model-name", "vprot-abmpnn"],
+            )
 
-        if model_name == "boltzif":
+        if model_name == "vprot-boltzif":
             w = resolve_weight_path(
                 None,
                 ("boltzgen/boltzgen1_ifold.cudw", "boltzgen1_ifold.cudw"),
                 weights_dir=wdir,
                 label="BoltzIF weights",
             )
-            return JsonStdioWorker("boltzif", [_need_bin("vprot-boltzif"), "serve", "--weights", str(w)])
+            return JsonStdioWorker("vprot-boltzif", [_need_bin("vprot-boltzif"), "serve", "--weights", str(w)])
 
-        if model_name == "rf2":
+        if model_name == "vprot-rf2":
             rf2_w = resolve_weight_path(
                 None,
                 ("rfantibody/rf2_ab.cudw", "rf2_ab.cudw"),
                 weights_dir=wdir,
                 label="RF2_Ab weights",
             )
-            return JsonStdioWorker("rf2", [_need_bin("vprot-rfab"), "serve", "--rf2-weights", str(rf2_w), prec_flag])
+            return JsonStdioWorker("vprot-rf2", [_need_bin("vprot-rfab"), "serve", "--rf2-weights", str(rf2_w), prec_flag])
 
-        if model_name == "rfab":
+        if model_name == "vprot-rfantibody":
             rfd_w = resolve_weight_path(
                 None,
                 ("rfantibody/rfdiffusion_ab.cudw", "rfdiffusion_ab.cudw"),
@@ -572,7 +578,7 @@ def build_default_worker_factory(
                 label="RF2_Ab weights",
             )
             return JsonStdioWorker(
-                "rfab",
+                "vprot-rfantibody",
                 [
                     _need_bin("vprot-rfab"),
                     "serve",
@@ -586,7 +592,7 @@ def build_default_worker_factory(
                 ],
             )
 
-        if model_name == "boltzgen":
+        if model_name == "vprot-boltzgen":
             bg_w = resolve_weight_path(
                 None,
                 ("boltzgen/boltzgen1_diverse.cudw", "boltzgen1_diverse.cudw"),
@@ -603,9 +609,9 @@ def build_default_worker_factory(
             cmd = [_need_bin("vprot-boltzgen"), "serve", "--weights", str(bg_w), prec_flag]
             if if_w is not None:
                 cmd.extend(["--if-weights", str(if_w)])
-            return JsonStdioWorker("boltzgen", cmd)
+            return JsonStdioWorker("vprot-boltzgen", cmd)
 
-        if model_name == "boltz2":
+        if model_name == "vprot-boltz2":
             b2_w = resolve_weight_path(
                 None,
                 ("boltz2", "boltzgen/boltz2"),
@@ -620,7 +626,7 @@ def build_default_worker_factory(
                 work_root=wroot,
             )
 
-        if model_name == "af2":
+        if model_name == "vprot-af2":
             af2_w = resolve_weight_path(
                 None,
                 ("alphafold", "af2"),

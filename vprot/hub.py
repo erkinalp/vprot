@@ -1,13 +1,14 @@
-"""Unified cuDesign Hub: single Python & CLI interface across all native CUDA design engines.
+"""Unified vProt Hub: single Python & CLI interface across all native GPU design engines.
 
-Supported engines:
-  - ``rfantibody`` (alias ``rfab``): Zero-DGL resident 3-stage RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab
-  - ``boltzgen``   (alias ``bg``):   Resident BoltzGen-1 batched EDM -> BoltzIF -> optional Boltz-2 refolding
-  - ``bindcraft2`` (alias ``bc2``):  Differentiable AF2-Multimer/PTM hallucination + resident cf-af2 refolding
+Supported engines (strict `vprot-*` identifiers):
+  - ``vprot-rfantibody``:     Zero-DGL resident 3-stage RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab
+  - ``vprot-boltzgen``:       Resident BoltzGen-1 batched EDM -> BoltzIF -> optional Boltz-2 refolding
+  - ``vprot-bindcraft2``:     Differentiable AF2-Multimer/PTM hallucination + resident cf-af2 refolding
+  - ``vprot-germinal``:       PyRosetta-free single-target antibody hallucination + AbMPNN + vprot-relax
+  - ``vprot-germinal-multi``: PyRosetta-free simultaneous K-target antibody co-optimization
 
-All engines default to ``precision="fast"`` (Tensor-Core accelerated) and support
-``precision="exact"`` (strict IEEE FP32). Additional engines (e.g. Germinal / Germinal-multi)
-plug into the same ``EngineSpec`` registry.
+All engines default to ``precision="fast"`` (Tensor-Core / MPS accelerated) and support
+``precision="exact"`` (strict IEEE FP32).
 """
 
 from __future__ import annotations
@@ -27,17 +28,11 @@ from vprot.design.boltzgen.runner import find_colabfold_cuda_binary
 from vprot.design.rfantibody.runner import find_native_binary
 
 ENGINE_ALIASES: dict[str, str] = {
-    "rfab": "rfantibody",
-    "rfantibody": "rfantibody",
-    "bg": "boltzgen",
-    "boltzgen": "boltzgen",
-    "bc2": "bindcraft2",
-    "bindcraft2": "bindcraft2",
-    "germ": "germinal",
-    "germinal": "germinal",
-    "germ-multi": "germinal-multi",
-    "gmulti": "germinal-multi",
-    "germinal-multi": "germinal-multi",
+    "vprot-rfantibody": "vprot-rfantibody",
+    "vprot-boltzgen": "vprot-boltzgen",
+    "vprot-bindcraft2": "vprot-bindcraft2",
+    "vprot-germinal": "vprot-germinal",
+    "vprot-germinal-multi": "vprot-germinal-multi",
 }
 
 
@@ -368,7 +363,7 @@ def _run_rfantibody(
     t0 = time.perf_counter()
     if dry_run:
         return DesignResult(
-            engine="rfantibody",
+            engine="vprot-rfantibody",
             out_dir=out_dir,
             precision=precision,
             exit_code=0,
@@ -384,7 +379,7 @@ def _run_rfantibody(
     elapsed = time.perf_counter() - t0
     candidates = parse_quiver_scores(qv_path)
     res = DesignResult(
-        engine="rfantibody",
+        engine="vprot-rfantibody",
         out_dir=out_dir,
         precision=precision,
         exit_code=int(proc.returncode),
@@ -519,7 +514,7 @@ def _run_boltzgen(
 
     if dry_run:
         return DesignResult(
-            engine="boltzgen",
+            engine="vprot-boltzgen",
             out_dir=out_dir,
             precision=precision,
             exit_code=0,
@@ -558,7 +553,7 @@ def _run_boltzgen(
     )
     elapsed = time.perf_counter() - t0
     res = DesignResult(
-        engine="boltzgen",
+        engine="vprot-boltzgen",
         out_dir=out_dir,
         precision=precision,
         exit_code=0,
@@ -635,7 +630,7 @@ def _run_bindcraft2(
 
     if dry_run:
         return DesignResult(
-            engine="bindcraft2",
+            engine="vprot-bindcraft2",
             out_dir=out_dir,
             precision=precision,
             exit_code=0,
@@ -672,7 +667,7 @@ def _run_bindcraft2(
 
     candidates = _parse_bindcraft2_candidates(out_dir)
     res = DesignResult(
-        engine="bindcraft2",
+        engine="vprot-bindcraft2",
         out_dir=out_dir,
         precision=precision,
         exit_code=rc,
@@ -925,11 +920,11 @@ def _run_germinal_common(
 
 
 def _run_germinal(**kwargs: Any) -> DesignResult:
-    return _run_germinal_common(engine_name="germinal", require_multi=False, **kwargs)
+    return _run_germinal_common(engine_name="vprot-germinal", require_multi=False, **kwargs)
 
 
 def _run_germinal_multi(**kwargs: Any) -> DesignResult:
-    return _run_germinal_common(engine_name="germinal-multi", require_multi=True, **kwargs)
+    return _run_germinal_common(engine_name="vprot-germinal-multi", require_multi=True, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -1028,8 +1023,8 @@ def register_engine(spec: EngineSpec) -> None:
 
 register_engine(
     EngineSpec(
-        name="rfantibody",
-        aliases=("rfab",),
+        name="vprot-rfantibody",
+        aliases=(),
         description="Zero-DGL resident 3-stage RFdiffusion_Ab -> ProteinMPNN -> RF2_Ab antibody/nanobody pipeline",
         modalities=("antibody", "nanobody", "cdr-loop"),
         runner=_run_rfantibody,
@@ -1038,8 +1033,8 @@ register_engine(
 )
 register_engine(
     EngineSpec(
-        name="boltzgen",
-        aliases=("bg",),
+        name="vprot-boltzgen",
+        aliases=(),
         description="Resident BoltzGen-1 batched EDM -> BoltzIF -> optional Boltz-2 refolding all-atom pipeline",
         modalities=("protein", "peptide", "nanobody", "all-atom"),
         runner=_run_boltzgen,
@@ -1048,9 +1043,9 @@ register_engine(
 )
 register_engine(
     EngineSpec(
-        name="bindcraft2",
-        aliases=("bc2",),
-        description="Differentiable AF2-Multimer/PTM hallucination (bc2_cuda) + resident cf-af2 refolding",
+        name="vprot-bindcraft2",
+        aliases=(),
+        description="Differentiable AF2-Multimer/PTM hallucination (vProt _core) + resident cf-af2 refolding",
         modalities=("protein", "nanobody", "hallucination"),
         runner=_run_bindcraft2,
         readiness_fn=_probe_bindcraft2,
@@ -1058,8 +1053,8 @@ register_engine(
 )
 register_engine(
     EngineSpec(
-        name="germinal",
-        aliases=("germ",),
+        name="vprot-germinal",
+        aliases=(),
         description="PyRosetta-free Germinal antibody hallucination (AF2-Multimer + AbLM + AbMPNN + vprot-relax)",
         modalities=("antibody", "nanobody", "scfv", "hallucination"),
         runner=_run_germinal,
@@ -1068,8 +1063,8 @@ register_engine(
 )
 register_engine(
     EngineSpec(
-        name="germinal-multi",
-        aliases=("germ-multi", "gmulti"),
+        name="vprot-germinal-multi",
+        aliases=(),
         description="PyRosetta-free Germinal-multi simultaneous K-target co-optimization + multi-state AbMPNN + vprot-relax",
         modalities=("antibody", "nanobody", "scfv", "multi-target"),
         runner=_run_germinal_multi,
@@ -1125,25 +1120,25 @@ def run(
     dry_run: bool = False,
     **kwargs: Any,
 ) -> DesignResult:
-    """Unified Python entrypoint to run any registered cuDesign engine.
+    """Unified Python entrypoint to run any registered vProt engine.
 
     Parameters
     ----------
     engine:
-        Engine name or alias: ``"rfantibody"`` (``"rfab"``), ``"boltzgen"`` (``"bg"``),
-        or ``"bindcraft2"`` (``"bc2"``).
+        Engine identifier: ``"vprot-rfantibody"``, ``"vprot-boltzgen"``,
+        ``"vprot-bindcraft2"``, ``"vprot-germinal"``, or ``"vprot-germinal-multi"``.
     out_dir:
         Output directory where engine artifacts and ``vprot_run.json`` are written.
     precision:
-        ``"fast"`` (default, Tensor-Core accelerated) or ``"exact"`` (strict IEEE FP32).
+        ``"fast"`` (default, Tensor-Core / MPS accelerated) or ``"exact"`` (strict IEEE FP32).
     weights_dir:
         Optional root directory for automatic weight discovery.
     dry_run:
         When True, validate arguments and resolve paths/commands without executing GPU work.
     **kwargs:
         Engine-specific parameters (e.g. ``target``, ``framework``, ``design_loops`` for
-        ``rfantibody``; ``fixture``/``yaml_path``, ``batch_size``, ``refold`` for ``boltzgen``;
-        ``settings`` for ``bindcraft2``).
+        ``vprot-rfantibody``; ``fixture``/``yaml_path``, ``batch_size``, ``refold`` for
+        ``vprot-boltzgen``; ``settings`` for ``vprot-bindcraft2``).
     """
     canonical = normalize_engine_name(engine)
     prec = normalize_precision(precision)

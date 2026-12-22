@@ -19,12 +19,12 @@ def test_version_and_cli_info(capsys) -> None:
     rc = main(["info"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "cuDesign" in out
-    assert "rfantibody" in out
-    assert "boltzgen" in out
-    assert "bindcraft2" in out
-    assert "germinal" in out
-    assert "germinal-multi" in out
+    assert "vProt" in out
+    assert "vprot-rfantibody" in out
+    assert "vprot-boltzgen" in out
+    assert "vprot-bindcraft2" in out
+    assert "vprot-germinal" in out
+    assert "vprot-germinal-multi" in out
 
 
 def test_native_binary_discovery() -> None:

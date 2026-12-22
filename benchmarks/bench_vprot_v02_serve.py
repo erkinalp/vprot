@@ -229,14 +229,14 @@ def main() -> int:
         gpu_memory_utilization=0.85,
         batch_wait_ms=10.0,
         max_batch_size=16,
-        preload=["mpnn", "relax"],
+        preload=["vprot-mpnn", "vprot-relax"],
         weights_dir=REPO / "weights",
         work_root=OUT_DIR / "serve_work",
     )
     with BackgroundVProtServer(cfg) as base_url:
         with VProtClient(base_url, timeout_s=300.0) as client:
             # Warmup once
-            client.inverse_fold(model="mpnn", pdb=vhh_text, num_seqs=1, temp=0.1)
+            client.inverse_fold(model="vprot-mpnn", pdb=vhh_text, num_seqs=1, temp=0.1)
             client.relax(pdb=pdl1_text, seed=0)
 
             # Warm MPNN B=1 and B=8 (using direct no-wait path vs client round-trip)
@@ -244,7 +244,7 @@ def main() -> int:
             warm_mpnn_b1_gpu: list[float] = []
             for i in range(5):
                 t0 = time.perf_counter()
-                r = client.inverse_fold(model="mpnn", pdb=vhh_text, num_seqs=1, temp=0.1, seed=100 + i)
+                r = client.inverse_fold(model="vprot-mpnn", pdb=vhh_text, num_seqs=1, temp=0.1, seed=100 + i)
                 warm_mpnn_b1.append((time.perf_counter() - t0) * 1000.0)
                 warm_mpnn_b1_gpu.append(float(r["elapsed_ms"]))
 
@@ -252,7 +252,7 @@ def main() -> int:
             warm_mpnn_b8_gpu: list[float] = []
             for i in range(5):
                 t0 = time.perf_counter()
-                r = client.inverse_fold(model="mpnn", pdb=vhh_text, num_seqs=8, temp=0.1, seed=200 + i)
+                r = client.inverse_fold(model="vprot-mpnn", pdb=vhh_text, num_seqs=8, temp=0.1, seed=200 + i)
                 warm_mpnn_b8.append((time.perf_counter() - t0) * 1000.0)
                 warm_mpnn_b8_gpu.append(float(r["elapsed_ms"]))
                 assert len(r["sequences"]) == 8
@@ -261,7 +261,7 @@ def main() -> int:
             t0 = time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
                 futs = [
-                    ex.submit(client.inverse_fold, model="mpnn", pdb=vhh_text, num_seqs=4, temp=0.1, seed=300 + i)
+                    ex.submit(client.inverse_fold, model="vprot-mpnn", pdb=vhh_text, num_seqs=4, temp=0.1, seed=300 + i)
                     for i in range(8)
                 ]
                 burst_res = [f.result() for f in futs]
@@ -272,7 +272,7 @@ def main() -> int:
 
             # Warm multi-state AbMPNN
             client.inverse_fold(
-                model="abmpnn",
+                model="vprot-abmpnn",
                 pdbs=[vhh_text, vhh_text],
                 binder_chain="H",
                 design_positions="26-32,96-105",
@@ -283,7 +283,7 @@ def main() -> int:
             for i in range(5):
                 t0 = time.perf_counter()
                 r = client.inverse_fold(
-                    model="abmpnn",
+                    model="vprot-abmpnn",
                     pdbs=[vhh_text, vhh_text],
                     binder_chain="H",
                     design_positions="26-32,96-105",
@@ -306,12 +306,12 @@ def main() -> int:
                 assert abs(float(r["final_energy"]) - cold_relax_energy) < 1.0
 
             # Warm BoltzIF
-            client.inverse_fold(model="boltzif", fixture_dir=str(boltzif_fix), M=1536, N=197, num_seqs=8, temp=0.1)
+            client.inverse_fold(model="vprot-boltzif", fixture_dir=str(boltzif_fix), M=1536, N=197, num_seqs=8, temp=0.1)
             warm_boltzif: list[float] = []
             for i in range(5):
                 t0 = time.perf_counter()
                 r = client.inverse_fold(
-                    model="boltzif",
+                    model="vprot-boltzif",
                     fixture_dir=str(boltzif_fix),
                     M=1536,
                     N=197,
@@ -363,12 +363,12 @@ def main() -> int:
             print(f"  PASS warm benchmarks: {json.dumps(report['benchmarks'], indent=2)}", flush=True)
 
             # ------------------------------------------------------------------
-            # 4. Resident RFantibody multi-length LruGraphPool + SSE streaming
+            # 4. Resident vprot-rfantibody multi-length LruGraphPool + SSE streaming
             # ------------------------------------------------------------------
-            print("\n[4/6] Verifying resident RFantibody (`rfab`) cross-length LruGraphPool + SSE...", flush=True)
+            print("\n[4/6] Verifying resident `vprot-rfantibody` cross-length LruGraphPool + SSE...", flush=True)
             sse_l1 = list(
                 client.design_stream(
-                    engine="rfantibody",
+                    engine="vprot-rfantibody",
                     target=str(rsv_pdb),
                     framework=str(vhh_pdb),
                     design_loops="H1:7,H2:6,H3:10-14",
@@ -387,7 +387,7 @@ def main() -> int:
 
             # Length L2 (grows VMM arena in place without breaking L1's cached CUDA Graph!)
             r_l2 = client.design(
-                engine="rfantibody",
+                engine="vprot-rfantibody",
                 target=str(rsv_pdb),
                 framework=str(vhh_pdb),
                 design_loops="H1:7,H2:6,H3:10-14",
@@ -404,7 +404,7 @@ def main() -> int:
             hits_before_l1b = int(r_l2["rfdiff_graph_hits"])
             rf2_hits_before = int(r_l2["rf2_graph_hits"])
             r_l1b = client.design(
-                engine="rfantibody",
+                engine="vprot-rfantibody",
                 target=str(rsv_pdb),
                 framework=str(vhh_pdb),
                 design_loops="H1:7,H2:6,H3:10-14",
@@ -434,15 +434,15 @@ def main() -> int:
             }
             print(f"  PASS RFantibody cross-length GraphPool: {json.dumps(report['checks']['rfab_cross_length_graph_pool'])}", flush=True)
 
-            # Unload rfab to keep VRAM crisp for BoltzGen
-            client.unload_model("rfab")
+            # Unload vprot-rfantibody to keep VRAM crisp for vprot-boltzgen
+            client.unload_model("vprot-rfantibody")
 
             # ------------------------------------------------------------------
-            # 5. Resident BoltzGen-1 multi-batch (B=4 -> B=1 -> B=4) GraphPool
+            # 5. Resident vprot-boltzgen multi-batch (B=4 -> B=1 -> B=4) GraphPool
             # ------------------------------------------------------------------
-            print("\n[5/6] Verifying resident BoltzGen-1 (`boltzgen`) multi-batch LruGraphPool...", flush=True)
+            print("\n[5/6] Verifying resident `vprot-boltzgen` multi-batch LruGraphPool...", flush=True)
             bg1 = client.design(
-                engine="boltzgen",
+                engine="vprot-boltzgen",
                 fixture_dir=str(bg_fix),
                 M=1600,
                 N=176,
@@ -456,7 +456,7 @@ def main() -> int:
             )
             assert bg1["ok"] and len(bg1["designs"]) == 4
             bg2 = client.design(
-                engine="boltzgen",
+                engine="vprot-boltzgen",
                 fixture_dir=str(bg_fix),
                 M=1600,
                 N=176,
@@ -472,7 +472,7 @@ def main() -> int:
             dhits_before = int(bg2["diff_graph_hits"])
             phits_before = int(bg2["pf_graph_hits"])
             bg3 = client.design(
-                engine="boltzgen",
+                engine="vprot-boltzgen",
                 fixture_dir=str(bg_fix),
                 M=1600,
                 N=176,
@@ -522,17 +522,17 @@ def main() -> int:
     )
     with BackgroundVProtServer(tight_cfg) as tight_url:
         with VProtClient(tight_url, timeout_s=180.0) as tc:
-            tc.load_model("mpnn")
-            tc.load_model("relax")
-            # Touch mpnn so relax is LRU victim
-            tc.inverse_fold(model="mpnn", pdb=vhh_text, num_seqs=1, temp=0.1)
-            # Load boltzif (750 MiB) -> budget 1200 MiB -> must LRU-evict relax!
-            r_bif = tc.inverse_fold(model="boltzif", fixture_dir=str(boltzif_fix), M=1536, N=197, num_seqs=2, temp=0.1)
+            tc.load_model("vprot-mpnn")
+            tc.load_model("vprot-relax")
+            # Touch vprot-mpnn so vprot-relax is LRU victim
+            tc.inverse_fold(model="vprot-mpnn", pdb=vhh_text, num_seqs=1, temp=0.1)
+            # Load vprot-boltzif (750 MiB) -> budget 1200 MiB -> must LRU-evict vprot-relax!
+            r_bif = tc.inverse_fold(model="vprot-boltzif", fixture_dir=str(boltzif_fix), M=1536, N=197, num_seqs=2, temp=0.1)
             assert r_bif["ok"]
             th = tc.health()
             assert th["vram"]["evictions"] >= 1, f"Expected >= 1 LRU eviction, got {th['vram']}"
-            assert "boltzif" in th["loaded_models"]
-            assert "relax" not in th["loaded_models"]
+            assert "vprot-boltzif" in th["loaded_models"]
+            assert "vprot-relax" not in th["loaded_models"]
             report["checks"]["tight_lru_eviction"] = {
                 "evictions": th["vram"]["evictions"],
                 "loaded_models": th["loaded_models"],

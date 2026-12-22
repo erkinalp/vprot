@@ -52,8 +52,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     WeightSpec(
         id="rfdiffusion_ab",
         description="RFdiffusion_Ab antibody backbone denoiser",
-        engines=("rfantibody",),
-        required_for=("rfantibody",),
+        engines=("vprot-rfantibody",),
+        required_for=("vprot-rfantibody",),
         target_relpath="rfantibody/rfdiffusion_ab.cudw",
         raw_relpath="rfantibody/RFdiffusion_Ab.pt",
         url="https://files.ipd.uw.edu/pub/RFantibody/RFdiffusion_Ab.pt",
@@ -66,8 +66,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     WeightSpec(
         id="proteinmpnn",
         description="ProteinMPNN v_48_020 inverse folding",
-        engines=("rfantibody", "mpnn"),
-        required_for=("rfantibody", "mpnn"),
+        engines=("vprot-rfantibody", "vprot-mpnn"),
+        required_for=("vprot-rfantibody", "vprot-mpnn"),
         target_relpath="rfantibody/proteinmpnn_v48_020.cudw",
         raw_relpath="rfantibody/ProteinMPNN_v48_noise_0.2.pt",
         url="https://files.ipd.uw.edu/pub/RFantibody/ProteinMPNN_v48_noise_0.2.pt",
@@ -80,8 +80,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     WeightSpec(
         id="rf2_ab",
         description="RF2_Ab antibody structure predictor",
-        engines=("rfantibody",),
-        required_for=("rfantibody",),
+        engines=("vprot-rfantibody",),
+        required_for=("vprot-rfantibody",),
         target_relpath="rfantibody/rf2_ab.cudw",
         raw_relpath="rfantibody/RF2_ab.pt",
         url="https://files.ipd.uw.edu/pub/RFantibody/RF2_ab.pt",
@@ -94,8 +94,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     WeightSpec(
         id="boltzgen1_diverse",
         description="BoltzGen-1 all-atom binder diffusion (diverse)",
-        engines=("boltzgen",),
-        required_for=("boltzgen",),
+        engines=("vprot-boltzgen",),
+        required_for=("vprot-boltzgen",),
         target_relpath="boltzgen/boltzgen1_diverse.cudw",
         raw_relpath="boltzgen/boltzgen1_diverse.ckpt",
         url="https://huggingface.co/boltzgen/boltzgen-1/resolve/main/boltzgen1_diverse.ckpt",
@@ -108,8 +108,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     WeightSpec(
         id="boltzgen1_ifold",
         description="BoltzIF all-atom inverse folding",
-        engines=("boltzgen", "mpnn"),
-        required_for=("boltzgen",),
+        engines=("vprot-boltzgen", "vprot-mpnn"),
+        required_for=("vprot-boltzgen",),
         target_relpath="boltzgen/boltzgen1_ifold.cudw",
         raw_relpath="boltzgen/boltzgen1_ifold.ckpt",
         url="https://huggingface.co/boltzgen/boltzgen-1/resolve/main/boltzgen1_ifold.ckpt",
@@ -122,7 +122,7 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     WeightSpec(
         id="boltzgen1_adherence",
         description="BoltzGen-1 all-atom binder diffusion (adherence variant, optional)",
-        engines=("boltzgen",),
+        engines=("vprot-boltzgen",),
         required_for=(),
         target_relpath="boltzgen/boltzgen1_adherence.cudw",
         raw_relpath="boltzgen/boltzgen1_adherence.ckpt",
@@ -136,7 +136,7 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     WeightSpec(
         id="boltzgen_mols",
         description="BoltzGen chemical component dictionary mols/ (optional, for --yaml)",
-        engines=("boltzgen",),
+        engines=("vprot-boltzgen",),
         required_for=(),
         target_relpath="boltzgen/mols",
         raw_relpath="boltzgen/mols.zip",
@@ -151,8 +151,8 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     WeightSpec(
         id="alphafold2",
         description="AlphaFold 2 Multimer v3 + PTM parameters (params_model_*.npz)",
-        engines=("bindcraft2", "germinal", "germinal-multi"),
-        required_for=("bindcraft2", "germinal", "germinal-multi"),
+        engines=("vprot-bindcraft2", "vprot-germinal", "vprot-germinal-multi"),
+        required_for=("vprot-bindcraft2", "vprot-germinal", "vprot-germinal-multi"),
         target_relpath="alphafold",
         raw_relpath="alphafold/alphafold_params_2022-12-06.tar",
         url="https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar",
@@ -165,9 +165,9 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     ),
     WeightSpec(
         id="abmpnn",
-        description="AbMPNN antibody-finetuned inverse folding (Germinal / Germinal-multi)",
-        engines=("germinal", "germinal-multi", "mpnn"),
-        required_for=("germinal", "germinal-multi"),
+        description="AbMPNN antibody-finetuned inverse folding (vProt-Germinal / vProt-Germinal-Multi)",
+        engines=("vprot-germinal", "vprot-germinal-multi", "vprot-mpnn"),
+        required_for=("vprot-germinal", "vprot-germinal-multi"),
         target_relpath="germinal/abmpnn.cudw",
         raw_relpath="germinal/abmpnn.pkl",
         local_source="third_party/germinal/colabdesign/colabdesign/mpnn/weights_abmpnn/abmpnn.pkl",
@@ -201,7 +201,7 @@ def default_weights_dir(explicit: Path | str | None = None) -> Path:
 
 def _normalize_engine_filter(engine: str) -> str:
     key = engine.strip().lower()
-    if key in ("all", "mpnn"):
+    if key in ("all", "vprot-mpnn"):
         return key
     return normalize_engine_name(key)
 
@@ -538,8 +538,14 @@ def weights_cli_main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="subcmd")
 
     p_stat = sub.add_parser("status", help="List model weights and local readiness")
-    p_stat.add_argument("--engine", "-e", type=str, default="all", help="Filter by engine (rfantibody, boltzgen, bindcraft2, germinal, germinal-multi, mpnn, or all)")
-    p_stat.add_argument("--weights-dir", type=Path, default=None, help="Root weights directory (default: weights/ or $CUDESIGN_WEIGHTS_DIR)")
+    p_stat.add_argument(
+        "--engine",
+        "-e",
+        type=str,
+        default="all",
+        help="Filter by engine (vprot-rfantibody, vprot-boltzgen, vprot-bindcraft2, vprot-germinal, vprot-germinal-multi, vprot-mpnn, or all)",
+    )
+    p_stat.add_argument("--weights-dir", type=Path, default=None, help="Root weights directory (default: weights/ or $VPROT_WEIGHTS_DIR)")
     p_stat.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
 
     for name, help_text in (
@@ -547,7 +553,7 @@ def weights_cli_main(argv: list[str] | None = None) -> int:
         ("pack", "Pack already-downloaded raw checkpoints without network access"),
     ):
         p = sub.add_parser(name, help=help_text)
-        p.add_argument("--engine", "-e", type=str, default="all", help="Engine name or alias (default: all)")
+        p.add_argument("--engine", "-e", type=str, default="all", help="vProt engine ID (default: all)")
         p.add_argument("--artifact", "-a", nargs="+", default=None, help="Specific artifact IDs (e.g. abmpnn rf2_ab alphafold2)")
         p.add_argument("--weights-dir", type=Path, default=None, help="Root weights directory")
         p.add_argument("--include-optional", action="store_true", help="Also include optional weights (e.g. boltzgen1_adherence, boltzgen_mols)")

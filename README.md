@@ -17,14 +17,14 @@
 
 Every engine below is **GPU-verified, audited, Hub-integrated (`vprot run`), and servable via persistent VRAM daemons (`vprot serve`)** across both **NVIDIA CUDA** and **Apple Silicon Metal**, with default `--fast` and opt-in `--exact` (strict IEEE FP32 lossless) modes:
 
-| Engine | Upstream Reference | Scope | Status & Verified Highlights |
+| Engine ID | Upstream Reference | Scope | Status & Verified Highlights |
 |---|---|---|---|
-| **`vprot.design.rfantibody`** | [RosettaCommons/RFantibody](https://github.com/RosettaCommons/RFantibody) | Zero-DGL resident 3-track SE(3) `RFdiffusion_Ab` + native `ProteinMPNN` + `RF2_Ab` + `.qv` Quiver streaming (`vprot-rfab`, 0 intermediate PDBs) | **Ready** — Lossless FP32 (`0.00018 Å`), `2.87×` `--fast` (`14.3 s` VHH / `25.9 s` Fab), `2.58×` lower VRAM |
-| **`vprot.design.mpnn`** | ProteinMPNN / SolubleMPNN / AbMPNN / BoltzIF | Standalone fused C++/CUDA & Metal single- and multi-state (`tied_sample`) inverse folding (`vprot-mpnn`, `vprot-boltzif`) | **Ready** — Bit-exact FP32 (`0.0` greedy), `8.3×–283×` throughput (`9,444 seq/s` CUDA / `1,523 seq/s` Metal BoltzIF) |
-| **`vprot.design.boltzgen`** | [HannesStark/boltzgen](https://github.com/HannesStark/boltzgen) | Recycled 64-block Pairformer + 24-layer batched all-atom EDM denoiser (`vprot-boltzgen`) + `BoltzIF` + resident `cf-af3 --model=boltz2` refolding | **Ready** — Lossless FP32 (`0.00029 Å`), `4.93×` trunk, `6.75×` EDM (`1,831 designs/min` at `B=16`) |
-| **`vprot.design.bindcraft2`** | [PacesaLab/BindCraft2](https://github.com/PacesaLab/BindCraft2) | Differentiable AF2-Multimer/PTM hallucination (`vprot.design.bindcraft2._core` nanobind + XLA FFI + CUDA Graphs / Metal) + resident `cf-af2` refolding | **Ready** — 54-test CUDA GPU gate + strict Metal FP32 grad `cos = 1.000000` |
-| **`vprot.design.germinal`** & **`germinal-multi`** | [SantiagoMille/germinal](https://github.com/SantiagoMille/germinal) & [twidatalla/germinal-multi](https://github.com/twidatalla/germinal-multi) | 100% PyRosetta-free single- & multi-target antibody hallucination (`_core` + AbLM + PCGrad/MGDA) → multi-state `AbMPNN` → blind `af2`/`boltz2` co-folding + `vprot-relax` + biophysical filtering | **Ready** — **`3.41×–4.67×`** vs upstream JAX (`VHH`/`scFv`), **`13.2×`** per-traj `AbMPNN`, `~230 ms` GPU relax |
-| **`vprot.design.relax`** | `colabfold-cuda` / `colabfold-metal` | Standalone zero-dependency native CUDA & Metal Amber99SB GPU relaxer (`vprot-relax`) + pure-NumPy/SciPy interface biophysical scorer (SASA, SC, H-bonds, SAP, `pDockQ2`, `ipSAE`, `amber_dE`) | **Ready** — `93 ms` warm CUDA / `256 ms` warm Metal on PD-L1 (`0` violations), zero PyRosetta/OpenMM deps |
+| **`vprot-rfantibody`** (`vprot.design.rfantibody`) | [RosettaCommons/RFantibody](https://github.com/RosettaCommons/RFantibody) | Zero-DGL resident 3-track SE(3) `RFdiffusion_Ab` + native `vprot-mpnn` + `vprot-rf2` + `.qv` Quiver streaming (`vprot-rfab`, 0 intermediate PDBs) | **Ready** — Lossless FP32 (`0.00018 Å`), `2.87×` `--fast` (`14.3 s` VHH / `25.9 s` Fab), `2.58×` lower VRAM |
+| **`vprot-mpnn` / `vprot-abmpnn` / `vprot-boltzif`** (`vprot.design.mpnn`) | ProteinMPNN / SolubleMPNN / AbMPNN / BoltzIF | Standalone fused C++/CUDA & Metal single- and multi-state (`tied_sample`) inverse folding (`vprot-mpnn`, `vprot-boltzif`) | **Ready** — Bit-exact FP32 (`0.0` greedy), `8.3×–283×` throughput (`9,444 seq/s` CUDA / `1,523 seq/s` Metal BoltzIF) |
+| **`vprot-boltzgen`** (`vprot.design.boltzgen`) | [HannesStark/boltzgen](https://github.com/HannesStark/boltzgen) | Recycled 64-block Pairformer + 24-layer batched all-atom EDM denoiser (`vprot-boltzgen`) + `vprot-boltzif` + resident `vprot-boltz2` refolding | **Ready** — Lossless FP32 (`0.00029 Å`), `4.93×` trunk, `6.75×` EDM (`1,831 designs/min` at `B=16`) |
+| **`vprot-bindcraft2`** (`vprot.design.bindcraft2`) | [PacesaLab/BindCraft2](https://github.com/PacesaLab/BindCraft2) | Differentiable AF2-Multimer/PTM hallucination (`vprot.design.bindcraft2._core` nanobind + XLA FFI + CUDA Graphs / Metal) + resident `vprot-af2` refolding | **Ready** — 54-test CUDA GPU gate + strict Metal FP32 grad `cos = 1.000000` |
+| **`vprot-germinal`** & **`vprot-germinal-multi`** (`vprot.design.germinal`) | [SantiagoMille/germinal](https://github.com/SantiagoMille/germinal) & [twidatalla/germinal-multi](https://github.com/twidatalla/germinal-multi) | 100% PyRosetta-free single- & multi-target antibody hallucination (`_core` + AbLM + PCGrad/MGDA) → multi-state `vprot-abmpnn` → blind `vprot-af2`/`vprot-boltz2` co-folding + `vprot-relax` + biophysical filtering | **Ready** — **`3.41×–4.67×`** vs upstream JAX (`VHH`/`scFv`), **`13.2×`** per-traj `vprot-abmpnn`, `~230 ms` GPU relax |
+| **`vprot-relax`** (`vprot.design.relax`) | `colabfold-cuda` / `colabfold-metal` | Standalone zero-dependency native CUDA & Metal Amber99SB GPU relaxer (`vprot-relax`) + pure-NumPy/SciPy interface biophysical scorer (SASA, SC, H-bonds, SAP, `pDockQ2`, `ipSAE`, `amber_dE`) | **Ready** — `93 ms` warm CUDA / `256 ms` warm Metal on PD-L1 (`0` violations), zero PyRosetta/OpenMM deps |
 
 ## Benchmarks at a Glance
 
@@ -58,7 +58,7 @@ vprot fetch --all             # or: bash scripts/build_ext.sh --all
 
 # 3. Download & pack model weights for any engine (or --engine all)
 vprot weights status
-vprot weights setup --engine germinal   # or rfantibody, boltzgen, bindcraft2, all
+vprot weights setup --engine vprot-germinal   # or vprot-rfantibody, vprot-boltzgen, vprot-bindcraft2, all
 
 # 4. Verify GPU, native binaries, and registered engines
 vprot info
@@ -67,31 +67,31 @@ vprot engines
 
 ## Unified Hub (`vprot run` & Python API)
 
-Run any native engine (`rfantibody`, `boltzgen`, `bindcraft2`, `germinal`, `germinal-multi`) from a single CLI or Python API with automatic weight discovery, `--fast` default / `--exact` opt-in precision, `--dry-run`, JSON/YAML job configs, and normalized `vprot_run.json` output summaries:
+Run any native engine (`vprot-rfantibody`, `vprot-boltzgen`, `vprot-bindcraft2`, `vprot-germinal`, `vprot-germinal-multi`) from a single CLI or Python API with automatic weight discovery, `--fast` default / `--exact` opt-in precision, `--dry-run`, JSON/YAML job configs, and normalized `vprot_run.json` output summaries:
 
 ```bash
 # Inspect registered engines and binary/weight readiness
 vprot engines
 
-# RFantibody (auto-discovers weights under weights/rfantibody/)
-vprot run --engine rfantibody \
+# vProt-RFantibody (auto-discovers weights under weights/rfantibody/)
+vprot run --engine vprot-rfantibody \
   --target third_party/RFantibody/scripts/examples/example_inputs/rsv_site3.pdb \
   --framework third_party/RFantibody/scripts/examples/example_inputs/h-NbBCII10.pdb \
   --design-loops "H1:7,H2:6,H3:5-13" --hotspots "T305,T456" \
   --num-designs 4 --seqs-per-design 2 --out-dir out_rfab
 
-# BoltzGen-1 -> BoltzIF -> optional Boltz-2 refolding
-vprot run --engine boltzgen --fixture fixtures/boltzgen_3ivq \
+# vProt-BoltzGen -> vProt-BoltzIF -> optional vProt-Boltz2 refolding
+vprot run --engine vprot-boltzgen --fixture fixtures/boltzgen_3ivq \
   --num-designs 4 --batch-size 4 --seqs-per-design 4 --out-dir out_bg
 
-# BindCraft2 differentiable AF2 hallucination
-vprot run --engine bindcraft2 --settings third_party/BindCraft2/examples/pdl1_denovo.json --out-dir out_bc2
+# vProt-BindCraft2 differentiable AF2 hallucination
+vprot run --engine vprot-bindcraft2 --settings third_party/BindCraft2/examples/pdl1_denovo.json --out-dir out_bc2
 
-# Germinal (single-target VHH/scFv) & Germinal-multi (simultaneous K-target co-optimization, 100% PyRosetta-free)
-vprot run --engine germinal --target third_party/germinal/pdbs/pdl1.pdb \
+# vProt-Germinal (single-target VHH/scFv) & vProt-Germinal-Multi (simultaneous K-target co-optimization, 100% PyRosetta-free)
+vprot run --engine vprot-germinal --target third_party/germinal/pdbs/pdl1.pdb \
   --framework third_party/germinal/pdbs/nb.pdb --hotspots A56 --preset vhh --out-dir out_germ
 
-vprot run --engine germinal-multi \
+vprot run --engine vprot-germinal-multi \
   --targets third_party/germinal-multi/pdbs/egfr_diii.pdb third_party/germinal-multi/pdbs/egfr_diii_challenge.pdb \
   --framework third_party/germinal-multi/pdbs/scfv.pdb --hotspots A43,A98,A133 --preset scfv --out-dir out_gmulti
 
@@ -100,18 +100,18 @@ vprot relax --pdb complex.pdb --out complex_relaxed.pdb --score --amber-de
 
 # Or from Python:
 #   import vprot
-#   res = vprot.run("germinal-multi", out_dir="out_gmulti", targets=[...], framework=..., hotspots="A43,A98,A133")
+#   res = vprot.run("vprot-germinal-multi", out_dir="out_gmulti", targets=[...], framework=..., hotspots="A43,A98,A133")
 ```
 
 ## Resident Multi-Model Serving (`vprot serve` & `VProtClient` — `v0.2.0`)
 
-Keep ProteinMPNN, AbMPNN, BoltzIF, Amber99SB relax, RFantibody, BoltzGen-1, RF2_Ab, Boltz-2, and AlphaFold2 resident in GPU VRAM behind a zero-dependency async HTTP/1.1 + SSE API backed by 2 MiB **CUDA VMM** virtualized arenas (`1,364 MiB` reclaimable physical scratch via `POST /v1/models/trim`), **LRU CUDA Graph Pools** (`15/15` cross-length RFdiff + `2/2` RF2 cache hits), and **continuous length-bucketed batching**:
+Keep `vprot-mpnn`, `vprot-abmpnn`, `vprot-boltzif`, `vprot-relax`, `vprot-rfantibody`, `vprot-boltzgen`, `vprot-rf2`, `vprot-boltz2`, and `vprot-af2` resident in GPU VRAM behind a zero-dependency async HTTP/1.1 + SSE API backed by 2 MiB **CUDA VMM** virtualized arenas (`1,364 MiB` reclaimable physical scratch via `POST /v1/models/trim`), **LRU CUDA Graph Pools** (`15/15` cross-length RFdiff + `2/2` RF2 cache hits), and **continuous length-bucketed batching**:
 
 ```bash
-# Start resident serving daemon with MPNN & Amber99SB relax preloaded
+# Start resident serving daemon with vprot-mpnn & vprot-relax preloaded
 vprot serve --host 127.0.0.1 --port 8000 \
   --gpu-memory-utilization 0.85 \
-  --preload mpnn,relax \
+  --preload vprot-mpnn,vprot-relax \
   --batch-wait-ms 15 --max-batch-size 16
 ```
 
@@ -120,14 +120,14 @@ from vprot import VProtClient
 
 with VProtClient("http://127.0.0.1:8000") as client:
     # 13.5–18.2 ms warm GPU inverse folding (18×–26× faster than cold CLI subprocess)
-    mpnn = client.inverse_fold(pdb_path="vhh.pdb", model="mpnn", num_seqs=8, temp=0.1)
-    ab   = client.inverse_fold(pdbs=["wt.pdb", "mut.pdb"], model="abmpnn", binder_chain="B", design_positions="26-36")
+    mpnn = client.inverse_fold(pdb_path="vhh.pdb", model="vprot-mpnn", num_seqs=8, temp=0.1)
+    ab   = client.inverse_fold(pdbs=["wt.pdb", "mut.pdb"], model="vprot-abmpnn", binder_chain="B", design_positions="26-36")
 
     # 93 ms warm Amber99SB GPU relaxation + PyRosetta-free biophysics (3.56× faster than cold CLI)
     rel  = client.relax(pdb_path="complex.pdb", score=True)
 
-    # Streaming RFantibody / BoltzGen design over Server-Sent Events (SSE)
-    for ev in client.design_stream(engine="rfantibody", target="rsv.pdb", framework="vhh.pdb", design_loops="H1:7,H2:6,H3:10-14"):
+    # Streaming vprot-rfantibody / vprot-boltzgen design over Server-Sent Events (SSE)
+    for ev in client.design_stream(engine="vprot-rfantibody", target="rsv.pdb", framework="vhh.pdb", design_loops="H1:7,H2:6,H3:10-14"):
         print(ev["event"], ev["data"])
 ```
 
@@ -213,14 +213,14 @@ python vprot/design/mpnn/pack_weights.py \
   --ckpt third_party/germinal/colabdesign/colabdesign/mpnn/weights_abmpnn/abmpnn.pkl \
   --out weights/germinal/abmpnn.cudw
 
-# 2. Single-target Germinal (VHH -> PD-L1)
-vprot run --engine germinal \
+# 2. Single-target vProt-Germinal (VHH -> PD-L1)
+vprot run --engine vprot-germinal \
   --target third_party/germinal/pdbs/pdl1.pdb \
   --framework third_party/germinal/pdbs/nb.pdb \
   --hotspots A56 --preset vhh --num-designs 2 --out-dir out_germinal
 
-# 3. Multi-target Germinal-multi (scFv -> EGFR WT + Mutant, PCGrad + multi-state AbMPNN)
-vprot run --engine germinal-multi \
+# 3. Multi-target vProt-Germinal-Multi (scFv -> EGFR WT + Mutant, PCGrad + multi-state vprot-abmpnn)
+vprot run --engine vprot-germinal-multi \
   --targets third_party/germinal-multi/pdbs/egfr_diii.pdb third_party/germinal-multi/pdbs/egfr_diii_challenge.pdb \
   --framework third_party/germinal-multi/pdbs/scfv.pdb \
   --hotspots A43,A98,A133 --preset scfv --multi-grad-merge pcgrad --num-designs 2 --out-dir out_gmulti
@@ -231,7 +231,7 @@ vprot relax --pdb complex.pdb --out complex_relaxed.pdb --score --amber-de
 
 ## Apple Silicon (macOS Metal)
 
-All `vProt` engines (`rfantibody`, `boltzgen`, `bindcraft2`, `germinal`, `germinal-multi`, `vprot-mpnn`, `vprot-boltzif`, `vprot-relax`, `vprot serve`) ship with a native **Apple Silicon Metal** backend (`csrc/metal/`) using unified zero-copy `MTLResourceStorageModeShared` buffers, runtime-compiled MSL shaders, and `MPSMatrixMultiplication` — requiring **only Xcode Command Line Tools** (no full Xcode, CUDA, or PyRosetta).
+All `vProt` engines (`vprot-rfantibody`, `vprot-boltzgen`, `vprot-bindcraft2`, `vprot-germinal`, `vprot-germinal-multi`, `vprot-mpnn`, `vprot-abmpnn`, `vprot-boltzif`, `vprot-relax`, `vprot serve`) ship with a native **Apple Silicon Metal** backend (`csrc/metal/`) using unified zero-copy `MTLResourceStorageModeShared` buffers, runtime-compiled MSL shaders, and `MPSMatrixMultiplication` — requiring **only Xcode Command Line Tools** (no full Xcode, CUDA, or PyRosetta).
 
 ```bash
 # 1. Prerequisites: macOS 14+ (Apple Silicon M1-M4), Xcode Command Line Tools, CMake >= 3.24, Python 3.12
@@ -292,14 +292,14 @@ vprot/
 
 | Model / Weights | Used By | Official Upstream Source | Weight License | Notes |
 |---|---|---|---|---|
-| **RFdiffusion_Ab** & **RF2_Ab** | `rfantibody` | [IPD / UW (`RFantibody`)](https://github.com/RosettaCommons/RFantibody/blob/main/LICENSE) | **MIT** | Upstream MIT license explicitly covers both code and weights |
-| **ProteinMPNN** (`v_48_020`) & **SolubleMPNN** | `rfantibody`, `mpnn`, `boltzgen` | [ProteinMPNN](https://github.com/dauparas/ProteinMPNN/blob/main/LICENSE) / IPD | **MIT** | Permissive |
-| **BoltzGen-1** (`diverse` / `adherence`), **BoltzIF**, `mols/` | `boltzgen`, `mpnn` | [HuggingFace `boltzgen/boltzgen-1`](https://github.com/HannesStark/boltzgen/blob/main/LICENSE) | **MIT** | Permissive |
-| **Boltz-2** *(optional refolding via `cf-af3 --model=boltz2`)* | `boltzgen`, `germinal` | [Boltz (`jwohlwend/boltz`)](https://github.com/jwohlwend/boltz/blob/main/LICENSE) | **MIT** | Permissive |
-| **AlphaFold 2** (`params_model_*.npz`) | `bindcraft2`, `germinal`, `germinal-multi` | [Google DeepMind AlphaFold 2](https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE) | **CC BY 4.0** | Attribution required |
-| **AbMPNN** (`abmpnn.pkl`) | `germinal`, `germinal-multi`, `mpnn` | [OPIG / Zenodo `10.5281/zenodo.8164693`](https://doi.org/10.5281/zenodo.8164693) | **CC BY 4.0** | Attribution required |
+| **RFdiffusion_Ab** & **RF2_Ab** | `vprot-rfantibody`, `vprot-rf2` | [IPD / UW (`RFantibody`)](https://github.com/RosettaCommons/RFantibody/blob/main/LICENSE) | **MIT** | Upstream MIT license explicitly covers both code and weights |
+| **ProteinMPNN** (`v_48_020`) & **SolubleMPNN** | `vprot-rfantibody`, `vprot-mpnn`, `vprot-solublempnn`, `vprot-boltzgen` | [ProteinMPNN](https://github.com/dauparas/ProteinMPNN/blob/main/LICENSE) / IPD | **MIT** | Permissive |
+| **BoltzGen-1** (`diverse` / `adherence`), **BoltzIF**, `mols/` | `vprot-boltzgen`, `vprot-boltzif`, `vprot-mpnn` | [HuggingFace `boltzgen/boltzgen-1`](https://github.com/HannesStark/boltzgen/blob/main/LICENSE) | **MIT** | Permissive |
+| **Boltz-2** *(optional refolding via `cf-af3 --model=boltz2`)* | `vprot-boltz2`, `vprot-boltzgen`, `vprot-germinal` | [Boltz (`jwohlwend/boltz`)](https://github.com/jwohlwend/boltz/blob/main/LICENSE) | **MIT** | Permissive |
+| **AlphaFold 2** (`params_model_*.npz`) | `vprot-af2`, `vprot-bindcraft2`, `vprot-germinal`, `vprot-germinal-multi` | [Google DeepMind AlphaFold 2](https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE) | **CC BY 4.0** | Attribution required |
+| **AbMPNN** (`abmpnn.pkl`) | `vprot-abmpnn`, `vprot-germinal`, `vprot-germinal-multi`, `vprot-mpnn` | [OPIG / Zenodo `10.5281/zenodo.8164693`](https://doi.org/10.5281/zenodo.8164693) | **CC BY 4.0** | Attribution required |
 | **AlphaFold 3** *(optional; only if explicitly run via `cf-af3 --model=af3`)* | `cf-af3` (`colabfold-cuda`/`metal`) | [Google DeepMind AF3](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md) | **Non-Commercial Academic Only** | Not bundled; gated behind `--accept-model-terms=alphafold3` |
-| **IgLM** *(optional; only if `--ablm-model iglm`)* | `germinal` | Johns Hopkins University | **Non-Commercial Academic Only** | Not bundled; `vProt` defaults to pure-NumPy `germline` (no IgLM / no PyRosetta) |
+| **IgLM** *(optional; only if `--ablm-model iglm`)* | `vprot-germinal` | Johns Hopkins University | **Non-Commercial Academic Only** | Not bundled; `vProt` defaults to pure-NumPy `germline` (no IgLM / no PyRosetta) |
 
 ### Third-Party Code & Hosting Restrictions
 

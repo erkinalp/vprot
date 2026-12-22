@@ -35,20 +35,20 @@ def test_top_level_exports_and_engines_cli(capsys, tmp_path: Path) -> None:
     w_dir = _make_fake_weights(tmp_path / "weights")
 
     engines = list_engines(weights_dir=w_dir)
-    assert set(engines.keys()) >= {"rfantibody", "boltzgen", "bindcraft2"}
-    assert engines["rfantibody"]["weights"]["rfdiffusion_ab"] is True
-    assert engines["boltzgen"]["weights"]["boltzgen1_diverse"] is True
-    assert engines["bindcraft2"]["weights"]["alphafold_npz_count"] == 1
+    assert set(engines.keys()) >= {"vprot-rfantibody", "vprot-boltzgen", "vprot-bindcraft2"}
+    assert engines["vprot-rfantibody"]["weights"]["rfdiffusion_ab"] is True
+    assert engines["vprot-boltzgen"]["weights"]["boltzgen1_diverse"] is True
+    assert engines["vprot-bindcraft2"]["weights"]["alphafold_npz_count"] == 1
 
     assert cli_main(["engines", "--weights-dir", str(w_dir)]) == 0
     out = capsys.readouterr().out
-    assert "rfantibody (rfab)" in out
-    assert "boltzgen (bg)" in out
-    assert "bindcraft2 (bc2)" in out
+    assert "vprot-rfantibody [" in out
+    assert "vprot-boltzgen [" in out
+    assert "vprot-bindcraft2 [" in out
 
     assert cli_main(["engines", "--weights-dir", str(w_dir), "--json"]) == 0
     parsed = json.loads(capsys.readouterr().out)
-    assert set(parsed.keys()) >= {"rfantibody", "boltzgen", "bindcraft2"}
+    assert set(parsed.keys()) >= {"vprot-rfantibody", "vprot-boltzgen", "vprot-bindcraft2"}
 
 
 def test_parse_quiver_scores_ranks_by_plddt_and_ipae(tmp_path: Path) -> None:
@@ -89,7 +89,7 @@ def test_hub_rfantibody_run_and_dry_run(tmp_path: Path, monkeypatch) -> None:
 
     # Dry-run defaults to --fast and resolves weights automatically without running subprocess
     dry = vprot.run(
-        "rfab",
+        "vprot-rfantibody",
         out_dir=out_dir,
         weights_dir=w_dir,
         target=tmp_path / "tgt.pdb",
@@ -100,7 +100,7 @@ def test_hub_rfantibody_run_and_dry_run(tmp_path: Path, monkeypatch) -> None:
         dry_run=True,
     )
     assert dry.dry_run is True
-    assert dry.engine == "rfantibody"
+    assert dry.engine == "vprot-rfantibody"
     assert dry.precision == "fast"
     assert "--fast" in dry.command
     assert "--exact" not in dry.command
@@ -108,7 +108,7 @@ def test_hub_rfantibody_run_and_dry_run(tmp_path: Path, monkeypatch) -> None:
 
     # Live mocked execution with --exact
     res = vprot.run(
-        "rfantibody",
+        "vprot-rfantibody",
         out_dir=out_dir,
         precision="exact",
         weights_dir=w_dir,
@@ -155,7 +155,7 @@ def test_hub_boltzgen_run_and_cli_config_override(tmp_path: Path, monkeypatch, c
     cfg_path.write_text(
         json.dumps(
             {
-                "engine": "bg",
+                "engine": "vprot-boltzgen",
                 "out_dir": str(out_dir),
                 "weights_dir": str(w_dir),
                 "fixture": str(fixture),
@@ -171,7 +171,7 @@ def test_hub_boltzgen_run_and_cli_config_override(tmp_path: Path, monkeypatch, c
     rc = cli_main(["run", "--config", str(cfg_path), "--exact", "--num-designs", "8"])
     assert rc == 0
     stdout = capsys.readouterr().out
-    assert "engine=boltzgen" in stdout and "precision=exact" in stdout
+    assert "engine=vprot-boltzgen" in stdout and "precision=exact" in stdout
     assert len(calls) == 1
     assert calls[0]["fast_mode"] is False
     assert calls[0]["num_designs"] == 8
@@ -179,7 +179,7 @@ def test_hub_boltzgen_run_and_cli_config_override(tmp_path: Path, monkeypatch, c
     assert calls[0]["refold"] is True
     assert calls[0]["boltz2_weights"] == w_dir / "boltz2"
     summary = json.loads((out_dir / "vprot_run.json").read_text())
-    assert summary["engine"] == "boltzgen"
+    assert summary["engine"] == "vprot-boltzgen"
     assert summary["precision"] == "exact"
     assert len(summary["candidates"]) == 1
 
@@ -210,7 +210,7 @@ def test_hub_bindcraft2_precision_env_and_csv_parsing(tmp_path: Path, monkeypatc
     monkeypatch.delenv("BC2_CUDA_BF16", raising=False)
 
     res = vprot.run(
-        "bc2",
+        "vprot-bindcraft2",
         out_dir=out_dir,
         precision="exact",
         weights_dir=w_dir,
@@ -218,7 +218,7 @@ def test_hub_bindcraft2_precision_env_and_csv_parsing(tmp_path: Path, monkeypatc
         num_designs=3,
         seed=99,
     )
-    assert res.engine == "bindcraft2"
+    assert res.engine == "vprot-bindcraft2"
     assert res.precision == "exact"
     assert seen["bf16"] == "0"
     assert seen["weights"] == str(w_dir)
@@ -266,5 +266,7 @@ def test_hub_extensible_register_engine_and_error_handling(tmp_path: Path) -> No
 
     with pytest.raises(ValueError, match="Unknown engine"):
         vprot.run("nonexistent", out_dir=tmp_path)
+    with pytest.raises(ValueError, match="Unknown engine"):
+        vprot.run("rfantibody", out_dir=tmp_path)
     with pytest.raises(ValueError, match="precision must be"):
-        vprot.run("rfantibody", out_dir=tmp_path, precision="fp8")
+        vprot.run("vprot-rfantibody", out_dir=tmp_path, precision="fp8")

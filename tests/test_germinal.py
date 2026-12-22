@@ -228,14 +228,14 @@ def test_biophysics_kabsch_sasa_pdockq2_ipsae_and_interface_scorer() -> None:
 
 def test_hub_germinal_and_germinal_multi_dry_run_and_cli(tmp_path: Path, capsys) -> None:
     engines = vprot.list_engines()
-    assert "germinal" in engines and "germinal-multi" in engines
+    assert "vprot-germinal" in engines and "vprot-germinal-multi" in engines
 
-    # Dry-run single-target Germinal via alias `germ`
+    # Dry-run single-target vprot-germinal
     rc = cli_main(
         [
             "run",
             "--engine",
-            "germ",
+            "vprot-germinal",
             "--target",
             "third_party/germinal/pdbs/pdl1.pdb",
             "--framework",
@@ -249,15 +249,15 @@ def test_hub_germinal_and_germinal_multi_dry_run_and_cli(tmp_path: Path, capsys)
     )
     assert rc == 0
     out = capsys.readouterr().out
-    assert "engine=germinal" in out and "precision=fast" in out
+    assert "engine=vprot-germinal" in out and "precision=fast" in out
     assert not (tmp_path / "out_germ").exists()
 
-    # Dry-run multi-target Germinal-multi via alias `gmulti` with `--exact`
+    # Dry-run multi-target vprot-germinal-multi with `--exact`
     rc2 = cli_main(
         [
             "run",
             "--engine",
-            "gmulti",
+            "vprot-germinal-multi",
             "--targets",
             "third_party/germinal-multi/pdbs/egfr_diii.pdb",
             "third_party/germinal-multi/pdbs/egfr_diii_challenge.pdb",
@@ -273,12 +273,12 @@ def test_hub_germinal_and_germinal_multi_dry_run_and_cli(tmp_path: Path, capsys)
     )
     assert rc2 == 0
     out2 = capsys.readouterr().out
-    assert "engine=germinal-multi" in out2 and "precision=exact" in out2
+    assert "engine=vprot-germinal-multi" in out2 and "precision=exact" in out2
 
-    # Reject germinal-multi with < 2 targets
+    # Reject vprot-germinal-multi with < 2 targets
     with pytest.raises(ValueError, match="at least 2 target PDBs"):
         vprot.run(
-            "germinal-multi",
+            "vprot-germinal-multi",
             out_dir=tmp_path / "bad_multi",
             target="third_party/germinal/pdbs/pdl1.pdb",
             framework="third_party/germinal/pdbs/nb.pdb",

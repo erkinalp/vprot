@@ -22,20 +22,26 @@ from vprot.weights import (
 )
 
 
-def test_select_weights_by_engine_alias_and_optional() -> None:
-    rf = [w.id for w in select_weights(engine="rfab")]
+def test_select_weights_by_engine_and_optional() -> None:
+    rf = [w.id for w in select_weights(engine="vprot-rfantibody")]
     assert rf == ["rfdiffusion_ab", "proteinmpnn", "rf2_ab"]
 
-    bg_req = [w.id for w in select_weights(engine="bg", include_optional=False)]
+    bg_req = [w.id for w in select_weights(engine="vprot-boltzgen", include_optional=False)]
     assert bg_req == ["boltzgen1_diverse", "boltzgen1_ifold"]
-    bg_all = [w.id for w in select_weights(engine="bg", include_optional=True)]
+    bg_all = [w.id for w in select_weights(engine="vprot-boltzgen", include_optional=True)]
     assert "boltzgen1_adherence" in bg_all and "boltzgen_mols" in bg_all
 
-    germ = [w.id for w in select_weights(engine="gmulti")]
+    germ = [w.id for w in select_weights(engine="vprot-germinal-multi")]
     assert germ == ["alphafold2", "abmpnn"]
 
-    bc2 = [w.id for w in select_weights(engine="bc2")]
+    bc2 = [w.id for w in select_weights(engine="vprot-bindcraft2")]
     assert bc2 == ["alphafold2"]
+
+    mpnn = [w.id for w in select_weights(engine="vprot-mpnn", include_optional=True)]
+    assert mpnn == ["proteinmpnn", "boltzgen1_ifold", "abmpnn"]
+
+    with pytest.raises(ValueError, match="Unknown engine"):
+        select_weights(engine="rfab")
 
     with pytest.raises(ValueError, match="Unknown weight artifact"):
         select_weights(artifacts=["nonexistent_model"])
@@ -58,8 +64,8 @@ def test_weights_status_cli_and_dry_run(tmp_path: Path, capsys) -> None:
     assert "MIT (RFantibody code & weights)" in txt_out
     assert "CC BY 4.0 (Google DeepMind AlphaFold 2)" in txt_out
 
-    # Dry-run setup for germinal should plan download for alphafold2 and local/download for abmpnn without writing
-    rc2 = cli_main(["weights", "setup", "--engine", "germinal", "--weights-dir", str(tmp_path), "--dry-run"])
+    # Dry-run setup for vprot-germinal should plan download for alphafold2 and local/download for abmpnn without writing
+    rc2 = cli_main(["weights", "setup", "--engine", "vprot-germinal", "--weights-dir", str(tmp_path), "--dry-run"])
     assert rc2 == 0
     out = capsys.readouterr().out
     assert "alphafold2" in out and "abmpnn" in out
@@ -85,7 +91,7 @@ def test_weights_setup_packs_vendored_abmpnn_without_torch(tmp_path: Path) -> No
     assert actions2[0]["action"] == "skip_ready"
 
     # Status should now report abmpnn ready
-    st = {r["id"]: r for r in weights_status(engine="germinal", weights_dir=tmp_path)}
+    st = {r["id"]: r for r in weights_status(engine="vprot-germinal", weights_dir=tmp_path)}
     assert st["abmpnn"]["ready"] is True
     assert st["alphafold2"]["ready"] is False
 
@@ -107,7 +113,7 @@ def test_safe_tar_and_zip_extraction_and_mocked_alphafold_setup(tmp_path: Path, 
         return dest
 
     with patch("vprot.weights._download_file", side_effect=fake_download):
-        acts = vprot.setup_weights(engine="bindcraft2", weights_dir=wdir, keep_raw=False)
+        acts = vprot.setup_weights(engine="vprot-bindcraft2", weights_dir=wdir, keep_raw=False)
     out = capsys.readouterr().out
     assert "Upstream license: CC BY 4.0 (Google DeepMind AlphaFold 2)" in out
     assert acts[0]["id"] == "alphafold2"

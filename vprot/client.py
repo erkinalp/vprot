@@ -26,7 +26,7 @@ class VProtClient:
     Example:
         >>> with VProtClient("http://127.0.0.1:8000") as client:
         ...     print(client.health()["loaded_models"])
-        ...     res = client.inverse_fold(pdb_path="vhh.pdb", model="mpnn", num_seqs=8)
+        ...     res = client.inverse_fold(pdb_path="vhh.pdb", model="vprot-mpnn", num_seqs=8)
     """
 
     def __init__(
@@ -216,7 +216,7 @@ class VProtClient:
     def inverse_fold(
         self,
         *,
-        model: str = "mpnn",
+        model: str = "vprot-mpnn",
         pdb: str | None = None,
         pdb_path: str | Path | None = None,
         pdbs: list[str | Path] | None = None,
@@ -260,7 +260,7 @@ class VProtClient:
     def fold(
         self,
         *,
-        model: str = "boltz2",
+        model: str = "vprot-boltz2",
         sequences: list[dict[str, Any]] | None = None,
         pdb: str | None = None,
         pdb_path: str | Path | None = None,
@@ -280,7 +280,7 @@ class VProtClient:
     def design(
         self,
         *,
-        engine: str = "rfantibody",
+        engine: str = "vprot-rfantibody",
         **kwargs: Any,
     ) -> dict[str, Any]:
         return self._request_json("POST", "/v1/design", {"engine": engine, **kwargs})
@@ -288,7 +288,7 @@ class VProtClient:
     def design_stream(
         self,
         *,
-        engine: str = "rfantibody",
+        engine: str = "vprot-rfantibody",
         **kwargs: Any,
     ) -> Iterator[dict[str, Any]]:
         return self.stream_post("/v1/design", {"engine": engine, **kwargs})

@@ -2,7 +2,7 @@
 
 This report documents the architecture, strict numerical oracle parity, and GPU performance of **`cudesign.germinal`**, **`cudesign.germinal-multi`**, native CUDA multi-state **`cudesign-mpnn` (`AbMPNN`)**, and the zero-dependency native CUDA Amber99SB relaxer **`cudesign-relax`** (built from `third_party/colabfold-cuda/omm/relax`).
 
-All three pipeline stages run **100% PyRosetta-free** and plug directly into the Unified `cuDesign` Hub (`cudesign run --engine germinal` / `germinal-multi` and `cudesign.run(...)`).
+All three pipeline stages run **100% PyRosetta-free** and plug directly into the Unified `vProt` Hub (`vprot run --engine vprot-germinal` / `vprot-germinal-multi` and `vprot.run(...)`).
 
 ---
 
@@ -94,25 +94,25 @@ Combined CPU + GPU pytest suite (`tests/test_smoke.py`, `tests/test_hub.py`, `te
 ```bash
 # 1. Build native CUDA relaxer and multi-state MPNN
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES="80;89;90;120;121"
-cmake --build build --target cudesign-mpnn cudesign-relax -j
+cmake --build build --target vprot-mpnn vprot-relax -j
 
 # 2. Pack upstream AbMPNN weights (one-time)
-python cudesign/mpnn/pack_weights.py \
+python vprot/design/mpnn/pack_weights.py \
   --ckpt third_party/germinal/colabdesign/colabdesign/mpnn/weights_abmpnn/abmpnn.pkl \
   --out weights/germinal/abmpnn.cudw
 
-# 3. Single-target Germinal (VHH -> PD-L1, PyRosetta-free)
-cudesign run --engine germinal \
+# 3. Single-target vProt-Germinal (VHH -> PD-L1, PyRosetta-free)
+vprot run --engine vprot-germinal \
   --target third_party/germinal/pdbs/pdl1.pdb \
   --framework third_party/germinal/pdbs/nb.pdb \
   --hotspots A56 --preset vhh --num-designs 2 --out-dir out_germinal
 
-# 4. Multi-target Germinal-multi (scFv -> EGFR WT + Mutant, PCGrad + multi-state AbMPNN)
-cudesign run --engine germinal-multi \
+# 4. Multi-target vProt-Germinal-Multi (scFv -> EGFR WT + Mutant, PCGrad + multi-state vprot-abmpnn)
+vprot run --engine vprot-germinal-multi \
   --targets third_party/germinal-multi/pdbs/egfr_diii.pdb third_party/germinal-multi/pdbs/egfr_diii_challenge.pdb \
   --framework third_party/germinal-multi/pdbs/scfv.pdb \
   --hotspots A43,A98,A133 --preset scfv --multi-grad-merge pcgrad --num-designs 2 --out-dir out_gmulti
 
 # 5. Standalone native CUDA Amber99SB relaxation + PyRosetta-free interface scoring
-cudesign relax --pdb complex.pdb --out complex_relaxed.pdb --score --amber-de
+vprot relax --pdb complex.pdb --out complex_relaxed.pdb --score --amber-de
 ```

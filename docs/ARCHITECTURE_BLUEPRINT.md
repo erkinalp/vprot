@@ -65,7 +65,7 @@
    - End-to-end paired `nanobody-anything` benchmark vs upstream PyTorch BoltzGen on RTX PRO 6000 / H200 / A100 / DGX Spark.
 
 ### Phase 3 — Unified `cuDesign` Hub & Differentiable Engines
-- Unified Python & CLI API (`cudesign run --engine boltzgen|rfantibody|bindcraft2 ...`) mirroring ColabDesign's ergonomics.
+- Unified Python & CLI API (`vprot run --engine vprot-boltzgen|vprot-rfantibody|vprot-bindcraft2|vprot-germinal|vprot-germinal-multi ...`) mirroring ColabDesign's ergonomics.
 - Optional differentiable gradient-based antibody/binder hallucination bridging `bindcraft2-cuda` (`af2`/`grad`) and `colabfold-cuda/grad` (`train-boltz2` / `train-of3`).
 - Prebuilt native binary releases (`x86_64` CUDA 12/13 + `aarch64` DGX Spark `sm_121`).
 - **Formal PTX Verification Track (Planned — [Lachesis](https://github.com/builtin-pb/Lachesis)):** Formally verify custom PTX/fused CUDA kernels (`fused_attention_se3_kernel`, `versatile_conv`, and Phase 2 BoltzGen Tensor-Core kernels) for memory safety, data-race freedom, termination, and strict numerical bounds using Lean 4 PTX semantics.

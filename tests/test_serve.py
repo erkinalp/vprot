@@ -107,13 +107,13 @@ class MockWorker:
             return {"ok": True, "L": 20, "plddt": 0.91, "i_pae": 0.14, "best_cycle": 2, "pdb": MINI_PDB}
         if op == "fold":
             return {"ok": True, "model": self.model_name, "iptm": 0.88, "ptm": 0.92, "structure": MINI_PDB}
-        if op == "design" and self.model_name == "rfab":
+        if op == "design" and self.model_name == "vprot-rfantibody":
             return {
                 "ok": True,
                 "num_candidates": 1,
                 "candidates": [{"tag": "design_0_seq_0", "plddt": 0.90, "i_pae": 0.12}],
             }
-        if op == "design" and self.model_name == "boltzgen":
+        if op == "design" and self.model_name == "vprot-boltzgen":
             return {"ok": True, "num_designs": int(payload.get("num_designs", 1)), "designs": [{"design_idx": 0}]}
         return {
             "ok": True,
@@ -136,53 +136,57 @@ def test_length_bucket_assignment_and_pdb_estimation() -> None:
     assert assign_length_bucket(2049) == 2304
     assert estimate_pdb_length(pdb_text=MINI_PDB) == 20
     assert estimate_sequences_length([{"sequence": "ACDE"}, {"sequence": "FGHIJK"}, {"smiles": "CCO"}]) == 42
-    assert resolve_model_name("proteinmpnn") == "mpnn"
-    assert resolve_model_name("RFantibody") == "rfab"
-    assert resolve_model_name("boltz-2") == "boltz2"
+    assert resolve_model_name("vprot-mpnn") == "vprot-mpnn"
+    assert resolve_model_name("VPROT-RFANTIBODY") == "vprot-rfantibody"
+    assert resolve_model_name("vprot-boltz2") == "vprot-boltz2"
+    with pytest.raises(KeyError):
+        resolve_model_name("mpnn")
+    with pytest.raises(KeyError):
+        resolve_model_name("rfantibody")
 
 
 def test_model_pool_vmm_trim_and_lru_eviction() -> None:
     created: dict[str, MockWorker] = {}
 
     def factory(name: str) -> MockWorker:
-        # Give mpnn 200 MiB of reclaimable VMM scratch; budget = 1000 MiB
+        # Give vprot-mpnn 200 MiB of reclaimable VMM scratch; budget = 1000 MiB
         w = MockWorker(
             name,
-            vram_mb={"mpnn": 500.0, "relax": 350.0, "boltzif": 600.0}.get(name, 300.0),
-            trim_mb=200.0 if name == "mpnn" else 0.0,
+            vram_mb={"vprot-mpnn": 500.0, "vprot-relax": 350.0, "vprot-boltzif": 600.0}.get(name, 300.0),
+            trim_mb=200.0 if name == "vprot-mpnn" else 0.0,
         )
         created[name] = w
         return w
 
     async def _run() -> None:
         pool = ModelPool(factory, vram_budget_mb=1000.0, total_vram_mb=2000.0)
-        await pool.load("mpnn")    # 500 MiB
-        await pool.load("relax")   # 850 MiB total
-        assert set(pool.status_snapshot()["loaded_models"]) == {"mpnn", "relax"}
+        await pool.load("vprot-mpnn")    # 500 MiB
+        await pool.load("vprot-relax")   # 850 MiB total
+        assert set(pool.status_snapshot()["loaded_models"]) == {"vprot-mpnn", "vprot-relax"}
         assert pool.evictions == 0
 
-        # Touch mpnn so relax is older (LRU victim)
-        cname, _, gen1 = await pool.acquire("mpnn")
+        # Touch vprot-mpnn so vprot-relax is older (LRU victim)
+        cname, _, gen1 = await pool.acquire("vprot-mpnn")
         await pool.release(cname, gen1)
 
-        # Loading boltzif (750 est) exceeds 1000 -> first trims mpnn VMM (+200 MiB), then evicts LRU (relax), then mpnn!
-        await pool.load("boltzif")
+        # Loading vprot-boltzif (750 est) exceeds 1000 -> first trims vprot-mpnn VMM (+200 MiB), then evicts LRU
+        await pool.load("vprot-boltzif")
         snap = pool.status_snapshot()
-        assert "boltzif" in snap["loaded_models"]
+        assert "vprot-boltzif" in snap["loaded_models"]
         assert snap["vmm_trims"] >= 1
         assert snap["vmm_reclaimed_mb"] == pytest.approx(200.0)
         assert snap["evictions"] >= 1
-        assert created["relax"].stopped_count == 1
+        assert created["vprot-relax"].stopped_count == 1
 
-        # Hold boltzif in-flight and try to load rfab (4600 MiB > 1000 MiB budget) -> VramBudgetError
-        cname2, _, gen2 = await pool.acquire("boltzif")
+        # Hold vprot-boltzif in-flight and try to load vprot-rfantibody (4600 MiB > 1000 MiB budget) -> VramBudgetError
+        cname2, _, gen2 = await pool.acquire("vprot-boltzif")
         try:
             with pytest.raises(VramBudgetError):
-                await pool.load("rfab")
-            cname3, _, gen3 = await pool.acquire("relax")
+                await pool.load("vprot-rfantibody")
+            cname3, _, gen3 = await pool.acquire("vprot-relax")
             try:
                 with pytest.raises(VramBudgetError):
-                    await pool.load("solublempnn")
+                    await pool.load("vprot-solublempnn")
             finally:
                 await pool.release(cname3, gen3)
         finally:
@@ -204,12 +208,12 @@ def test_length_bucketed_batcher_coalescing() -> None:
     async def _run() -> None:
         batcher = LengthBucketedBatcher(executor, batch_wait_ms=25.0, max_batch_size=8)
         tasks = [
-            asyncio.create_task(batcher.submit("mpnn", "design", {"idx": 0}, length=100)),
-            asyncio.create_task(batcher.submit("mpnn", "design", {"idx": 1}, length=115)),
-            asyncio.create_task(batcher.submit("mpnn", "design", {"idx": 2}, length=128)),
-            asyncio.create_task(batcher.submit("mpnn", "design", {"idx": 3}, length=90)),
-            asyncio.create_task(batcher.submit("mpnn", "design", {"idx": 4}, length=300)),
-            asyncio.create_task(batcher.submit("mpnn", "design", {"idx": 5}, length=315)),
+            asyncio.create_task(batcher.submit("vprot-mpnn", "design", {"idx": 0}, length=100)),
+            asyncio.create_task(batcher.submit("vprot-mpnn", "design", {"idx": 1}, length=115)),
+            asyncio.create_task(batcher.submit("vprot-mpnn", "design", {"idx": 2}, length=128)),
+            asyncio.create_task(batcher.submit("vprot-mpnn", "design", {"idx": 3}, length=90)),
+            asyncio.create_task(batcher.submit("vprot-mpnn", "design", {"idx": 4}, length=300)),
+            asyncio.create_task(batcher.submit("vprot-mpnn", "design", {"idx": 5}, length=315)),
         ]
         results = await asyncio.gather(*tasks)
         assert [r["req_idx"] for r in results] == [0, 1, 2, 3, 4, 5]
@@ -220,7 +224,7 @@ def test_length_bucketed_batcher_coalescing() -> None:
         assert stats["batches_dispatched"] == 2
         assert stats["coalesced_requests"] == 6
         assert stats["avg_batch_size"] == pytest.approx(3.0)
-        assert stats["bucket_counts"] == {"mpnn:L128": 4, "mpnn:L320": 2}
+        assert stats["bucket_counts"] == {"vprot-mpnn:L128": 4, "vprot-mpnn:L320": 2}
         await batcher.shutdown()
 
     asyncio.run(_run())
@@ -303,7 +307,7 @@ def test_http_server_and_vprot_client_roundtrip() -> None:
                 total_vram_mb=24000.0,
                 batch_wait_ms=20.0,
                 max_batch_size=8,
-                preload=["mpnn"],
+                preload=["vprot-mpnn"],
             )
             srv = VProtServer(cfg, worker_factory=factory)
             await srv.start()
@@ -328,11 +332,11 @@ def test_http_server_and_vprot_client_roundtrip() -> None:
             # 1. Health, models, OpenAPI, Prometheus metrics
             h = client.health()
             assert h["status"] == "ok"
-            assert "mpnn" in h["loaded_models"]
+            assert "vprot-mpnn" in h["loaded_models"]
 
             m = client.models()
             assert m["object"] == "list"
-            assert any(x["id"] == "mpnn" and x["state"] == "loaded" for x in m["data"])
+            assert any(x["id"] == "vprot-mpnn" and x["state"] == "loaded" for x in m["data"])
 
             with urllib.request.urlopen(f"{base_url}/openapi.json", timeout=5.0) as resp:
                 spec = json.loads(resp.read().decode("utf-8"))
@@ -340,7 +344,7 @@ def test_http_server_and_vprot_client_roundtrip() -> None:
                 assert "/v1/relax" in spec["paths"]
 
             # 2. Explicit load / trim / unload
-            ld = client.load_model("relax")
+            ld = client.load_model("vprot-relax")
             assert ld["ok"] is True and ld["state"] == "loaded"
             tr = client.trim_vmm()
             assert tr["ok"] is True and tr["reclaimed_mb"] >= 32.0
@@ -354,16 +358,16 @@ def test_http_server_and_vprot_client_roundtrip() -> None:
             # 4. Concurrent inverse-fold requests coalesce into design_batch!
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool_ex:
                 futs = [
-                    pool_ex.submit(client.inverse_fold, pdb=MINI_PDB, model="mpnn", num_seqs=2, seed=i)
+                    pool_ex.submit(client.inverse_fold, pdb=MINI_PDB, model="vprot-mpnn", num_seqs=2, seed=i)
                     for i in range(4)
                 ]
                 if_results = [f.result() for f in futs]
             assert all(r["ok"] for r in if_results)
-            assert any(c.get("op") == "design_batch" for c in workers["mpnn"].calls)
+            assert any(c.get("op") == "design_batch" for c in workers["vprot-mpnn"].calls)
 
             # 5. Multistate AbMPNN
             ms = client.inverse_fold(
-                model="abmpnn",
+                model="vprot-abmpnn",
                 pdbs=[MINI_PDB, MINI_PDB],
                 design_positions="1-5",
                 binder_chain="A",
@@ -371,15 +375,15 @@ def test_http_server_and_vprot_client_roundtrip() -> None:
             )
             assert ms["ok"] is True and ms["num_states"] == 2
 
-            # 6. Fold endpoints (rf2 + boltz2)
-            rf2_res = client.fold(model="rf2", pdb=MINI_PDB, recycles=3)
+            # 6. Fold endpoints (vprot-rf2 + vprot-boltz2)
+            rf2_res = client.fold(model="vprot-rf2", pdb=MINI_PDB, recycles=3)
             assert rf2_res["ok"] is True and rf2_res["plddt"] == pytest.approx(0.91)
-            b2_res = client.fold(model="boltz2", sequences=[{"id": "A", "sequence": "ACDEFGHIK"}])
+            b2_res = client.fold(model="vprot-boltz2", sequences=[{"id": "A", "sequence": "ACDEFGHIK"}])
             assert b2_res["ok"] is True and b2_res["iptm"] == pytest.approx(0.88)
 
-            # 7. Design endpoints (rfantibody + boltzgen) + SSE streaming!
+            # 7. Design endpoints (vprot-rfantibody + vprot-boltzgen) + SSE streaming!
             des = client.design(
-                engine="rfantibody",
+                engine="vprot-rfantibody",
                 target="t.pdb",
                 framework="f.pdb",
                 design_loops="H3:8",
@@ -388,7 +392,7 @@ def test_http_server_and_vprot_client_roundtrip() -> None:
 
             sse_events = list(
                 client.design_stream(
-                    engine="boltzgen",
+                    engine="vprot-boltzgen",
                     fixture_dir="/tmp/fake_fix",
                     M=64,
                     N=16,
@@ -409,7 +413,7 @@ def test_http_server_and_vprot_client_roundtrip() -> None:
             assert ei2.value.status == 404
 
             # 9. Unload & Prometheus metrics
-            ul = client.unload_model("relax")
+            ul = client.unload_model("vprot-relax")
             assert ul["ok"] is True and ul["was_loaded"] is True
             metrics = client.metrics_text()
             assert "vprot_requests_total" in metrics
@@ -556,15 +560,15 @@ def test_model_pool_release_not_blocked_by_slow_load() -> None:
 
     class SlowStartWorker(MockWorker):
         async def start(self) -> dict[str, Any]:
-            if self.model_name == "boltzif":
+            if self.model_name == "vprot-boltzif":
                 started_slow.set()
                 await finish_slow.wait()
             return await super().start()
 
     async def _run() -> None:
         pool = ModelPool(lambda n: SlowStartWorker(n, vram_mb=300.0), vram_budget_mb=2000.0, total_vram_mb=4000.0)
-        c1, _, g1 = await pool.acquire("mpnn")
-        load_task = asyncio.create_task(pool.load("boltzif"))
+        c1, _, g1 = await pool.acquire("vprot-mpnn")
+        load_task = asyncio.create_task(pool.load("vprot-boltzif"))
         await started_slow.wait()
         # release() MUST complete immediately even while boltzif.start() is awaiting!
         await asyncio.wait_for(pool.release(c1, g1), timeout=0.5)

@@ -32,16 +32,16 @@ On **Apple Silicon (macOS Metal)**, `csrc/metal/common/metal_ctx.hpp` provides z
 
 All native CUDA and Apple Silicon Metal engines share a zero-dependency, newline-delimited JSON-over-stdio resident daemon protocol (sub-millisecond IPC, bounded 64 MiB line reader, recursion-depth-limited RFC-8259 JSON parser, automatic EOF cleanup):
 
-| Resident Model | Native Command | Resident Ops |
+| Resident Model ID | Native Command | Resident Ops |
 |---|---|---|
-| `relax` | `vprot-relax --serve` | `relax` (inline PDB or path, Amber99SB GPU) |
-| `mpnn` / `solublempnn` / `abmpnn` | `vprot-mpnn serve --weights <cudw>` | `design`, `design_batch`, `multistate` |
-| `boltzif` | `vprot-boltzif serve --weights <cudw>` | `ifold` (all-atom protein/ligand/NA) |
-| `rf2` | `vprot-rfab serve --rf2-weights <cudw>` | `rf2` (antibody-antigen complex folding) |
-| `rfab` | `vprot-rfab serve --rfdiff-weights ... --mpnn-weights ... --rf2-weights ...` | `design` (3-stage `AbPose→RFdiff→MPNN→RF2`), `rf2` |
-| `boltzgen` | `vprot-boltzgen serve --weights <bg.cudw> [--if-weights <if.cudw>]` | `design` (batched EDM + resident BoltzIF) |
-| `boltz2` | `cf-af3 --model=boltz2 --serve=<dir>` | `fold` (via `Boltz2RefoldServer`) |
-| `af2` | `cf-af2 --multi --serve=<dir>` (CUDA) / Metal `_core` (macOS) | `fold` (via `vprot.design.bindcraft2`) |
+| `vprot-relax` | `vprot-relax --serve` | `relax` (inline PDB or path, Amber99SB GPU) |
+| `vprot-mpnn` / `vprot-solublempnn` / `vprot-abmpnn` | `vprot-mpnn serve --weights <cudw>` | `design`, `design_batch`, `multistate` |
+| `vprot-boltzif` | `vprot-boltzif serve --weights <cudw>` | `ifold` (all-atom protein/ligand/NA) |
+| `vprot-rf2` | `vprot-rfab serve --rf2-weights <cudw>` | `rf2` (antibody-antigen complex folding) |
+| `vprot-rfantibody` | `vprot-rfab serve --rfdiff-weights ... --mpnn-weights ... --rf2-weights ...` | `design` (3-stage `AbPose→RFdiff→MPNN→RF2`), `rf2` |
+| `vprot-boltzgen` | `vprot-boltzgen serve --weights <bg.cudw> [--if-weights <if.cudw>]` | `design` (batched EDM + resident BoltzIF) |
+| `vprot-boltz2` | `cf-af3 --model=boltz2 --serve=<dir>` | `fold` (via `Boltz2RefoldServer`) |
+| `vprot-af2` | `cf-af2 --multi --serve=<dir>` (CUDA) / Metal `_core` (macOS) | `fold` (via `vprot.design.bindcraft2`) |
 
 Every native stdio daemon also supports control ops: `ping` (VRAM, VMM mapped MiB, graph hit/miss stats), `trim` (reclaims VMM physical pages), and `quit`.
 
@@ -64,10 +64,10 @@ Every native stdio daemon also supports control ops: `ping` (VRAM, VMM mapped Mi
 Zero third-party web framework dependencies (pure Python 3.12 `asyncio` HTTP/1.1 + Server-Sent Events):
 
 ```bash
-# Launch persistent server with MPNN & Amber99SB relax preloaded in VRAM
+# Launch persistent server with vprot-mpnn & vprot-relax preloaded in VRAM
 vprot serve --host 127.0.0.1 --port 8000 \
   --gpu-memory-utilization 0.85 \
-  --preload mpnn,relax \
+  --preload vprot-mpnn,vprot-relax \
   --batch-wait-ms 15 --max-batch-size 16
 
 # Hardened multi-user deployment with Bearer token auth & filesystem containment
@@ -87,9 +87,9 @@ vprot serve --host 0.0.0.0 --port 8000 \
 | `POST /v1/models/{model}/unload` | Unload a resident model and release GPU VRAM |
 | `POST /v1/models/trim` | Reclaim VMM physical scratch pages across all idle daemons |
 | `POST /v1/relax` | Native CUDA Amber99SB relaxation + optional PyRosetta-free interface scoring (`score: true`) |
-| `POST /v1/inverse-fold` | Single-state, coalesced-batch, or multi-state (`pdbs`) MPNN / SolubleMPNN / AbMPNN / BoltzIF |
-| `POST /v1/fold` | Structure prediction via resident `rf2`, `boltz2`, or `af2` |
-| `POST /v1/design` | Binder design via resident `rfantibody` / `boltzgen` or hub (`bindcraft2`, `germinal`, `germinal-multi`) |
+| `POST /v1/inverse-fold` | Single-state, coalesced-batch, or multi-state (`pdbs`) `vprot-mpnn` / `vprot-solublempnn` / `vprot-abmpnn` / `vprot-boltzif` |
+| `POST /v1/fold` | Structure prediction via resident `vprot-rf2`, `vprot-boltz2`, or `vprot-af2` |
+| `POST /v1/design` | Binder design via resident `vprot-rfantibody` / `vprot-boltzgen` or hub (`vprot-bindcraft2`, `vprot-germinal`, `vprot-germinal-multi`) |
 | `GET /metrics` | Prometheus text metrics |
 | `GET /openapi.json` | OpenAPI 3.1 schema |
 
@@ -102,14 +102,14 @@ from vprot import VProtClient
 
 with VProtClient("http://127.0.0.1:8000") as client:
     # ~15-30 ms warm inverse folding (zero cold start)
-    res = client.inverse_fold(pdb_path="vhh.pdb", model="mpnn", num_seqs=8, temp=0.1)
+    res = client.inverse_fold(pdb_path="vhh.pdb", model="vprot-mpnn", num_seqs=8, temp=0.1)
 
     # Warm GPU Amber99SB relaxation + PyRosetta-free biophysics
     rel = client.relax(pdb_path="complex.pdb", score=True)
 
-    # Streaming RFantibody design over SSE
+    # Streaming vprot-rfantibody design over SSE
     for event in client.design_stream(
-        engine="rfantibody",
+        engine="vprot-rfantibody",
         target="rsv_site3.pdb",
         framework="h-NbBCII10.pdb",
         design_loops="H1:7,H2:6,H3:10-14",

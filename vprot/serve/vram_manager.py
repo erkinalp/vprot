@@ -41,84 +41,84 @@ class ModelSpec:
 
 
 DEFAULT_MODEL_SPECS: dict[str, ModelSpec] = {
-    "relax": ModelSpec(
-        name="relax",
+    "vprot-relax": ModelSpec(
+        name="vprot-relax",
         family="relax",
         estimated_vram_mb=320.0,
-        description="Native CUDA Amber99SB GPU relaxation (vprot-relax --serve)",
-        aliases=("amber", "omm-relax"),
+        description="vProt native Amber99SB GPU relaxation (vprot-relax --serve)",
+        aliases=(),
         supports_batch_coalescing=False,
     ),
-    "mpnn": ModelSpec(
-        name="mpnn",
+    "vprot-mpnn": ModelSpec(
+        name="vprot-mpnn",
         family="inverse-fold",
         estimated_vram_mb=350.0,
-        description="Native CUDA ProteinMPNN inverse folding (vprot-mpnn serve)",
-        aliases=("proteinmpnn",),
+        description="vProt native ProteinMPNN inverse folding (vprot-mpnn serve)",
+        aliases=(),
         supports_batch_coalescing=True,
     ),
-    "solublempnn": ModelSpec(
-        name="solublempnn",
+    "vprot-solublempnn": ModelSpec(
+        name="vprot-solublempnn",
         family="inverse-fold",
         estimated_vram_mb=350.0,
-        description="Native CUDA SolubleMPNN inverse folding (vprot-mpnn serve)",
-        aliases=("soluble",),
+        description="vProt native SolubleMPNN inverse folding (vprot-mpnn serve)",
+        aliases=(),
         supports_batch_coalescing=True,
     ),
-    "abmpnn": ModelSpec(
-        name="abmpnn",
+    "vprot-abmpnn": ModelSpec(
+        name="vprot-abmpnn",
         family="inverse-fold",
         estimated_vram_mb=350.0,
-        description="Native CUDA AbMPNN single/multi-state antibody inverse folding",
-        aliases=("ab-mpnn",),
+        description="vProt native AbMPNN single/multi-state antibody inverse folding",
+        aliases=(),
         supports_batch_coalescing=True,
     ),
-    "boltzif": ModelSpec(
-        name="boltzif",
+    "vprot-boltzif": ModelSpec(
+        name="vprot-boltzif",
         family="inverse-fold",
         estimated_vram_mb=750.0,
-        description="Native CUDA BoltzIF all-atom inverse folding (vprot-boltzif serve)",
-        aliases=("boltz-if", "ifold"),
+        description="vProt native BoltzIF all-atom inverse folding (vprot-boltzif serve)",
+        aliases=(),
         supports_batch_coalescing=False,
     ),
-    "rf2": ModelSpec(
-        name="rf2",
+    "vprot-rf2": ModelSpec(
+        name="vprot-rf2",
         family="fold",
         estimated_vram_mb=2200.0,
-        description="Zero-DGL native CUDA RF2_Ab antibody structure prediction",
-        aliases=("rf2_ab", "rf2-ab"),
+        description="vProt zero-DGL native RF2_Ab antibody structure prediction",
+        aliases=(),
         supports_batch_coalescing=False,
     ),
-    "rfab": ModelSpec(
-        name="rfab",
+    "vprot-rfantibody": ModelSpec(
+        name="vprot-rfantibody",
         family="design",
         estimated_vram_mb=4600.0,
-        description="Resident 3-stage RFantibody (RFdiffusion_Ab + ProteinMPNN + RF2_Ab)",
-        aliases=("rfantibody",),
+        description="vProt resident 3-stage RFantibody (RFdiffusion_Ab + ProteinMPNN + RF2_Ab)",
+        aliases=(),
         supports_batch_coalescing=False,
     ),
-    "boltzgen": ModelSpec(
-        name="boltzgen",
+    "vprot-boltzgen": ModelSpec(
+        name="vprot-boltzgen",
         family="design",
         estimated_vram_mb=4200.0,
-        description="Resident BoltzGen-1 all-atom Pairformer + batched EDM + BoltzIF",
-        aliases=("bg", "boltzgen-1"),
+        description="vProt resident BoltzGen-1 all-atom Pairformer + batched EDM + BoltzIF",
+        aliases=(),
         supports_batch_coalescing=False,
     ),
-    "boltz2": ModelSpec(
-        name="boltz2",
+    "vprot-boltz2": ModelSpec(
+        name="vprot-boltz2",
         family="fold",
         estimated_vram_mb=3600.0,
-        description="Resident Boltz-2 structure prediction (cf-af3 --model=boltz2 --serve)",
-        aliases=("boltz-2",),
+        description="vProt resident Boltz-2 structure prediction (cf-af3 --model=boltz2 --serve)",
+        aliases=(),
         supports_batch_coalescing=False,
     ),
-    "af2": ModelSpec(
-        name="af2",
+    "vprot-af2": ModelSpec(
+        name="vprot-af2",
         family="fold",
         estimated_vram_mb=2600.0,
-        description="Resident AlphaFold2 structure prediction (cf-af2 --multi --serve)",
-        aliases=("alphafold2", "cf-af2"),
+        description="vProt resident AlphaFold2 structure prediction (cf-af2 --multi --serve)",
+        aliases=(),
         supports_batch_coalescing=False,
     ),
 }

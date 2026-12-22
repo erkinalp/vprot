@@ -136,10 +136,10 @@ def _build_openapi_spec() -> dict[str, Any]:
             "/v1/models/{model}/load": {"post": {"summary": "Preload a resident GPU model daemon"}},
             "/v1/models/{model}/unload": {"post": {"summary": "Unload a resident GPU model daemon"}},
             "/v1/models/trim": {"post": {"summary": "Trim VMM physical scratch pages across idle daemons"}},
-            "/v1/relax": {"post": {"summary": "Native CUDA Amber99SB GPU relaxation + optional interface scoring"}},
-            "/v1/inverse-fold": {"post": {"summary": "ProteinMPNN / SolubleMPNN / AbMPNN / BoltzIF inverse folding"}},
-            "/v1/fold": {"post": {"summary": "Structure prediction via resident RF2_Ab, Boltz-2, or AlphaFold2"}},
-            "/v1/design": {"post": {"summary": "Binder design via RFantibody, BoltzGen, BindCraft2, Germinal, or Germinal-multi"}},
+            "/v1/relax": {"post": {"summary": "vprot-relax native Amber99SB GPU relaxation + optional interface scoring"}},
+            "/v1/inverse-fold": {"post": {"summary": "vprot-mpnn / vprot-solublempnn / vprot-abmpnn / vprot-boltzif inverse folding"}},
+            "/v1/fold": {"post": {"summary": "Structure prediction via resident vprot-rf2, vprot-boltz2, or vprot-af2"}},
+            "/v1/design": {"post": {"summary": "Binder design via vprot-rfantibody, vprot-boltzgen, vprot-bindcraft2, vprot-germinal, or vprot-germinal-multi"}},
         },
     }
 
@@ -280,7 +280,7 @@ class VProtServer:
         """Dispatch a coalesced `(model, op, L_bucket)` batch onto a resident GPU daemon."""
         canonical, worker, gen = await self.pool.acquire(model_name)
         try:
-            if len(payloads) > 1 and canonical in ("mpnn", "solublempnn", "abmpnn") and op == "design":
+            if len(payloads) > 1 and canonical in ("vprot-mpnn", "vprot-solublempnn", "vprot-abmpnn") and op == "design":
                 batch_req = {"op": "design_batch", "items": payloads}
                 resp = await worker.call(batch_req, timeout_s=self.config.request_timeout_s)
                 results = resp.get("results")
@@ -348,7 +348,7 @@ class VProtServer:
                 req["pdb_path"] = str(pdb_path)
             if out_path and n_relax == 1:
                 req["out_path"] = str(out_path)
-            resp = await self.batcher.submit("relax", "relax", req, length=length, coalesce=False)
+            resp = await self.batcher.submit("vprot-relax", "relax", req, length=length, coalesce=False)
             if best_resp is None or float(resp.get("final_energy", 1e30)) < float(best_resp.get("final_energy", 1e30)):
                 best_resp = resp
 
@@ -398,21 +398,21 @@ class VProtServer:
         return best_resp
 
     async def handle_inverse_fold(self, body: dict[str, Any]) -> dict[str, Any]:
-        model_raw = str(body.get("model", "mpnn"))
+        model_raw = str(body.get("model", "vprot-mpnn"))
         canonical = resolve_model_name(model_raw)
-        if canonical not in ("mpnn", "solublempnn", "abmpnn", "boltzif"):
+        if canonical not in ("vprot-mpnn", "vprot-solublempnn", "vprot-abmpnn", "vprot-boltzif"):
             raise ValueError(f"Unsupported inverse-fold model: {model_raw!r}")
 
         num_seqs = int(body.get("num_seqs", body.get("B", 1)))
         if num_seqs < 1 or num_seqs > 512:
             raise ValueError("num_seqs must be in [1, 512]")
 
-        if canonical == "boltzif":
+        if canonical == "vprot-boltzif":
             fixture_dir = body.get("fixture_dir")
             M = int(body.get("M", 0))
             N = int(body.get("N", 0))
             if not fixture_dir or M <= 0 or N <= 0:
-                raise ValueError("boltzif inverse-fold requires fixture_dir, M > 0, and N > 0")
+                raise ValueError("vprot-boltzif inverse-fold requires fixture_dir, M > 0, and N > 0")
             fixture_dir = self._validate_read_path(fixture_dir, "fixture_dir")
             req = {
                 "op": "ifold",
@@ -424,7 +424,7 @@ class VProtServer:
                 "greedy": bool(body.get("greedy", False)),
                 "seed": int(body.get("seed", 42)),
             }
-            return await self.batcher.submit("boltzif", "ifold", req, length=N, coalesce=False)
+            return await self.batcher.submit("vprot-boltzif", "ifold", req, length=N, coalesce=False)
 
         if body.get("pdbs"):
             pdbs = body["pdbs"]
@@ -483,13 +483,13 @@ class VProtServer:
         return await self.batcher.submit(canonical, "design", req, length=length, coalesce=True)
 
     async def handle_fold(self, body: dict[str, Any]) -> dict[str, Any]:
-        model_raw = str(body.get("model", "boltz2"))
+        model_raw = str(body.get("model", "vprot-boltz2"))
         canonical = resolve_model_name(model_raw)
-        if canonical == "rf2":
+        if canonical == "vprot-rf2":
             pdb_text = body.get("pdb")
             pdb_path = body.get("pdb_path")
             if not pdb_text and not pdb_path:
-                raise ValueError("RF2_Ab fold requires 'pdb' or 'pdb_path' (HLT antibody-antigen complex)")
+                raise ValueError("vprot-rf2 fold requires 'pdb' or 'pdb_path' (HLT antibody-antigen complex)")
             if pdb_path:
                 pdb_path = self._validate_read_path(pdb_path, "pdb_path")
             out_pdb = body.get("out_pdb")
@@ -512,9 +512,9 @@ class VProtServer:
                 req["pdb_path"] = str(pdb_path)
             if out_pdb:
                 req["out_pdb"] = out_pdb
-            return await self.batcher.submit("rf2", "rf2", req, length=length, coalesce=False)
+            return await self.batcher.submit("vprot-rf2", "rf2", req, length=length, coalesce=False)
 
-        if canonical in ("boltz2", "af2"):
+        if canonical in ("vprot-boltz2", "vprot-af2"):
             seqs = body.get("sequences") or body.get("chains")
             if not seqs or not isinstance(seqs, list):
                 raise ValueError(f"POST /v1/fold with model='{canonical}' requires a non-empty 'sequences' list")
@@ -540,16 +540,18 @@ class VProtServer:
                 req["checkpoint"] = str(body["checkpoint"])
             return await self.batcher.submit(canonical, "fold", req, length=length, coalesce=False)
 
-        raise ValueError(f"Model {model_raw!r} does not support /v1/fold (use rf2, boltz2, or af2)")
+        raise ValueError(
+            f"Model {model_raw!r} does not support /v1/fold (use vprot-rf2, vprot-boltz2, or vprot-af2)"
+        )
 
     async def handle_design(self, body: dict[str, Any]) -> dict[str, Any]:
-        engine_raw = str(body.get("engine", body.get("model", "rfantibody"))).strip().lower()
-        if engine_raw in ("rfantibody", "rfab"):
+        engine_raw = str(body.get("engine", body.get("model", "vprot-rfantibody"))).strip().lower()
+        if engine_raw == "vprot-rfantibody":
             target = body.get("target")
             framework = body.get("framework")
             design_loops = body.get("design_loops")
             if not target or not framework or not design_loops:
-                raise ValueError("RFantibody design requires 'target', 'framework', and 'design_loops'")
+                raise ValueError("vprot-rfantibody design requires 'target', 'framework', and 'design_loops'")
             target = self._validate_read_path(target, "target")
             framework = self._validate_read_path(framework, "framework")
             out_quiver = body.get("out_quiver", "")
@@ -565,7 +567,7 @@ class VProtServer:
             if not (1 <= seqs_per_design <= 64):
                 raise ValueError("seqs_per_design must be in [1, 64]")
             if not (15 <= steps <= 200):
-                raise ValueError("RFantibody steps must be in [15, 200]")
+                raise ValueError("vprot-rfantibody steps must be in [15, 200]")
             if not (0 <= recycles <= 50):
                 raise ValueError("recycles must be in [0, 50]")
 
@@ -588,9 +590,9 @@ class VProtServer:
                 "seed": int(body.get("seed", 42)),
                 "use_cuda_graph": bool(body.get("use_cuda_graph", True)),
             }
-            return await self.batcher.submit("rfab", "design", req, length=l_t + l_f, coalesce=False)
+            return await self.batcher.submit("vprot-rfantibody", "design", req, length=l_t + l_f, coalesce=False)
 
-        if engine_raw in ("boltzgen", "bg", "boltzgen-1") and body.get("fixture_dir"):
+        if engine_raw == "vprot-boltzgen" and body.get("fixture_dir"):
             fixture_dir = self._validate_read_path(body["fixture_dir"], "fixture_dir")
             out_dir = body.get("out_dir", "")
             if out_dir:
@@ -598,7 +600,7 @@ class VProtServer:
             N = int(body.get("N", 0))
             M = int(body.get("M", 0))
             if M <= 0 or N <= 0:
-                raise ValueError("Resident BoltzGen design requires M > 0 and N > 0 alongside fixture_dir")
+                raise ValueError("Resident vprot-boltzgen design requires M > 0 and N > 0 alongside fixture_dir")
             num_designs = int(body.get("num_designs", 1))
             batch_size = int(body.get("batch_size", min(max(1, num_designs), 4)))
             steps = int(body.get("steps", 50))
@@ -631,7 +633,7 @@ class VProtServer:
                 "seed": int(body.get("seed", 42)),
                 "use_cuda_graph": bool(body.get("use_cuda_graph", True)),
             }
-            return await self.batcher.submit("boltzgen", "design", req, length=N, coalesce=False)
+            return await self.batcher.submit("vprot-boltzgen", "design", req, length=N, coalesce=False)
 
         # Fallback to unified hub runner with strict kwargs allowlist (no CLI flag/weight injection!)
         from vprot.hub import normalize_engine_name, run as hub_run

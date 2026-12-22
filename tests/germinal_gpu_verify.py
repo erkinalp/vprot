@@ -123,7 +123,7 @@ def test_e2e_germinal_single_target() -> None:
     nb = ROOT / "third_party/germinal/pdbs/nb.pdb"
     with tempfile.TemporaryDirectory(prefix="cudesign_germ_e2e_") as tmp:
         res = vprot.run(
-            "germinal",
+            "vprot-germinal",
             out_dir=Path(tmp) / "out_germ",
             target=pdl1,
             framework=nb,
@@ -169,7 +169,7 @@ def test_e2e_germinal_multi_egfr() -> None:
     scfv = ROOT / "third_party/germinal-multi/pdbs/scfv.pdb"
     with tempfile.TemporaryDirectory(prefix="cudesign_gmulti_e2e_") as tmp:
         res = vprot.run(
-            "germinal-multi",
+            "vprot-germinal-multi",
             out_dir=Path(tmp) / "out_gmulti",
             targets=[egfr_wt, egfr_mut],
             framework=scfv,

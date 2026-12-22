@@ -16,15 +16,15 @@ from vprot.runtime import detect_gpus
 
 def _build_run_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="cudesign run",
-        description="Unified cuDesign hub: run RFantibody, BoltzGen, BindCraft2, Germinal, or Germinal-multi from one CLI or JSON/YAML config.",
+        prog="vprot run",
+        description="Unified vProt hub: run vprot-rfantibody, vprot-boltzgen, vprot-bindcraft2, vprot-germinal, or vprot-germinal-multi from one CLI or JSON/YAML config.",
     )
     ap.add_argument(
         "--engine",
         "-e",
         type=str,
         default=None,
-        help="Design engine: rfantibody (rfab), boltzgen (bg), bindcraft2 (bc2), germinal (germ), or germinal-multi (gmulti).",
+        help="Design engine: vprot-rfantibody, vprot-boltzgen, vprot-bindcraft2, vprot-germinal, or vprot-germinal-multi.",
     )
     ap.add_argument(
         "--config",
@@ -49,8 +49,8 @@ def _build_run_parser() -> argparse.ArgumentParser:
     ap.add_argument("--temp", type=float, default=None, help="Inverse-folding sampling temperature")
     ap.add_argument("--seed", type=int, default=None, help="Random seed")
 
-    # RFantibody options
-    rfab_grp = ap.add_argument_group("RFantibody options (--engine rfantibody|rfab)")
+    # vProt-RFantibody options
+    rfab_grp = ap.add_argument_group("vProt-RFantibody options (--engine vprot-rfantibody)")
     rfab_grp.add_argument("--target", type=Path, default=None, help="Target antigen PDB")
     rfab_grp.add_argument("--framework", type=Path, default=None, help="Antibody/nanobody HLT framework PDB")
     rfab_grp.add_argument("--design-loops", type=str, default=None, help="CDR loop lengths (e.g. 'H1:7,H2:6,H3:5-13')")
@@ -65,8 +65,8 @@ def _build_run_parser() -> argparse.ArgumentParser:
     rfab_grp.add_argument("--template-pdb", type=Path, default=None, help="Legacy HLT template PDB")
     rfab_grp.add_argument("--L", type=int, default=None, help="Legacy sequence length")
 
-    # BoltzGen options
-    bg_grp = ap.add_argument_group("BoltzGen options (--engine boltzgen|bg)")
+    # vProt-BoltzGen options
+    bg_grp = ap.add_argument_group("vProt-BoltzGen options (--engine vprot-boltzgen)")
     bg_grp.add_argument("--fixture", type=Path, default=None, help="Pre-featurized BoltzGen fixture directory")
     bg_grp.add_argument("--yaml", dest="yaml_path", type=Path, default=None, help="BoltzGen design YAML")
     bg_grp.add_argument("--mols-dir", type=Path, default=None, help="BoltzGen mols directory (when using --yaml)")
@@ -81,12 +81,12 @@ def _build_run_parser() -> argparse.ArgumentParser:
     bg_grp.add_argument("--boltz2-weights", type=Path, default=None, help="Boltz-2 weights directory for cf-af3")
     bg_grp.add_argument("--refold-seeds", type=int, nargs="+", default=None, help="Seeds for Boltz-2 refolding")
 
-    # BindCraft2 options
-    bc2_grp = ap.add_argument_group("BindCraft2 options (--engine bindcraft2|bc2)")
+    # vProt-BindCraft2 options
+    bc2_grp = ap.add_argument_group("vProt-BindCraft2 options (--engine vprot-bindcraft2)")
     bc2_grp.add_argument("--settings", type=Path, default=None, help="BindCraft2 campaign settings JSON")
 
-    # Germinal & Germinal-multi options
-    germ_grp = ap.add_argument_group("Germinal & Germinal-multi options (--engine germinal|germinal-multi)")
+    # vProt-Germinal & vProt-Germinal-Multi options
+    germ_grp = ap.add_argument_group("vProt-Germinal & vProt-Germinal-Multi options (--engine vprot-germinal|vprot-germinal-multi)")
     germ_grp.add_argument("--targets", type=Path, nargs="+", default=None, help="Two or more target PDBs for germinal-multi")
     germ_grp.add_argument("--preset", type=str, choices=["vhh", "scfv"], default=None, help="Antibody preset (vhh or scfv)")
     germ_grp.add_argument("--target-chain", type=str, default=None, help="Target chain ID(s), default 'A'")
@@ -130,7 +130,10 @@ def _run_hub_cli(argv: list[str]) -> int:
 
     engine = args.engine or cfg.pop("engine", None)
     if not engine:
-        ap.error("Provide --engine (rfantibody, boltzgen, bindcraft2, germinal, germinal-multi) or set 'engine' in --config.")
+        ap.error(
+            "Provide --engine (vprot-rfantibody, vprot-boltzgen, vprot-bindcraft2, vprot-germinal, vprot-germinal-multi) "
+            "or set 'engine' in --config."
+        )
     canonical_engine = normalize_engine_name(str(engine))
 
     out_dir = args.out_dir or cfg.pop("out_dir", None)
@@ -238,14 +241,14 @@ def _run_hub_cli(argv: list[str]) -> int:
         return 1
 
     if res.dry_run:
-        print(f"[cudesign run --dry-run] engine={res.engine} precision={res.precision} out_dir={res.out_dir}")
+        print(f"[vprot run --dry-run] engine={res.engine} precision={res.precision} out_dir={res.out_dir}")
         print(f"  command: {format_command(res.command)}")
         if res.metadata.get("env"):
             print(f"  env:     {json.dumps(res.metadata['env'])}")
         print(f"  outputs: {json.dumps(res.artifacts)}")
     else:
         print(
-            f"[cudesign run] engine={res.engine} precision={res.precision} "
+            f"[vprot run] engine={res.engine} precision={res.precision} "
             f"candidates={len(res.candidates)} elapsed={res.elapsed_sec:.2f}s "
             f"summary={res.out_dir / 'vprot_run.json'}"
         )
@@ -266,7 +269,7 @@ def _run_engines_cli(argv: list[str]) -> int:
         print(json.dumps(engines, indent=2))
         return 0
 
-    print(f"cuDesign {__version__} — Registered Engines:")
+    print(f"vProt {__version__} — Registered Engines:")
     for name, info in engines.items():
         status = "READY" if info.get("ready") else "NOT BUILT"
         aliases = f" ({', '.join(info['aliases'])})" if info.get("aliases") else ""
@@ -367,7 +370,7 @@ def _run_serve_cli(argv: list[str]) -> int:
         "--preload",
         type=str,
         default="",
-        help="Comma-separated models to preload into VRAM on startup (e.g. 'mpnn,relax')",
+        help="Comma-separated models to preload into VRAM on startup (e.g. 'vprot-mpnn,vprot-relax')",
     )
     ap.add_argument("--weights-dir", type=Path, default=None, help="Root weights directory for automatic discovery")
     ap.add_argument("--work-root", type=Path, default=None, help="Scratch directory for server temp/design artifacts")
@@ -508,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("info", help="Print detected GPUs and available native CUDA binaries")
     p_serve = sub.add_parser("serve", help="Start resident multi-model GPU serving daemon (REST + SSE)")
     p_serve.add_argument("extra", nargs=argparse.REMAINDER)
-    p_run = sub.add_parser("run", help="Unified design entrypoint (--engine rfantibody|boltzgen|bindcraft2|germinal|germinal-multi or --config)")
+    p_run = sub.add_parser("run", help="Unified design entrypoint (--engine vprot-rfantibody|vprot-boltzgen|vprot-bindcraft2|vprot-germinal|vprot-germinal-multi or --config)")
     p_run.add_argument("extra", nargs=argparse.REMAINDER)
     p_eng = sub.add_parser("engines", help="List registered design engines and readiness")
     p_eng.add_argument("extra", nargs=argparse.REMAINDER)
