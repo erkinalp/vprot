@@ -28,7 +28,7 @@ using namespace af2m;
 
 namespace {
 
-constexpr int kFlushIntervalBlocks = 4;  // Prevent macOS GPU watchdog timeouts on long trajectories
+constexpr int kFlushIntervalBlocks = 12;  // Keep command buffers <1s while minimizing sync stalls
 
 struct DeviceResidueTables {
   bool ready = false;
@@ -650,7 +650,7 @@ ffi::Error bc2_forward_impl(
     ffi::BufferR2<ffi::F32> template_1d_mask,
     int32_t model_id,
     int32_t num_recycle,
-    bool /*use_bf16*/,
+    bool use_bf16,
     bool mask_template_interchain,
     ffi::ResultBufferR3<ffi::F32> out_atom37,
     ffi::ResultBufferR2<ffi::F32> out_atom37_mask,
@@ -666,6 +666,7 @@ ffi::Error bc2_forward_impl(
   if (!pool.impl()->tables.ready) {
     return ffi::Error(ffi::ErrorCode::kFailedPrecondition, "Residue geometry tables not initialized");
   }
+  FastF16Scope f16_scope(use_bf16 ? ckpt : nullptr);
 
   const int L = (int)target_feat.dimensions()[0];
   const int N = (int)msa_feat.dimensions()[0];
@@ -858,6 +859,9 @@ ffi::Error bc2_design_fwd_common_locked(
   if (!pool.impl()->tables.ready) {
     return ffi::Error(ffi::ErrorCode::kFailedPrecondition, "Residue geometry tables not initialized");
   }
+  // Keep differentiable design forward/remat/backward in strict FP32 on Metal:
+  // Apple Silicon MPS lacks native BF16 GEMM, and mixing FP16 forward tape with FP32
+  // remat backward degrades 48-block Evoformer gradient cosine with no wall-time gain.
 
   const int Teff = ckpt->meta.has_templates ? T : 0;
   const int RFeff = ckpt->meta.has_templates ? RF : 1;

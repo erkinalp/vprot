@@ -382,6 +382,17 @@ struct ResidentCheckpoint {
   Heads heads;
   MetalBuffer weight_slab;
   MetalBuffer packed_slab;
+  MetalBuffer weight_slab_f16;
+  MetalBuffer packed_slab_f16;
+};
+
+// Scoped opt-in FP16 fast-forward GEMM guard (active when use_bf16=true; strict FP32 when false)
+struct FastF16Scope {
+  const ResidentCheckpoint* prev;
+  explicit FastF16Scope(const ResidentCheckpoint* ckpt);
+  ~FastF16Scope();
+  FastF16Scope(const FastF16Scope&) = delete;
+  FastF16Scope& operator=(const FastF16Scope&) = delete;
 };
 
 // Parameter iteration helpers (exact Haiku parameter names matching weights.py)
