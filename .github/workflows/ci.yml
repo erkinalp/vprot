@@ -3,12 +3,38 @@ name: CPU CI & Packaging
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "LICENSE"
+      - "NOTICE"
+      - "ROADMAP.md"
+      - "CONTRIBUTING.md"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/macos-metal.yml"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "LICENSE"
+      - "NOTICE"
+      - "ROADMAP.md"
+      - "CONTRIBUTING.md"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/macos-metal.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   cpu-tests:
     name: Python 3.12 CPU tests & wheel build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout with submodules
         uses: actions/checkout@v4
@@ -20,7 +46,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install cuDesign + CPU test dependencies
+      - name: Install vProt + CPU test dependencies
         run: |
           python -m pip install --upgrade pip "setuptools>=68" wheel build
           python -m pip install -e ".[dev]" "jax>=0.11,<0.12" "pyyaml>=6.0"
@@ -48,43 +74,3 @@ jobs:
           vprot fetch --dry-run --cuda cuda12 --arch x86_64
           cudesign --version
           python3 vprot/_build/source_hash.py
-
-  macos-metal:
-    name: macOS Apple Silicon Metal build & CPU tests
-    runs-on: macos-15
-    steps:
-      - name: Checkout with submodules
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install vProt + build & test dependencies
-        run: |
-          python -m pip install --upgrade pip "setuptools>=68" wheel "cmake>=3.24" "nanobind>=2.0"
-          python -m pip install -e ".[dev]" "jax>=0.11,<0.12" "jaxlib>=0.11,<0.12" "pyyaml>=6.0"
-
-      - name: Build native Apple Silicon Metal binaries and _core extension
-        run: |
-          bash scripts/build_ext.sh --with-vprot-bins
-          for b in vprot-mpnn vprot-boltzif vprot-boltzgen vprot-relax vprot-rf2 vprot-rfdiff vprot-rfab vprot-test-se3; do
-            test -x "build/${b}"
-          done
-          python -c "from vprot.design.bindcraft2 import _core; print('Loaded Metal _core:', _core.__file__)"
-
-      - name: Run macOS pytest suite & CLI checks
-        env:
-          JAX_PLATFORMS: cpu
-        run: |
-          pytest -v tests/test_smoke.py tests/test_hub.py tests/test_germinal.py tests/test_weights.py tests/test_serve.py \
-            tests/bindcraft2/test_prebuilt_fetch.py \
-            tests/bindcraft2/test_weight_mapping.py \
-            tests/bindcraft2/test_benchmark_metadata.py
-          vprot --version
-          vprot info
-          vprot engines --json
-          vprot weights setup --engine all --dry-run
