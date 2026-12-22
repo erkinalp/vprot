@@ -49,6 +49,29 @@ struct SmParams { int32_t L; int32_t H; int32_t Cs; int32_t P; int32_t C2; int32
 constexpr int kTmplRows[8] = {39, 1, 22, 22, 1, 1, 1, 1};
 constexpr size_t kAttnChunkBytes = 256ULL << 20;
 
+thread_local const ResidentCheckpoint* g_fast_ckpt = nullptr;
+
+inline bool fast_f16_active() {
+  return g_fast_ckpt != nullptr && g_fast_ckpt->weight_slab_f16.valid();
+}
+
+inline MetalSlice lookup_f16(const MetalSlice& w_f32) {
+  if (!g_fast_ckpt || !w_f32.valid()) return MetalSlice{};
+  if (w_f32.mtl_buf == g_fast_ckpt->weight_slab.mtl_buf && g_fast_ckpt->weight_slab_f16.valid()) {
+    size_t off16 = w_f32.offset / 2;
+    return MetalSlice{g_fast_ckpt->weight_slab_f16.mtl_buf,
+                      reinterpret_cast<uint8_t*>(g_fast_ckpt->weight_slab_f16.cpu_ptr) + off16,
+                      off16, w_f32.bytes / 2};
+  }
+  if (w_f32.mtl_buf == g_fast_ckpt->packed_slab.mtl_buf && g_fast_ckpt->packed_slab_f16.valid()) {
+    size_t off16 = w_f32.offset / 2;
+    return MetalSlice{g_fast_ckpt->packed_slab_f16.mtl_buf,
+                      reinterpret_cast<uint8_t*>(g_fast_ckpt->packed_slab_f16.cpu_ptr) + off16,
+                      off16, w_f32.bytes / 2};
+  }
+  return MetalSlice{};
+}
+
 enum DropMod { DROP_ROW = 1, DROP_TRI_OUT, DROP_TRI_IN, DROP_TRI_START, DROP_TRI_END };
 
 inline void add_inplace(MetalContext& ctx, const MetalSlice& dst, const MetalSlice& src, size_t n) {
@@ -95,6 +118,23 @@ inline void gate_bwd(MetalContext& ctx, const MetalSlice& dy, const MetalSlice& 
 inline void bias_add(MetalContext& ctx, const MetalSlice& y, const MetalSlice& b, size_t rows, int C) {
   RowColParams p{rows, C, 0, 0, 0};
   ctx.dispatch_1d("af2_bias_add", rows * (size_t)C, 256, {{y, 0}, {b, 1}}, &p, sizeof(p), 2);
+}
+
+inline void linear_fwd_f16_in(MetalContext& ctx, const Linear& l, const MetalSlice& x16,
+                              const MetalSlice& y, size_t rows, float beta = 0.0f) {
+  MetalSlice w16 = lookup_f16(l.w.w);
+  ctx.gemm_batched(1, false, false, (int)rows, l.N, l.K,
+                   x16, rows * l.K, w16, (size_t)l.K * l.N, y, rows * l.N, 1.0f, beta, true);
+  if (l.hasBias && l.b.w.valid()) {
+    bias_add(ctx, y, l.b.w, rows, l.N);
+  }
+}
+
+inline void ln_forward_f16_only(MetalContext& ctx, const LayerNorm& ln,
+                                const MetalSlice& x, const MetalSlice& y16, size_t rows) {
+  LnParams p{rows, ln.C, ln.eps, ln.g.w.valid() ? 1 : 0, ln.b.w.valid() ? 1 : 0, 0, 0};
+  ctx.dispatch_grid("af2_ln_fwd_f16", (uint32_t)rows, 1, 1, 128, 1, 1,
+                    {{x, 0}, {ln.g.w, 1}, {ln.b.w, 2}, {y16, 3}}, &p, sizeof(p), 4);
 }
 
 inline void row_mask_inplace(MetalContext& ctx, const MetalSlice& x, const MetalSlice& mask, size_t rows, int C) {
@@ -179,48 +219,58 @@ inline void sdpa_forward(MetalContext& ctx, ChunkedArena& arena,
                          const MetalSlice& q, int ldq, const MetalSlice& k, int ldk,
                          const MetalSlice& v, int ldv, const MetalSlice& mask,
                          const MetalSlice& bias, int bdiv,
-                         const MetalSlice& o, int ldo) {
+                         const MetalSlice& o, int ldo, bool allow_f16 = false) {
   ArenaScope sc(arena);
-  int chunk = sdpa_chunk(B, H, Q, K, D, 1, 3);
+  const bool use16 = allow_f16 && fast_f16_active() && (Q >= 64) && (D % 4 == 0);
+  int chunk = sdpa_chunk(B, H, Q, K, D, use16 ? 2 : 1, 3);
   MetalSlice S = arena.alloc<float>((size_t)chunk * H * Q * K);
+  MetalSlice S16 = use16 ? arena.alloc<uint16_t>((size_t)chunk * H * Q * K) : MetalSlice{};
   size_t hq = (size_t)chunk * H * Q * D;
   size_t hk = (size_t)chunk * H * K * D;
-  MetalSlice qh = arena.alloc<float>(hq);
-  MetalSlice kh = arena.alloc<float>(hk);
-  MetalSlice vh = arena.alloc<float>(hk);
+  MetalSlice qh = use16 ? arena.alloc<uint16_t>(hq) : arena.alloc<float>(hq);
+  MetalSlice kh = use16 ? arena.alloc<uint16_t>(hk) : arena.alloc<float>(hk);
+  MetalSlice vh = use16 ? arena.alloc<uint16_t>(hk) : arena.alloc<float>(hk);
+  MetalSlice oh = use16 ? arena.alloc<float>(hq) : qh;
 
   for (int b0 = 0; b0 < B; b0 += chunk) {
     int nb = std::min(chunk, B - b0);
     size_t nq = (size_t)nb * Q * H * D;
     size_t nk = (size_t)nb * K * H * D;
 
+    const char* to_heads_k = use16 ? "af2_to_heads_f16" : "af2_to_heads";
     HeadsParams hpQ{nb, Q, H, D, ldq, 0, 1.0f, 0};
-    ctx.dispatch_1d("af2_to_heads", nq, 256,
+    ctx.dispatch_1d(to_heads_k, nq, 256,
                     {{q.subslice((size_t)b0 * Q * ldq * sizeof(float), (size_t)nb * Q * ldq * sizeof(float)), 0}, {qh, 1}},
                     &hpQ, sizeof(hpQ), 2);
     HeadsParams hpK{nb, K, H, D, ldk, 0, 1.0f, 0};
-    ctx.dispatch_1d("af2_to_heads", nk, 256,
+    ctx.dispatch_1d(to_heads_k, nk, 256,
                     {{k.subslice((size_t)b0 * K * ldk * sizeof(float), (size_t)nb * K * ldk * sizeof(float)), 0}, {kh, 1}},
                     &hpK, sizeof(hpK), 2);
     HeadsParams hpV{nb, K, H, D, ldv, 0, 1.0f, 0};
-    ctx.dispatch_1d("af2_to_heads", nk, 256,
+    ctx.dispatch_1d(to_heads_k, nk, 256,
                     {{v.subslice((size_t)b0 * K * ldv * sizeof(float), (size_t)nb * K * ldv * sizeof(float)), 0}, {vh, 1}},
                     &hpV, sizeof(hpV), 2);
 
     ctx.gemm_batched(nb * H, false, true, Q, K, D,
-                     qh, (size_t)Q * D, kh, (size_t)K * D, S, (size_t)Q * K, scale, 0.0f, false);
+                     qh, (size_t)Q * D, kh, (size_t)K * D, S, (size_t)Q * K, scale, 0.0f, use16);
 
     SdpaParams sp{nb, b0, H, Q, K, mask.valid() ? 1 : 0, bias.valid() ? 1 : 0,
                   bdiv, (bdiv > 0) ? (B / bdiv) : 1, 1};
-    ctx.dispatch_grid("af2_sdpa_softmax_bias", (uint32_t)((size_t)nb * H * Q), 1, 1, 128, 1, 1,
-                      {{S, 0}, {mask, 1}, {bias, 2}}, &sp, sizeof(sp), 3);
-
-    ctx.gemm_batched(nb * H, false, false, Q, D, K,
-                     S, (size_t)Q * K, vh, (size_t)K * D, qh, (size_t)Q * D, 1.0f, 0.0f, false);
+    if (use16) {
+      ctx.dispatch_grid("af2_sdpa_softmax_bias_f16", (uint32_t)((size_t)nb * H * Q), 1, 1, 128, 1, 1,
+                        {{S, 0}, {S16, 1}, {mask, 2}, {bias, 3}}, &sp, sizeof(sp), 4);
+      ctx.gemm_batched(nb * H, false, false, Q, D, K,
+                       S16, (size_t)Q * K, vh, (size_t)K * D, oh, (size_t)Q * D, 1.0f, 0.0f, true);
+    } else {
+      ctx.dispatch_grid("af2_sdpa_softmax_bias", (uint32_t)((size_t)nb * H * Q), 1, 1, 128, 1, 1,
+                        {{S, 0}, {mask, 1}, {bias, 2}}, &sp, sizeof(sp), 3);
+      ctx.gemm_batched(nb * H, false, false, Q, D, K,
+                       S, (size_t)Q * K, vh, (size_t)K * D, oh, (size_t)Q * D, 1.0f, 0.0f, false);
+    }
 
     HeadsParams hpO{nb, Q, H, D, ldo, 0, 1.0f, 0};
     ctx.dispatch_1d("af2_from_heads", nq, 256,
-                    {{qh, 0}, {o.subslice((size_t)b0 * Q * ldo * sizeof(float), (size_t)nb * Q * ldo * sizeof(float)), 1}},
+                    {{oh, 0}, {o.subslice((size_t)b0 * Q * ldo * sizeof(float), (size_t)nb * Q * ldo * sizeof(float)), 1}},
                     &hpO, sizeof(hpO), 2);
   }
 }
@@ -514,15 +564,19 @@ inline TriMulSave trimul_forward(MetalContext& ctx, ChunkedArena& arena, const T
   {
     ArenaScope sc(arena);
     TriChanParams tp{pr1, batch, m.I, m.masked ? 1 : 0, 0};
-    ctx.dispatch_1d("af2_tri_split_ab", rows * I2, 256,
-                    {{s.proj, 0}, {s.gate, 1}, {s.A, 2}, {s.B, 3}}, &tp, sizeof(tp), 4);
+    uint32_t gx2 = (uint32_t)((I2 + 31) / 32);
+    uint32_t gx1 = (uint32_t)((m.I + 31) / 32);
+    uint32_t gy = (uint32_t)((pr1 + 31) / 32);
+    ctx.dispatch_grid("af2_tri_split_ab_tiled", gx2, gy, (uint32_t)batch, 32, 8, 1,
+                      {{s.proj, 0}, {s.gate, 1}, {s.A, 2}, {s.B, 3}}, &tp, sizeof(tp), 4);
     MetalSlice ccm = arena.alloc<float>((size_t)batch * m.I * pr1);
     if (m.outgoing) {
       ctx.gemm_batched(batch * m.I, false, true, L, L, L, s.A, pr1, s.B, pr1, ccm, pr1, 1.0f, 0.0f);
     } else {
       ctx.gemm_batched(batch * m.I, true, false, L, L, L, s.B, pr1, s.A, pr1, ccm, pr1, 1.0f, 0.0f);
     }
-    ctx.dispatch_1d("af2_tri_merge_center", rows * m.I, 256, {{ccm, 0}, {s.center, 1}}, &tp, sizeof(tp), 2);
+    ctx.dispatch_grid("af2_tri_merge_center_tiled", gx1, gy, (uint32_t)batch, 32, 8, 1,
+                      {{ccm, 0}, {s.center, 1}}, &tp, sizeof(tp), 2);
   }
 
   s.lnC = ln_forward(ctx, arena, m.lnCenter, s.center, s.cn, rows);
@@ -556,8 +610,12 @@ inline void trimul_backward(MetalContext& ctx, ChunkedArena& arena, const TriMul
   ln_backward_dx(ctx, m.lnCenter, s.lnC, dcn, dcenter, rows, false);
 
   TriChanParams tp{pr1, batch, m.I, (m.masked && mask.valid()) ? 1 : 0, 0};
+  uint32_t gx1 = (uint32_t)((m.I + 31) / 32);
+  uint32_t gx2 = (uint32_t)((I2 + 31) / 32);
+  uint32_t gy = (uint32_t)((pr1 + 31) / 32);
   MetalSlice dccm = arena.alloc<float>((size_t)batch * m.I * pr1);
-  ctx.dispatch_1d("af2_tri_split_dcenter", rows * m.I, 256, {{dcenter, 0}, {dccm, 1}}, &tp, sizeof(tp), 2);
+  ctx.dispatch_grid("af2_tri_split_dcenter_tiled", gx1, gy, (uint32_t)batch, 32, 8, 1,
+                    {{dcenter, 0}, {dccm, 1}}, &tp, sizeof(tp), 2);
 
   MetalSlice dA = arena.alloc<float>((size_t)batch * m.I * pr1);
   MetalSlice dB = arena.alloc<float>((size_t)batch * m.I * pr1);
@@ -571,9 +629,9 @@ inline void trimul_backward(MetalContext& ctx, ChunkedArena& arena, const TriMul
 
   MetalSlice dproj = arena.alloc<float>(rows * I2);
   MetalSlice dgp = arena.alloc<float>(rows * I2);
-  ctx.dispatch_1d("af2_tri_merge_gate_bwd", rows * I2, 256,
-                  {{dA, 0}, {dB, 1}, {s.proj, 2}, {s.gate, 3}, {mask, 4}, {dproj, 5}, {dgp, 6}},
-                  &tp, sizeof(tp), 7);
+  ctx.dispatch_grid("af2_tri_merge_gate_bwd_tiled", gx2, gy, (uint32_t)batch, 32, 8, 1,
+                    {{dA, 0}, {dB, 1}, {s.proj, 2}, {s.gate, 3}, {mask, 4}, {dproj, 5}, {dgp, 6}},
+                    &tp, sizeof(tp), 7);
 
   linear_bwd_dx(ctx, m.proj, dproj, dxn, rows, true);
   linear_bwd_dx(ctx, m.gate, dgp, dxn, rows, true);
@@ -1428,7 +1486,31 @@ void prepack_checkpoint(MetalContext& ctx, ResidentCheckpoint& ckpt) {
       off += nb;
     }
   }
+  // Pre-cast frozen weight slabs to FP16 once for zero-cast-overhead --fast forward GEMMs
+  if (ckpt.weight_slab.valid() && ckpt.weight_slab.bytes >= 4) {
+    size_t n_w = ckpt.weight_slab.bytes / sizeof(float);
+    ckpt.weight_slab_f16.allocate(n_w * sizeof(uint16_t));
+    MetalSlice srcW{ckpt.weight_slab.mtl_buf, ckpt.weight_slab.cpu_ptr, 0, ckpt.weight_slab.bytes};
+    MetalSlice dstW{ckpt.weight_slab_f16.mtl_buf, ckpt.weight_slab_f16.cpu_ptr, 0, ckpt.weight_slab_f16.bytes};
+    NParams np{n_w, 0.0f, 0, 0};
+    ctx.dispatch_1d("af2_cast_f32_to_f16", n_w, 256, {{srcW, 0}, {dstW, 1}}, &np, sizeof(np), 2);
+  }
+  if (ckpt.packed_slab.valid() && ckpt.packed_slab.bytes >= 4) {
+    size_t n_p = ckpt.packed_slab.bytes / sizeof(float);
+    ckpt.packed_slab_f16.allocate(n_p * sizeof(uint16_t));
+    MetalSlice srcP{ckpt.packed_slab.mtl_buf, ckpt.packed_slab.cpu_ptr, 0, ckpt.packed_slab.bytes};
+    MetalSlice dstP{ckpt.packed_slab_f16.mtl_buf, ckpt.packed_slab_f16.cpu_ptr, 0, ckpt.packed_slab_f16.bytes};
+    NParams np{n_p, 0.0f, 0, 0};
+    ctx.dispatch_1d("af2_cast_f32_to_f16", n_p, 256, {{srcP, 0}, {dstP, 1}}, &np, sizeof(np), 2);
+  }
   ctx.commit_and_wait();
+}
+
+FastF16Scope::FastF16Scope(const ResidentCheckpoint* ckpt) : prev(g_fast_ckpt) {
+  g_fast_ckpt = ckpt;
+}
+FastF16Scope::~FastF16Scope() {
+  g_fast_ckpt = prev;
 }
 
 // ============================================================================
@@ -1740,13 +1822,218 @@ BlockSave block_forward(MetalContext& ctx, ChunkedArena& arena, const Block& b,
   return s;
 }
 
+// Single-output zero-dual-write FP16 forward helpers for nosave passes (recycle, forward_save, BC2ValPredictor)
+namespace {
+
+inline void pair_bias_fwd_f16(MetalContext& ctx, ChunkedArena& arena, const MetalSlice& pn16,
+                              const MetalSlice& w_f32, const MetalSlice& nb, int L, int Cz, int H, int batch) {
+  ArenaScope sc(arena);
+  const size_t pr1 = (size_t)L * L;
+  const size_t pr = (size_t)batch * pr1;
+  MetalSlice t = arena.alloc<float>(pr * H);
+  MetalSlice w16 = lookup_f16(w_f32);
+  ctx.gemm_batched(1, false, false, (int)pr, H, Cz, pn16, pr * Cz, w16, (size_t)Cz * H, t, pr * H, 1.0f, 0.0f, true);
+  transpose_batch(ctx, t, nb, batch, (int)pr1, H);
+}
+
+inline void trimul_forward_nosave_f16(MetalContext& ctx, ChunkedArena& arena, const TriMul& m,
+                                      const MetalSlice& pair, const MetalSlice& mask,
+                                      const MetalSlice& out, int L, int batch) {
+  ArenaScope sc(arena);
+  const size_t pr1 = (size_t)L * L;
+  const size_t rows = (size_t)batch * pr1;
+  const int I2 = 2 * m.I;
+
+  MetalSlice xn16 = arena.alloc<uint16_t>(rows * m.C);
+  ln_forward_f16_only(ctx, m.lnIn, pair, xn16, rows);
+
+  MetalSlice proj = arena.alloc<float>(rows * I2);
+  MetalSlice gate = arena.alloc<float>(rows * I2);
+  linear_fwd_f16_in(ctx, m.proj, xn16, proj, rows);
+  linear_fwd_f16_in(ctx, m.gate, xn16, gate, rows);
+
+  MetalSlice A16 = arena.alloc<uint16_t>((size_t)batch * m.I * pr1);
+  MetalSlice B16 = arena.alloc<uint16_t>((size_t)batch * m.I * pr1);
+  TriChanParams tp{pr1, batch, m.I, (m.masked && mask.valid()) ? 1 : 0, 0};
+  uint32_t gx2 = (uint32_t)((I2 + 31) / 32);
+  uint32_t gx1 = (uint32_t)((m.I + 31) / 32);
+  uint32_t gy = (uint32_t)((pr1 + 31) / 32);
+  ctx.dispatch_grid("af2_tri_split_ab_tiled_f16", gx2, gy, (uint32_t)batch, 32, 8, 1,
+                    {{proj, 0}, {gate, 1}, {mask, 2}, {A16, 3}, {B16, 4}}, &tp, sizeof(tp), 5);
+
+  MetalSlice ccm = arena.alloc<float>((size_t)batch * m.I * pr1);
+  if (m.outgoing) {
+    ctx.gemm_batched(batch * m.I, false, true, L, L, L, A16, pr1, B16, pr1, ccm, pr1, 1.0f, 0.0f, true);
+  } else {
+    ctx.gemm_batched(batch * m.I, true, false, L, L, L, B16, pr1, A16, pr1, ccm, pr1, 1.0f, 0.0f, true);
+  }
+
+  MetalSlice center = arena.alloc<float>(rows * m.I);
+  ctx.dispatch_grid("af2_tri_merge_center_tiled", gx1, gy, (uint32_t)batch, 32, 8, 1,
+                    {{ccm, 0}, {center, 1}}, &tp, sizeof(tp), 2);
+
+  MetalSlice cn16 = arena.alloc<uint16_t>(rows * m.I);
+  ln_forward_f16_only(ctx, m.lnCenter, center, cn16, rows);
+  linear_fwd_f16_in(ctx, m.out, cn16, out, rows);
+
+  MetalSlice og = arena.alloc<float>(rows * m.C);
+  linear_fwd_f16_in(ctx, m.gating, xn16, og, rows);
+  sigmoid_inplace(ctx, og, rows * m.C);
+  mul_out(ctx, out, out, og, rows * m.C);
+}
+
+inline void attn_forward_nosave_f16(MetalContext& ctx, ChunkedArena& arena, const Attention& a,
+                                    const MetalSlice& x16, const MetalSlice& mask, const MetalSlice& nb,
+                                    const MetalSlice& out, int B, int Q, int bdiv) {
+  ArenaScope sc(arena);
+  const int HD = a.H * a.D;
+  const int roles = a.gating ? 4 : 3;
+  const int P = roles * HD;
+  const size_t rows = (size_t)B * Q;
+
+  MetalSlice qkvg = arena.alloc<float>(rows * P);
+  MetalSlice Wpack16 = lookup_f16(a.Wpack);
+  ctx.gemm_batched(1, false, false, (int)rows, P, a.C,
+                   x16, rows * a.C, Wpack16, (size_t)a.C * P, qkvg, rows * P, 1.0f, 0.0f, true);
+
+  float scale = 1.0f / std::sqrt((float)a.D);
+  MetalSlice q_sl = qkvg;
+  MetalSlice k_sl = qkvg.subslice((size_t)HD * sizeof(float), rows * P * sizeof(float) - (size_t)HD * sizeof(float));
+  MetalSlice v_sl = qkvg.subslice((size_t)(2 * HD) * sizeof(float), rows * P * sizeof(float) - (size_t)(2 * HD) * sizeof(float));
+  MetalSlice o = arena.alloc<float>(rows * HD);
+  // Keep SDPA in FP32 to avoid S (FP32) + S16 (FP16) dual-write bandwidth overhead at L>=64
+  sdpa_forward(ctx, arena, B, a.H, Q, Q, a.D, scale, q_sl, P, k_sl, P, v_sl, P, mask, nb, bdiv, o, HD, false);
+
+  MetalSlice wo16 = lookup_f16(a.wo.w);
+  if (a.gating) {
+    MetalSlice og16 = arena.alloc<uint16_t>(rows * HD);
+    GateLdParams gp{rows, HD, P, 3 * HD, 0};
+    ctx.dispatch_1d("af2_gate_mul_ld_f16", rows * HD, 256,
+                    {{og16, 0}, {o, 1}, {qkvg, 2}, {a.bg.w, 3}}, &gp, sizeof(gp), 4);
+    ctx.gemm_batched(1, false, false, (int)rows, a.O, HD,
+                     og16, rows * HD, wo16, (size_t)HD * a.O, out, rows * a.O, 1.0f, 0.0f, true);
+  } else {
+    ctx.gemm_batched(1, false, false, (int)rows, a.O, HD,
+                     o, rows * HD, a.wo.w, (size_t)HD * a.O, out, rows * a.O, 1.0f, 0.0f, false);
+  }
+  bias_add(ctx, out, a.bo.w, rows, a.O);
+}
+
+inline void trans_forward_nosave_f16(MetalContext& ctx, ChunkedArena& arena, const Transition& t,
+                                     const MetalSlice& x, const MetalSlice& out, size_t rows) {
+  ArenaScope sc(arena);
+  MetalSlice xn16 = arena.alloc<uint16_t>(rows * t.ln.C);
+  ln_forward_f16_only(ctx, t.ln, x, xn16, rows);
+  MetalSlice h = arena.alloc<float>(rows * t.l1.N);
+  linear_fwd_f16_in(ctx, t.l1, xn16, h, rows);
+  MetalSlice h16 = arena.alloc<uint16_t>(rows * t.l1.N);
+  NParams np{rows * t.l1.N, 0.0f, 0, 0};
+  ctx.dispatch_1d("af2_relu_out_f16", rows * t.l1.N, 256, {{h16, 0}, {h, 1}}, &np, sizeof(np), 2);
+  linear_fwd_f16_in(ctx, t.l2, h16, out, rows);
+}
+
+}  // namespace
+
 void block_forward_nosave(MetalContext& ctx, ChunkedArena& arena, const Block& b,
                           const MetalSlice& msa, const MetalSlice& pair,
                           const MetalSlice& msaMask, const MetalSlice& pairMask,
                           const MetalSlice& msaOut, const MetalSlice& pairOut,
                           int S, int L, int batch) {
   ArenaScope sc(arena);
-  (void)block_forward(ctx, arena, b, msa, pair, msaMask, pairMask, msaOut, pairOut, S, L, batch);
+  const size_t pr = (size_t)batch * L * L;
+  if (!fast_f16_active() || pr < 1024 || !lookup_f16(b.triOut.proj.w.w).valid()) {
+    (void)block_forward(ctx, arena, b, msa, pair, msaMask, pairMask, msaOut, pairOut, S, L, batch);
+    return;
+  }
+
+  const int Cm = b.Cm, Cz = b.Cz;
+  const size_t mr1 = (size_t)S * L, pr1 = (size_t)L * L;
+  const size_t mr = (size_t)batch * mr1;
+
+  MetalSlice pcur = arena.clone_f32(ctx, pair, pr * Cz);
+  if (b.opmFirst) {
+    (void)opm_forward(ctx, arena, b.opm, msa, msaMask, pcur, S, L, batch);
+  }
+
+  // MSA track (small S, runs fast in FP32)
+  MetalSlice mcur = arena.alloc<float>(mr * Cm);
+  MetalSlice upd = arena.alloc<float>(mr * Cm);
+  {
+    ArenaScope sc_m(arena);
+    MetalSlice rowXn = arena.alloc<float>(mr * Cm);
+    (void)ln_forward(ctx, arena, b.row.qn, msa, rowXn, mr);
+    MetalSlice rowPn16 = arena.alloc<uint16_t>(pr * Cz);
+    ln_forward_f16_only(ctx, b.row.pn, pcur, rowPn16, pr);
+    MetalSlice rowNb = arena.alloc<float>(pr * 8);
+    pair_bias_fwd_f16(ctx, arena, rowPn16, b.row.feat2d.w, rowNb, L, Cz, 8, batch);
+    MaskBiasParams mb{pr1, 8, batch};
+    ctx.dispatch_1d("af2_add_mask_bias", pr * 8, 256, {{rowNb, 0}, {pairMask, 1}}, &mb, sizeof(mb), 2);
+    (void)attn_forward(ctx, arena, b.row.at, rowXn, msaMask, rowNb, upd, batch * S, L, S);
+    evo_dropout(ctx, b, DROP_ROW, upd, S, L, Cm, false, batch);
+    add3(ctx, mcur, msa, upd, mr * Cm);
+  }
+  {
+    ArenaScope sc_c(arena);
+    MetalSlice colX = arena.alloc<float>(mr * Cm);
+    swap01_batch(ctx, mcur, colX, batch, S, L, Cm);
+    MetalSlice colMask = arena.alloc<float>(mr);
+    transpose_batch(ctx, msaMask, colMask, batch, S, L);
+    MetalSlice colXn = arena.alloc<float>(mr * Cm);
+    MetalSlice updT = arena.alloc<float>(mr * Cm);
+    if (!b.extra) {
+      (void)ln_forward(ctx, arena, b.col.qn, colX, colXn, mr);
+      (void)attn_forward(ctx, arena, b.col.at, colXn, colMask, MetalSlice{}, updT, batch * L, S, 1);
+    } else {
+      (void)ln_forward(ctx, arena, b.colg.qn, colX, colXn, mr);
+      (void)ga_forward(ctx, arena, b.colg.at, colXn, colMask, updT, batch * L, S);
+    }
+    swap01_batch(ctx, updT, mcur, batch, L, S, Cm, true);
+  }
+  {
+    ArenaScope sc_mt(arena);
+    (void)trans_forward(ctx, arena, b.msaTrans, mcur, upd, mr);
+    add3(ctx, msaOut, mcur, upd, mr * Cm);
+  }
+  if (!b.opmFirst) {
+    (void)opm_forward(ctx, arena, b.opm, msaOut, msaMask, pcur, S, L, batch);
+  }
+
+  // Pair track: 100% single-output FP16 forward GEMMs (zero dual writes, 50% memory traffic!)
+  MetalSlice pu = arena.alloc<float>(pr * Cz);
+  trimul_forward_nosave_f16(ctx, arena, b.triOut, pcur, pairMask, pu, L, batch);
+  evo_dropout(ctx, b, DROP_TRI_OUT, pu, L, L, Cz, false, batch);
+  add_inplace(ctx, pcur, pu, pr * Cz);
+
+  trimul_forward_nosave_f16(ctx, arena, b.triIn, pcur, pairMask, pu, L, batch);
+  evo_dropout(ctx, b, DROP_TRI_IN, pu, L, L, Cz, false, batch);
+  add_inplace(ctx, pcur, pu, pr * Cz);
+
+  {
+    ArenaScope sc_st(arena);
+    MetalSlice stXn16 = arena.alloc<uint16_t>(pr * Cz);
+    ln_forward_f16_only(ctx, b.triStart.qn, pcur, stXn16, pr);
+    MetalSlice stNb = arena.alloc<float>(pr * 4);
+    pair_bias_fwd_f16(ctx, arena, stXn16, b.triStart.feat2d.w, stNb, L, Cz, 4, batch);
+    attn_forward_nosave_f16(ctx, arena, b.triStart.at, stXn16, pairMask, stNb, pu, batch * L, L, L);
+    evo_dropout(ctx, b, DROP_TRI_START, pu, L, L, Cz, false, batch);
+    add_inplace(ctx, pcur, pu, pr * Cz);
+  }
+  {
+    ArenaScope sc_en(arena);
+    MetalSlice enX = arena.alloc<float>(pr * Cz);
+    swap01_batch(ctx, pcur, enX, batch, L, L, Cz);
+    MetalSlice pairMaskT = arena.alloc<float>(pr);
+    transpose_batch(ctx, pairMask, pairMaskT, batch, L, L);
+    MetalSlice enXn16 = arena.alloc<uint16_t>(pr * Cz);
+    ln_forward_f16_only(ctx, b.triEnd.qn, enX, enXn16, pr);
+    MetalSlice enNb = arena.alloc<float>(pr * 4);
+    pair_bias_fwd_f16(ctx, arena, enXn16, b.triEnd.feat2d.w, enNb, L, Cz, 4, batch);
+    attn_forward_nosave_f16(ctx, arena, b.triEnd.at, enXn16, pairMaskT, enNb, pu, batch * L, L, L);
+    evo_dropout(ctx, b, DROP_TRI_END, pu, L, L, Cz, true, batch);
+    swap01_batch(ctx, pu, pcur, batch, L, L, Cz, true);
+  }
+  trans_forward_nosave_f16(ctx, arena, b.pairTrans, pcur, pu, pr);
+  add3(ctx, pairOut, pcur, pu, pr * Cz);
 }
 
 void block_backward(MetalContext& ctx, ChunkedArena& arena, const Block& b, const BlockSave& s,

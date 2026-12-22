@@ -714,8 +714,9 @@ void MetalContext::linear(int M, int N, int K,
 
     // In --fast mode, keep small-M autoregressive steps inside the active MTLComputeCommandEncoder
     // with a fused simdgroup-reduction kernel (zero MPS encoder switches + fused bias/act).
+    // Above M=16, MPSMatrixMultiplication's matrix tiling is faster than 1-row-per-TG reduction.
     // In --exact mode, keep a uniform FP32 MPS path so B=1 and B=8 are bit-identical (0.000e+00).
-    if (mode == PrecisionMode::Fast && M <= 64) {
+    if (mode == PrecisionMode::Fast && M <= 16) {
         struct SmallLinearParams {
             uint32_t M;
             uint32_t N;
@@ -743,13 +744,16 @@ void MetalContext::linear(int M, int N, int K,
         return;
     }
 
-    // On Apple M4 Pro, FP32 MPSMatrixMultiplication runs at full rate for small/medium GEMMs,
-    // so only pay the extra f32->f16 activation cast kernel for compute-heavy GEMMs (>= 16M MACs).
+    // On Apple M4 Pro, FP32 MPSMatrixMultiplication outperforms cast(f32->f16) + FP16 MPS
+    // whenever N is narrow (e.g. MPNN C=128) because activation cast bandwidth + compute-encoder
+    // switch overhead outweighs the FP16 GEMM gain. Gate FP16 cast to high-arithmetic-intensity
+    // GEMMs (N >= 512, K >= 256, >= 128M MACs) where FP16 compute dominates.
     bool run_f16 = (mode == PrecisionMode::Fast) &&
                    W_f16 != nullptr && W_f16->valid() &&
                    f16_scratch != nullptr &&
                    (K % 4 == 0) && (N % 4 == 0) &&
-                   (static_cast<size_t>(M) * static_cast<size_t>(N) * static_cast<size_t>(K) >= 16ULL * 1024 * 1024);
+                   (N >= 512) && (K >= 256) &&
+                   (static_cast<size_t>(M) * static_cast<size_t>(N) * static_cast<size_t>(K) >= 128ULL * 1024 * 1024);
     if (run_f16) {
         MetalArenaScope sc(*f16_scratch);
         MetalSlice A_f16 = f16_scratch->alloc<uint16_t>(static_cast<size_t>(M) * K);

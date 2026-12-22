@@ -88,6 +88,27 @@ kernel void af2_relu_out(
     y[tid] = fmax(x[tid], 0.0f);
 }
 
+kernel void af2_relu_out_f16(
+    device half* y16 [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    constant NParams& p [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if ((uint64_t)tid >= p.n) return;
+    float v = fmax(x[tid], 0.0f);
+    y16[tid] = half(clamp(v, -65504.0f, 65504.0f));
+}
+
+kernel void af2_cast_f32_to_f16(
+    device const float* x [[buffer(0)]],
+    device half* y [[buffer(1)]],
+    constant NParams& p [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if ((uint64_t)tid >= p.n) return;
+    y[tid] = half(clamp(x[tid], -65504.0f, 65504.0f));
+}
+
 kernel void af2_relu_bwd_inplace(
     device float* d [[buffer(0)]],
     device const float* pre [[buffer(1)]],
@@ -249,7 +270,9 @@ kernel void af2_ln_fwd(
     constant LnParams& p [[buffer(6)]],
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]])
+    uint tg_size [[threads_per_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     uint64_t r = (uint64_t)gid;
     if (r >= p.rows) return;
@@ -257,19 +280,21 @@ kernel void af2_ln_fwd(
     device const float* xr = x + r * (uint64_t)C;
     device float* yr = y + r * (uint64_t)C;
 
-    threadgroup float smem[128];
+    threadgroup float sg_sum[4];
     threadgroup float s_mu;
     threadgroup float s_rs;
 
     float s = 0.0f;
     for (int c = (int)lid; c < C; c += (int)tg_size) s += xr[c];
-    smem[lid] = s;
+    s = simd_sum(s);
+    if (lane == 0) sg_sum[sg_id] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {
-        if (lid < stride) smem[lid] += smem[lid + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        uint n_sg = (tg_size + 31u) >> 5;
+        float tot = 0.0f;
+        for (uint k = 0; k < n_sg; ++k) tot += sg_sum[k];
+        s_mu = tot / (float)C;
     }
-    if (lid == 0) s_mu = smem[0] / (float)C;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mu = s_mu;
 
@@ -278,14 +303,14 @@ kernel void af2_ln_fwd(
         float d = xr[c] - mu;
         v += d * d;
     }
-    smem[lid] = v;
+    v = simd_sum(v);
+    if (lane == 0) sg_sum[sg_id] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {
-        if (lid < stride) smem[lid] += smem[lid + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
     if (lid == 0) {
-        float rs = rsqrt(smem[0] / (float)C + p.eps);
+        uint n_sg = (tg_size + 31u) >> 5;
+        float tot = 0.0f;
+        for (uint k = 0; k < n_sg; ++k) tot += sg_sum[k];
+        float rs = rsqrt(tot / (float)C + p.eps);
         s_rs = rs;
         mean[r] = mu;
         rstd[r] = rs;
@@ -300,6 +325,68 @@ kernel void af2_ln_fwd(
     }
 }
 
+// Single-output FP16 LayerNorm for nosave forward passes (50% write bandwidth, zero dual writes!)
+kernel void af2_ln_fwd_f16(
+    device const float* x [[buffer(0)]],
+    device const float* g [[buffer(1)]],
+    device const float* b [[buffer(2)]],
+    device half* y16 [[buffer(3)]],
+    constant LnParams& p [[buffer(4)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint64_t r = (uint64_t)gid;
+    if (r >= p.rows) return;
+    int C = p.C;
+    device const float* xr = x + r * (uint64_t)C;
+    device half* yr16 = y16 + r * (uint64_t)C;
+
+    threadgroup float sg_sum[4];
+    threadgroup float s_mu;
+    threadgroup float s_rs;
+
+    float s = 0.0f;
+    for (int c = (int)lid; c < C; c += (int)tg_size) s += xr[c];
+    s = simd_sum(s);
+    if (lane == 0) sg_sum[sg_id] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        uint n_sg = (tg_size + 31u) >> 5;
+        float tot = 0.0f;
+        for (uint k = 0; k < n_sg; ++k) tot += sg_sum[k];
+        s_mu = tot / (float)C;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mu = s_mu;
+
+    float v = 0.0f;
+    for (int c = (int)lid; c < C; c += (int)tg_size) {
+        float d = xr[c] - mu;
+        v += d * d;
+    }
+    v = simd_sum(v);
+    if (lane == 0) sg_sum[sg_id] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        uint n_sg = (tg_size + 31u) >> 5;
+        float tot = 0.0f;
+        for (uint k = 0; k < n_sg; ++k) tot += sg_sum[k];
+        s_rs = rsqrt(tot / (float)C + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rs = s_rs;
+
+    for (int c = (int)lid; c < C; c += (int)tg_size) {
+        float gv = p.has_g ? g[c] : 1.0f;
+        float bv = p.has_b ? b[c] : 0.0f;
+        float outv = (xr[c] - mu) * rs * gv + bv;
+        yr16[c] = half(clamp(outv, -65504.0f, 65504.0f));
+    }
+}
+
 kernel void af2_ln_bwd_dx(
     device const float* x [[buffer(0)]],
     device const float* dy [[buffer(1)]],
@@ -310,7 +397,9 @@ kernel void af2_ln_bwd_dx(
     constant LnParams& p [[buffer(6)]],
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]])
+    uint tg_size [[threads_per_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     uint64_t r = (uint64_t)gid;
     if (r >= p.rows) return;
@@ -322,8 +411,8 @@ kernel void af2_ln_bwd_dx(
     float mu = mean[r];
     float rs = rstd[r];
 
-    threadgroup float smem1[128];
-    threadgroup float smem2[128];
+    threadgroup float sg1[4];
+    threadgroup float sg2[4];
     threadgroup float s_s1;
     threadgroup float s_s2;
 
@@ -335,19 +424,16 @@ kernel void af2_ln_bwd_dx(
         s1 += dh;
         s2 += dh * xh;
     }
-    smem1[lid] = s1;
-    smem2[lid] = s2;
+    s1 = simd_sum(s1);
+    s2 = simd_sum(s2);
+    if (lane == 0) { sg1[sg_id] = s1; sg2[sg_id] = s2; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {
-        if (lid < stride) {
-            smem1[lid] += smem1[lid + stride];
-            smem2[lid] += smem2[lid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
     if (lid == 0) {
-        s_s1 = smem1[0] / (float)C;
-        s_s2 = smem2[0] / (float)C;
+        uint n_sg = (tg_size + 31u) >> 5;
+        float t1 = 0.0f, t2 = 0.0f;
+        for (uint k = 0; k < n_sg; ++k) { t1 += sg1[k]; t2 += sg2[k]; }
+        s_s1 = t1 / (float)C;
+        s_s2 = t2 / (float)C;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float m1 = s_s1;
@@ -448,6 +534,24 @@ kernel void af2_to_heads(
         in[((uint64_t)b * (uint64_t)p.Q + (uint64_t)q) * (uint64_t)p.ld + (uint64_t)h * (uint64_t)p.D + (uint64_t)d];
 }
 
+kernel void af2_to_heads_f16(
+    device const float* in [[buffer(0)]],
+    device half* out [[buffer(1)]],
+    constant HeadsParams& p [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint64_t total = (uint64_t)p.B * (uint64_t)p.Q * (uint64_t)p.H * (uint64_t)p.D;
+    if ((uint64_t)tid >= total) return;
+    int d = (int)((uint64_t)tid % (uint64_t)p.D);
+    uint64_t r = (uint64_t)tid / (uint64_t)p.D;
+    int h = (int)(r % (uint64_t)p.H); r /= (uint64_t)p.H;
+    int q = (int)(r % (uint64_t)p.Q);
+    int b = (int)(r / (uint64_t)p.Q);
+    float v = in[((uint64_t)b * (uint64_t)p.Q + (uint64_t)q) * (uint64_t)p.ld + (uint64_t)h * (uint64_t)p.D + (uint64_t)d];
+    out[(((uint64_t)b * (uint64_t)p.H + (uint64_t)h) * (uint64_t)p.Q + (uint64_t)q) * (uint64_t)p.D + (uint64_t)d] =
+        half(clamp(v, -65504.0f, 65504.0f));
+}
+
 kernel void af2_from_heads(
     device const float* in [[buffer(0)]],
     device float* out [[buffer(1)]],
@@ -477,64 +581,158 @@ struct TriChanParams {
     int32_t pad;
 };
 
-kernel void af2_tri_split_ab(
+// 32x32 coalesced tiled transposes for TriMul (zero uncoalesced stride-L^2 transactions)
+kernel void af2_tri_split_ab_tiled(
     device const float* proj [[buffer(0)]],
     device const float* gate [[buffer(1)]],
     device float* A_out [[buffer(2)]],
     device float* B_out [[buffer(3)]],
     constant TriChanParams& p [[buffer(4)]],
-    uint tid [[thread_position_in_grid]])
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]])
 {
+    threadgroup float tile[32][33];
     int I = p.I;
     int I2 = 2 * I;
-    uint64_t total = (uint64_t)p.batch * p.pr1 * (uint64_t)I2;
-    if ((uint64_t)tid >= total) return;
-    int c = (int)((uint64_t)tid % (uint64_t)I2);
-    uint64_t gr = (uint64_t)tid / (uint64_t)I2;
-    uint64_t bat = gr / p.pr1;
-    uint64_t r = gr % p.pr1;
-    float v = proj[tid] * gate[tid];
-    if (c < I) {
-        A_out[(bat * (uint64_t)I + (uint64_t)c) * p.pr1 + r] = v;
-    } else {
-        int ci = c - I;
-        B_out[(bat * (uint64_t)I + (uint64_t)ci) * p.pr1 + r] = v;
+    uint64_t pr1 = p.pr1;
+    uint64_t bat = (uint64_t)gid.z;
+    int c0 = (int)gid.x * 32;
+    uint64_t r0 = (uint64_t)gid.y * 32ull;
+
+    for (int k = 0; k < 32; k += 8) {
+        uint64_t r = r0 + (uint64_t)(lid.y + k);
+        int c = c0 + (int)lid.x;
+        float v = 0.0f;
+        if (r < pr1 && c < I2) {
+            uint64_t idx = (bat * pr1 + r) * (uint64_t)I2 + (uint64_t)c;
+            v = proj[idx] * gate[idx];
+        }
+        tile[lid.y + k][lid.x] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = 0; k < 32; k += 8) {
+        int c = c0 + (int)(lid.y + k);
+        uint64_t r = r0 + (uint64_t)lid.x;
+        if (c < I2 && r < pr1) {
+            float v = tile[lid.x][lid.y + k];
+            if (c < I) A_out[(bat * (uint64_t)I + (uint64_t)c) * pr1 + r] = v;
+            else B_out[(bat * (uint64_t)I + (uint64_t)(c - I)) * pr1 + r] = v;
+        }
     }
 }
 
-kernel void af2_tri_merge_center(
+// Single-output FP16 fused sigmoid(gate) * mask * proj -> tiled A16/B16 (50% memory traffic, fuses mask+sigmoid+mul+transpose!)
+kernel void af2_tri_split_ab_tiled_f16(
+    device const float* proj [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device const float* mask [[buffer(2)]],
+    device half* A16_out [[buffer(3)]],
+    device half* B16_out [[buffer(4)]],
+    constant TriChanParams& p [[buffer(5)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]])
+{
+    threadgroup half tile[32][33];
+    int I = p.I;
+    int I2 = 2 * I;
+    uint64_t pr1 = p.pr1;
+    uint64_t bat = (uint64_t)gid.z;
+    int c0 = (int)gid.x * 32;
+    uint64_t r0 = (uint64_t)gid.y * 32ull;
+
+    for (int k = 0; k < 32; k += 8) {
+        uint64_t r = r0 + (uint64_t)(lid.y + k);
+        int c = c0 + (int)lid.x;
+        half hv = half(0.0f);
+        if (r < pr1 && c < I2) {
+            uint64_t gr = bat * pr1 + r;
+            uint64_t idx = gr * (uint64_t)I2 + (uint64_t)c;
+            float m = p.has_mask ? mask[gr] : 1.0f;
+            float g = 1.0f / (1.0f + exp(-gate[idx]));
+            float v = proj[idx] * m * g;
+            hv = half(clamp(v, -65504.0f, 65504.0f));
+        }
+        tile[lid.y + k][lid.x] = hv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = 0; k < 32; k += 8) {
+        int c = c0 + (int)(lid.y + k);
+        uint64_t r = r0 + (uint64_t)lid.x;
+        if (c < I2 && r < pr1) {
+            half hv = tile[lid.x][lid.y + k];
+            if (c < I) A16_out[(bat * (uint64_t)I + (uint64_t)c) * pr1 + r] = hv;
+            else B16_out[(bat * (uint64_t)I + (uint64_t)(c - I)) * pr1 + r] = hv;
+        }
+    }
+}
+
+kernel void af2_tri_merge_center_tiled(
     device const float* ccm [[buffer(0)]],
     device float* center [[buffer(1)]],
     constant TriChanParams& p [[buffer(2)]],
-    uint tid [[thread_position_in_grid]])
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]])
 {
+    threadgroup float tile[32][33];
     int I = p.I;
-    uint64_t total = (uint64_t)p.batch * p.pr1 * (uint64_t)I;
-    if ((uint64_t)tid >= total) return;
-    int c = (int)((uint64_t)tid % (uint64_t)I);
-    uint64_t gr = (uint64_t)tid / (uint64_t)I;
-    uint64_t bat = gr / p.pr1;
-    uint64_t r = gr % p.pr1;
-    center[tid] = ccm[(bat * (uint64_t)I + (uint64_t)c) * p.pr1 + r];
+    uint64_t pr1 = p.pr1;
+    uint64_t bat = (uint64_t)gid.z;
+    int c0 = (int)gid.x * 32;
+    uint64_t r0 = (uint64_t)gid.y * 32ull;
+
+    for (int k = 0; k < 32; k += 8) {
+        int c = c0 + (int)(lid.y + k);
+        uint64_t r = r0 + (uint64_t)lid.x;
+        float v = 0.0f;
+        if (c < I && r < pr1) v = ccm[(bat * (uint64_t)I + (uint64_t)c) * pr1 + r];
+        tile[lid.y + k][lid.x] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = 0; k < 32; k += 8) {
+        uint64_t r = r0 + (uint64_t)(lid.y + k);
+        int c = c0 + (int)lid.x;
+        if (r < pr1 && c < I) {
+            center[(bat * pr1 + r) * (uint64_t)I + (uint64_t)c] = tile[lid.x][lid.y + k];
+        }
+    }
 }
 
-kernel void af2_tri_split_dcenter(
+kernel void af2_tri_split_dcenter_tiled(
     device const float* dcenter [[buffer(0)]],
     device float* dccm [[buffer(1)]],
     constant TriChanParams& p [[buffer(2)]],
-    uint tid [[thread_position_in_grid]])
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]])
 {
+    threadgroup float tile[32][33];
     int I = p.I;
-    uint64_t total = (uint64_t)p.batch * p.pr1 * (uint64_t)I;
-    if ((uint64_t)tid >= total) return;
-    int c = (int)((uint64_t)tid % (uint64_t)I);
-    uint64_t gr = (uint64_t)tid / (uint64_t)I;
-    uint64_t bat = gr / p.pr1;
-    uint64_t r = gr % p.pr1;
-    dccm[(bat * (uint64_t)I + (uint64_t)c) * p.pr1 + r] = dcenter[tid];
+    uint64_t pr1 = p.pr1;
+    uint64_t bat = (uint64_t)gid.z;
+    int c0 = (int)gid.x * 32;
+    uint64_t r0 = (uint64_t)gid.y * 32ull;
+
+    for (int k = 0; k < 32; k += 8) {
+        uint64_t r = r0 + (uint64_t)(lid.y + k);
+        int c = c0 + (int)lid.x;
+        float v = 0.0f;
+        if (r < pr1 && c < I) v = dcenter[(bat * pr1 + r) * (uint64_t)I + (uint64_t)c];
+        tile[lid.y + k][lid.x] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = 0; k < 32; k += 8) {
+        int c = c0 + (int)(lid.y + k);
+        uint64_t r = r0 + (uint64_t)lid.x;
+        if (c < I && r < pr1) {
+            dccm[(bat * (uint64_t)I + (uint64_t)c) * pr1 + r] = tile[lid.x][lid.y + k];
+        }
+    }
 }
 
-kernel void af2_tri_merge_gate_bwd(
+kernel void af2_tri_merge_gate_bwd_tiled(
     device const float* dA [[buffer(0)]],
     device const float* dB [[buffer(1)]],
     device const float* proj [[buffer(2)]],
@@ -543,23 +741,42 @@ kernel void af2_tri_merge_gate_bwd(
     device float* dproj [[buffer(5)]],
     device float* dgp [[buffer(6)]],
     constant TriChanParams& p [[buffer(7)]],
-    uint tid [[thread_position_in_grid]])
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]])
 {
+    threadgroup float tile[32][33];
     int I = p.I;
     int I2 = 2 * I;
-    uint64_t total = (uint64_t)p.batch * p.pr1 * (uint64_t)I2;
-    if ((uint64_t)tid >= total) return;
-    int c = (int)((uint64_t)tid % (uint64_t)I2);
-    uint64_t gr = (uint64_t)tid / (uint64_t)I2;
-    uint64_t bat = gr / p.pr1;
-    uint64_t r = gr % p.pr1;
-    float d = (c < I)
-        ? dA[(bat * (uint64_t)I + (uint64_t)c) * p.pr1 + r]
-        : dB[(bat * (uint64_t)I + (uint64_t)(c - I)) * p.pr1 + r];
-    float sg = gate[tid];
-    float m = p.has_mask ? mask[gr] : 1.0f;
-    dproj[tid] = d * sg * m;
-    dgp[tid] = d * proj[tid] * sg * (1.0f - sg);
+    uint64_t pr1 = p.pr1;
+    uint64_t bat = (uint64_t)gid.z;
+    int c0 = (int)gid.x * 32;
+    uint64_t r0 = (uint64_t)gid.y * 32ull;
+
+    for (int k = 0; k < 32; k += 8) {
+        int c = c0 + (int)(lid.y + k);
+        uint64_t r = r0 + (uint64_t)lid.x;
+        float d = 0.0f;
+        if (c < I2 && r < pr1) {
+            if (c < I) d = dA[(bat * (uint64_t)I + (uint64_t)c) * pr1 + r];
+            else d = dB[(bat * (uint64_t)I + (uint64_t)(c - I)) * pr1 + r];
+        }
+        tile[lid.y + k][lid.x] = d;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = 0; k < 32; k += 8) {
+        uint64_t r = r0 + (uint64_t)(lid.y + k);
+        int c = c0 + (int)lid.x;
+        if (r < pr1 && c < I2) {
+            uint64_t gr = bat * pr1 + r;
+            uint64_t idx = gr * (uint64_t)I2 + (uint64_t)c;
+            float d = tile[lid.x][lid.y + k];
+            float sg = gate[idx];
+            float m = p.has_mask ? mask[gr] : 1.0f;
+            dproj[idx] = d * sg * m;
+            dgp[idx] = d * proj[idx] * sg * (1.0f - sg);
+        }
+    }
 }
 
 // OPM helpers
@@ -687,6 +904,24 @@ kernel void af2_gate_mul_ld(
     og[tid] = o[tid] * qkvg[r * (uint64_t)p.ld + (uint64_t)p.off + (uint64_t)c];
 }
 
+// Fuses sigmoid(gate + bg) * o -> half og16 in 1 pass for nosave forward!
+kernel void af2_gate_mul_ld_f16(
+    device half* og16 [[buffer(0)]],
+    device const float* o [[buffer(1)]],
+    device const float* qkvg [[buffer(2)]],
+    device const float* bg [[buffer(3)]],
+    constant GateLdParams& p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint64_t total = p.rows * (uint64_t)p.HD;
+    if ((uint64_t)tid >= total) return;
+    uint64_t r = (uint64_t)tid / (uint64_t)p.HD;
+    int c = (int)((uint64_t)tid % (uint64_t)p.HD);
+    float g = 1.0f / (1.0f + exp(-(qkvg[r * (uint64_t)p.ld + (uint64_t)p.off + (uint64_t)c] + bg[c])));
+    float v = o[tid] * g;
+    og16[tid] = half(clamp(v, -65504.0f, 65504.0f));
+}
+
 kernel void af2_gate_bwd_ld(
     device const float* dog [[buffer(0)]],
     device const float* o [[buffer(1)]],
@@ -758,7 +993,9 @@ kernel void af2_sdpa_softmax_bias(
     constant SdpaParams& p [[buffer(3)]],
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]])
+    uint tg_size [[threads_per_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     uint64_t row = (uint64_t)gid;
     uint64_t total_rows = (uint64_t)p.nb * (uint64_t)p.H * (uint64_t)p.Q;
@@ -774,7 +1011,7 @@ kernel void af2_sdpa_softmax_bias(
     uint64_t boff = (((uint64_t)grp * (uint64_t)p.H + (uint64_t)h) * (uint64_t)p.Q + (uint64_t)q) * (uint64_t)K;
     device const float* nb = p.has_bias ? (bias + boff) : nullptr;
 
-    threadgroup float smem[128];
+    threadgroup float sg_buf[4];
     threadgroup float s_mx;
     threadgroup float s_inv;
 
@@ -787,13 +1024,15 @@ kernel void af2_sdpa_softmax_bias(
         s[k] = v;
         mx = fmax(mx, v);
     }
-    smem[lid] = mx;
+    mx = simd_max(mx);
+    if (lane == 0) sg_buf[sg_id] = mx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {
-        if (lid < stride) smem[lid] = fmax(smem[lid], smem[lid + stride]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        uint n_sg = (tg_size + 31u) >> 5;
+        float gm = sg_buf[0];
+        for (uint j = 1; j < n_sg; ++j) gm = fmax(gm, sg_buf[j]);
+        s_mx = gm;
     }
-    if (lid == 0) s_mx = smem[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float gmx = s_mx;
 
@@ -803,17 +1042,94 @@ kernel void af2_sdpa_softmax_bias(
         s[k] = e;
         sum += e;
     }
-    smem[lid] = sum;
+    sum = simd_sum(sum);
+    if (lane == 0) sg_buf[sg_id] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {
-        if (lid < stride) smem[lid] += smem[lid + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        uint n_sg = (tg_size + 31u) >> 5;
+        float tot = 0.0f;
+        for (uint j = 0; j < n_sg; ++j) tot += sg_buf[j];
+        s_inv = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
     }
-    if (lid == 0) s_inv = (smem[0] > 0.0f) ? (1.0f / smem[0]) : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = s_inv;
 
     for (int k = (int)lid; k < K; k += (int)tg_size) s[k] *= inv;
+}
+
+kernel void af2_sdpa_softmax_bias_f16(
+    device float* S [[buffer(0)]],
+    device half* S16 [[buffer(1)]],
+    device const float* keyMask [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    constant SdpaParams& p [[buffer(4)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint64_t row = (uint64_t)gid;
+    uint64_t total_rows = (uint64_t)p.nb * (uint64_t)p.H * (uint64_t)p.Q;
+    if (row >= total_rows) return;
+    int q = (int)(row % (uint64_t)p.Q);
+    int h = (int)((row / (uint64_t)p.Q) % (uint64_t)p.H);
+    int b = p.b0 + (int)(row / ((uint64_t)p.Q * (uint64_t)p.H));
+    int K = p.K;
+
+    device float* s = S + row * (uint64_t)K;
+    device half* s16 = S16 + row * (uint64_t)K;
+    device const float* m = p.has_mask ? (keyMask + (uint64_t)b * (uint64_t)K) : nullptr;
+    int grp = (p.bdiv > 0) ? (b / p.bdiv) : 0;
+    uint64_t boff = (((uint64_t)grp * (uint64_t)p.H + (uint64_t)h) * (uint64_t)p.Q + (uint64_t)q) * (uint64_t)K;
+    device const float* nb = p.has_bias ? (bias + boff) : nullptr;
+
+    threadgroup float sg_buf[4];
+    threadgroup float s_mx;
+    threadgroup float s_inv;
+
+    float mx = -INFINITY;
+    for (int k = (int)lid; k < K; k += (int)tg_size) {
+        float v = s[k];
+        if (m) v += 1e9f * (m[k] - 1.0f);
+        if (nb) v += nb[k];
+        if (p.clip) v = clamp(v, -1e8f, 1e8f);
+        s[k] = v;
+        mx = fmax(mx, v);
+    }
+    mx = simd_max(mx);
+    if (lane == 0) sg_buf[sg_id] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        uint n_sg = (tg_size + 31u) >> 5;
+        float gm = sg_buf[0];
+        for (uint j = 1; j < n_sg; ++j) gm = fmax(gm, sg_buf[j]);
+        s_mx = gm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gmx = s_mx;
+
+    float sum = 0.0f;
+    for (int k = (int)lid; k < K; k += (int)tg_size) {
+        float e = exp(s[k] - gmx);
+        s[k] = e;
+        sum += e;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) sg_buf[sg_id] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        uint n_sg = (tg_size + 31u) >> 5;
+        float tot = 0.0f;
+        for (uint j = 0; j < n_sg; ++j) tot += sg_buf[j];
+        s_inv = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = s_inv;
+
+    for (int k = (int)lid; k < K; k += (int)tg_size) {
+        s16[k] = half(s[k] * inv);
+    }
 }
 
 kernel void af2_sdpa_softmax_bwd(
@@ -822,7 +1138,9 @@ kernel void af2_sdpa_softmax_bwd(
     constant SdpaParams& p [[buffer(2)]],
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]])
+    uint tg_size [[threads_per_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     uint64_t row = (uint64_t)gid;
     uint64_t total_rows = (uint64_t)p.nb * (uint64_t)p.H * (uint64_t)p.Q;
@@ -831,18 +1149,20 @@ kernel void af2_sdpa_softmax_bwd(
     device float* d = dP + row * (uint64_t)K;
     device const float* pr = P + row * (uint64_t)K;
 
-    threadgroup float smem[128];
+    threadgroup float sg_buf[4];
     threadgroup float s_dot;
 
     float acc = 0.0f;
     for (int k = (int)lid; k < K; k += (int)tg_size) acc += d[k] * pr[k];
-    smem[lid] = acc;
+    acc = simd_sum(acc);
+    if (lane == 0) sg_buf[sg_id] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {
-        if (lid < stride) smem[lid] += smem[lid + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        uint n_sg = (tg_size + 31u) >> 5;
+        float tot = 0.0f;
+        for (uint j = 0; j < n_sg; ++j) tot += sg_buf[j];
+        s_dot = tot;
     }
-    if (lid == 0) s_dot = smem[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float dot = s_dot;
 
