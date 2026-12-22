@@ -60,5 +60,7 @@ nav:
       - RFantibody Benchmarks: RFANTIBODY_BENCHMARK.md
       - BoltzGen Benchmarks: BOLTZGEN_BENCHMARK.md
       - Germinal Benchmarks: GERMINAL_BENCHMARK.md
+      - Long-Horizon 4-Arch Campaign: LONG_HORIZON_BENCHMARK.md
+      - End-to-End Oracle Parity: ORACLE_PARITY_REPORT.md
   - Licensing:
       - Model Weights & Licenses: licensing.md
