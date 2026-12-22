@@ -276,8 +276,9 @@ RF2HostBuffers build_rf2_inputs_resident(const BackbonePose& pose_hlt,
     }
 
     // Sequence, MSA, t1d, xyz_prev/xyz_t (target centered at CoM, antibody initialized near origin)
+    // Match rf2/modules/util.py:get_init_xyz (uniform [0, 5) Å noise) and mask_hotspots (show_proportion=0.1)
     std::mt19937_64 rng(seed);
-    std::normal_distribution<float> norm(0.0f, 5.0f);
+    std::uniform_real_distribution<float> unif5(0.0f, 5.0f);
     constexpr float kInitBB[3][3] = {
         {-0.5272f, 1.3593f, 0.0f},
         {0.0f, 0.0f, 0.0f},
@@ -309,7 +310,7 @@ RF2HostBuffers build_rf2_inputs_resident(const BackbonePose& pose_hlt,
                 }
             }
         } else {
-            float ox = norm(rng), oy = norm(rng), oz = norm(rng);
+            float ox = unif5(rng), oy = unif5(rng), oz = unif5(rng);
             for (int a = 0; a < 3; ++a) {
                 b.xyz_prev_bb[p * 9 + a * 3 + 0] = kInitBB[a][0] + ox;
                 b.xyz_prev_bb[p * 9 + a * 3 + 1] = kInitBB[a][1] + oy;
@@ -319,6 +320,77 @@ RF2HostBuffers build_rf2_inputs_resident(const BackbonePose& pose_hlt,
         b.xyz_t_ca[p * 3 + 0] = b.xyz_prev_bb[p * 9 + 3];
         b.xyz_t_ca[p * 3 + 1] = b.xyz_prev_bb[p * 9 + 4];
         b.xyz_t_ca[p * 3 + 2] = b.xyz_prev_bb[p * 9 + 5];
+    }
+
+    // Populate RF2 t1d[:, 22] epitope hotspots matching rf2/modules/util.py:get_cdr_hotspots + mask_hotspots(0.1)
+    {
+        std::vector<uint8_t> is_cdr_orig(L, 0);
+        for (const auto& kv : pose_hlt.cdr_dict) {
+            for (int32_t res1 : kv.second) {
+                int idx0 = res1 - 1;
+                if (idx0 >= 0 && idx0 < L && pose_hlt.chain[idx0] != 'T') {
+                    is_cdr_orig[idx0] = 1;
+                }
+            }
+        }
+        auto compute_cb = [&](int orig, double cb[3]) -> bool {
+            for (int a = 0; a < 3; ++a) {
+                for (int d = 0; d < 3; ++d) {
+                    if (!std::isfinite(pose_hlt.xyz[orig][a][d])) return false;
+                }
+            }
+            const auto& n = pose_hlt.xyz[orig][0];
+            const auto& ca = pose_hlt.xyz[orig][1];
+            const auto& c = pose_hlt.xyz[orig][2];
+            double bv[3] = {ca[0] - n[0], ca[1] - n[1], ca[2] - n[2]};
+            double cv[3] = {c[0] - ca[0], c[1] - ca[1], c[2] - ca[2]};
+            double av[3] = {
+                bv[1] * cv[2] - bv[2] * cv[1],
+                bv[2] * cv[0] - bv[0] * cv[2],
+                bv[0] * cv[1] - bv[1] * cv[0],
+            };
+            cb[0] = -0.58273431 * av[0] + 0.56802827 * bv[0] - 0.54067466 * cv[0] + ca[0];
+            cb[1] = -0.58273431 * av[1] + 0.56802827 * bv[1] - 0.54067466 * cv[1] + ca[1];
+            cb[2] = -0.58273431 * av[2] + 0.56802827 * bv[2] - 0.54067466 * cv[2] + ca[2];
+            return true;
+        };
+        std::vector<std::array<double, 3>> cdr_cbs;
+        for (int orig = 0; orig < L; ++orig) {
+            if (!is_cdr_orig[orig]) continue;
+            double cb[3];
+            if (compute_cb(orig, cb)) cdr_cbs.push_back({cb[0], cb[1], cb[2]});
+        }
+        if (!cdr_cbs.empty()) {
+            std::vector<int> hs_thl;
+            for (int p = 0; p < L; ++p) {
+                if (!is_target[p] || !tgt_valid[p]) continue;
+                double cb[3];
+                if (!compute_cb(b.thl_order[p], cb)) continue;
+                bool hit = false;
+                for (const auto& ccb : cdr_cbs) {
+                    double dx = cb[0] - ccb[0], dy = cb[1] - ccb[1], dz = cb[2] - ccb[2];
+                    if (dx * dx + dy * dy + dz * dz < 64.0) { // < 8.0 Å
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) hs_thl.push_back(p);
+            }
+            if (!hs_thl.empty()) {
+                constexpr double kShowProp = 0.1;
+                double hide_raw = (1.0 - kShowProp) * static_cast<double>(hs_thl.size());
+                int coin = std::uniform_int_distribution<int>(0, 1)(rng);
+                int num_hide = std::min(static_cast<int>(std::floor(hide_raw)) + coin,
+                                        static_cast<int>(hs_thl.size()));
+                int num_keep = static_cast<int>(hs_thl.size()) - num_hide;
+                if (num_keep > 0) {
+                    std::shuffle(hs_thl.begin(), hs_thl.end(), rng);
+                    for (int k = 0; k < num_keep; ++k) {
+                        b.t1d[hs_thl[k] * 23 + 22] = 1.0f;
+                    }
+                }
+            }
+        }
     }
 
     // same_chain, mask_t, mask_recycle (requiring finite target backbone atoms)
