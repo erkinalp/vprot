@@ -24,6 +24,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import select
 import shlex
 import subprocess
 import sys
@@ -457,14 +458,10 @@ def _run_boltzgen(
     )
     w_b2: Path | None = None
     if refold:
-        w_b2 = resolve_weight_path(
+        w_b2 = resolve_boltz2_weights_root(
             boltz2_weights,
-            ("boltz2", "boltzgen/boltz2"),
             weights_dir=weights_dir,
-            label="Boltz-2 weights directory",
-            expect_dir=True,
             required=not dry_run,
-            hint="Pass --boltz2-weights <dir> containing Boltz-2 checkpoints for cf-af3.",
         )
 
     if not dry_run:
@@ -772,12 +769,9 @@ def _run_germinal_common(
     )
     w_b2: Path | None = None
     if refold_backend == "boltz2":
-        w_b2 = resolve_weight_path(
+        w_b2 = resolve_boltz2_weights_root(
             boltz2_weights,
-            ("boltz2", "boltzgen/boltz2"),
             weights_dir=weights_dir,
-            label="Boltz-2 weights directory",
-            expect_dir=True,
             required=not dry_run,
         )
 
@@ -967,23 +961,59 @@ def _run_native_daemon(
     """
     from vprot.runtime import native_library_env
 
-    err_file = tempfile.TemporaryFile(mode="w+")
+    err_file = tempfile.TemporaryFile(mode="w+b")
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=err_file,
-        text=True,
-        bufsize=1,
+        bufsize=0,
         env=native_library_env(),
     )
-    try:
-        assert proc.stdout is not None and proc.stdin is not None
-        ready_line = proc.stdout.readline()
-        if not ready_line:
+    assert proc.stdout is not None and proc.stdin is not None
+    out_fd = proc.stdout.fileno()
+    buffer = bytearray()
+    kill_now = False
+
+    def _stderr_text() -> str:
+        try:
             err_file.seek(0)
+            return err_file.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def _readline(deadline: float) -> str | None:
+        while True:
+            nl = buffer.find(b"\n")
+            if nl != -1:
+                line = bytes(buffer[:nl])
+                del buffer[: nl + 1]
+                return line.decode("utf-8", errors="replace").rstrip("\r")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError
+            ready, _, _ = select.select([out_fd], [], [], min(remaining, 0.25))
+            if not ready:
+                continue
+            chunk = os.read(out_fd, 65536)
+            if not chunk:
+                if buffer:
+                    line = bytes(buffer)
+                    buffer.clear()
+                    return line.decode("utf-8", errors="replace").rstrip("\r")
+                return None
+            buffer.extend(chunk)
+
+    try:
+        try:
+            ready_line = _readline(time.monotonic() + timeout_s)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Resident daemon timed out after {timeout_s:.1f}s waiting for ready banner: {' '.join(cmd)}"
+            ) from exc
+        if not ready_line:
             raise RuntimeError(
-                f"Resident daemon exited before ready: {' '.join(cmd)}\n{err_file.read()}"
+                f"Resident daemon exited before ready: {' '.join(cmd)}\n{_stderr_text()}"
             )
         try:
             ready = json.loads(ready_line)
@@ -994,14 +1024,18 @@ def _run_native_daemon(
 
         req = dict(request)
         req_id = str(req.setdefault("id", "hub-1"))
-        proc.stdin.write(json.dumps(req, separators=(",", ":"), allow_nan=False) + "\n")
+        proc.stdin.write((json.dumps(req, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8"))
         proc.stdin.flush()
 
-        reply_line = proc.stdout.readline()
+        try:
+            reply_line = _readline(time.monotonic() + timeout_s)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Resident daemon timed out after {timeout_s:.1f}s on op={req.get('op')!r}: {' '.join(cmd)}"
+            ) from exc
         if not reply_line:
-            err_file.seek(0)
             raise RuntimeError(
-                f"Resident daemon exited during op={req.get('op')!r}: {' '.join(cmd)}\n{err_file.read()}"
+                f"Resident daemon exited during op={req.get('op')!r}: {' '.join(cmd)}\n{_stderr_text()}"
             )
         reply = json.loads(reply_line)
         if reply.get("id") != req_id:
@@ -1011,17 +1045,21 @@ def _run_native_daemon(
         if not reply.get("ok", False):
             raise RuntimeError(str(reply.get("error", "Resident daemon returned ok=false")))
         try:
-            proc.stdin.write(json.dumps({"id": "quit", "op": "quit"}) + "\n")
+            proc.stdin.write((json.dumps({"id": "quit", "op": "quit"}) + "\n").encode("utf-8"))
             proc.stdin.flush()
         except (BrokenPipeError, OSError):
             pass
         return reply
+    except TimeoutError:
+        kill_now = True
+        raise
     finally:
         try:
-            if proc.stdin is not None:
-                proc.stdin.close()
+            proc.stdin.close()
         except OSError:
             pass
+        if kill_now and proc.poll() is None:
+            proc.kill()
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
@@ -1059,6 +1097,47 @@ def _normalize_sequences(sequences: Any) -> list[dict[str, Any]]:
         else:
             raise ValueError(f"Invalid sequence entry at index {idx}: {item!r}")
     return chains
+
+
+BOLTZ2_BLOB_RELPATH = "af3am-boltz2/boltz2.int8.bin.zst"
+
+
+def resolve_boltz2_weights_root(
+    explicit: Path | str | None = None,
+    *,
+    weights_dir: Path | str | None = None,
+    required: bool = True,
+) -> Path | None:
+    """Resolve the ``--weights-dir`` root containing cf-af3's Boltz-2 int8 blob.
+
+    ``cf-af3 --model=boltz2`` loads the pinned int8 blob from
+    ``<weights-dir>/af3am-boltz2/boltz2.int8.bin.zst`` (see colabfold-cpp
+    ``featurise/fetch.h``). This returns the root directory to pass as
+    ``--weights-dir`` rather than the individual file.
+    """
+    if explicit is not None:
+        p = Path(explicit)
+        if p.is_file():
+            return p.parent.parent if p.parent.name == "af3am-boltz2" else p.parent
+        if p.is_dir():
+            # Accept either the weights root or the af3am-boltz2 directory itself.
+            if p.name == "af3am-boltz2" or (p / "boltz2.int8.bin.zst").is_file():
+                return p.parent
+            return p
+        if required:
+            raise FileNotFoundError(f"Boltz-2 weights directory not found: {p}")
+        return None
+
+    for root in _candidate_weight_roots(weights_dir):
+        if (root / BOLTZ2_BLOB_RELPATH).is_file():
+            return root
+    if required:
+        searched = ", ".join(str(r / BOLTZ2_BLOB_RELPATH) for r in _candidate_weight_roots(weights_dir)[:3])
+        raise FileNotFoundError(
+            f"Boltz-2 int8 blob not found (searched: {searched}). "
+            "Run `vprot weights setup --engine vprot-boltz2`."
+        )
+    return None
 
 
 def _mpnn_weight_spec(engine: str) -> tuple[tuple[str, ...], str, str]:
@@ -1361,6 +1440,7 @@ def _run_relax(
     target_chain: str = "A",
     binder_chain: str = "B",
     amber_de: bool = False,
+    compute_amber_dE: bool | None = None,
     max_outer: int = 3,
     max_iterations: int = 0,
     tolerance: float = 9.99976,
@@ -1372,10 +1452,15 @@ def _run_relax(
         raise ValueError(f"Unsupported vprot-relax options: {', '.join(sorted(unknown.keys()))}")
     if extra_args:
         raise ValueError("Unified vprot-relax run does not accept raw extra_args.")
+    if precision != "fast":
+        raise ValueError("vprot-relax supports only precision='fast'; --exact is not supported.")
     if pdb is None:
         raise ValueError("vprot-relax requires --pdb <input.pdb>.")
     if n_relax < 1:
         raise ValueError(f"n_relax must be >= 1, got {n_relax}")
+    eff_amber_de = bool(compute_amber_dE) if compute_amber_dE is not None else bool(amber_de)
+    if eff_amber_de and not score:
+        raise ValueError("vprot-relax --amber-de requires --score.")
 
     from vprot.design.relax.biophysics import find_relax_binary
 
@@ -1405,7 +1490,7 @@ def _run_relax(
             command=cmd,
             dry_run=True,
             artifacts={"relaxed_pdb": str(target_out)},
-            metadata={"n_relax": n_relax, "score": bool(score)},
+            metadata={"n_relax": n_relax, "score": bool(score), "amber_de": eff_amber_de},
         )
 
     from vprot.design.relax.biophysics import relax_structure, score_interface_pyrosetta_free
@@ -1423,7 +1508,7 @@ def _run_relax(
             n_relax=n_relax,
             relax_seed=seed,
             relax_score_mode=relax_score_mode,
-            compute_amber_dE=amber_de,
+            compute_amber_dE=eff_amber_de,
         )
         metadata["biophysics"] = result
         scores = {
@@ -1582,7 +1667,7 @@ def _run_af2(
     af2_weights: Path | str | None = None,
     checkpoint: str | None = None,
     recycles: int = 3,
-    seed: int = 42,
+    seed: int | None = None,
     extra_args: list[str] | None = None,
     **unknown: Any,
 ) -> DesignResult:
@@ -1590,6 +1675,8 @@ def _run_af2(
         raise ValueError(f"Unsupported vprot-af2 options: {', '.join(sorted(unknown.keys()))}")
     if extra_args:
         raise ValueError("Unified vprot-af2 run does not accept raw extra_args.")
+    if seed is not None:
+        raise ValueError("vprot-af2 does not support --seed; remove it from the run configuration.")
     chains = _normalize_sequences(sequences)
     if not chains:
         raise ValueError("vprot-af2 requires --sequences (list of chains or JSON file).")
@@ -1608,13 +1695,14 @@ def _run_af2(
     target_out = Path(out_pdb) if out_pdb is not None else (out_dir / "folded.pdb")
     cmd = [
         str(cf_af2) if cf_af2 is not None else "cf-af2",
-        "--weights",
-        str(w_af2 or "weights/alphafold"),
+        f"--sequence={':'.join(chain_seqs)}",
         f"--model={model_ckpt}",
-        f"--recycles={recycles}",
-        f"--seed={seed}",
         f"--out={target_out}",
+        f"--recycles={recycles}",
+        f"--weights-dir={w_af2 or 'weights/alphafold'}",
     ]
+    if precision == "exact":
+        cmd.append("--exact")
     if dry_run:
         return DesignResult(
             engine="vprot-af2",
@@ -1629,6 +1717,7 @@ def _run_af2(
                 "sequences": chain_seqs,
                 "checkpoint": model_ckpt,
                 "recycles": recycles,
+                "precision": precision,
             },
         )
 
@@ -1644,6 +1733,7 @@ def _run_af2(
         model_name=model_ckpt,
         num_recycles=recycles,
         out_pdb=target_out,
+        precision=precision,
     )
     elapsed = time.perf_counter() - t0
     scores = {k: v for k, v in result.items() if isinstance(v, (int, float))}
@@ -1656,7 +1746,7 @@ def _run_af2(
         command=cmd,
         artifacts={"pdb": str(target_out)},
         candidates=[{"design_id": "af2_prediction", "scores": scores, "mode": "fold"}],
-        metadata={"checkpoint": model_ckpt, "recycles": recycles, "metrics": result},
+        metadata={"checkpoint": model_ckpt, "recycles": recycles, "precision": precision, "metrics": result},
     )
     res.write_summary()
     return res
@@ -1673,7 +1763,6 @@ def _run_boltz2(
     out_pdb: Path | str | None = None,
     weights: Path | str | None = None,
     boltz2_weights: Path | str | None = None,
-    checkpoint: str | None = None,
     name: str | None = None,
     recycles: int = 3,
     samples: int = 1,
@@ -1690,14 +1779,10 @@ def _run_boltz2(
     chains = _normalize_sequences(sequences)
     if not chains:
         raise ValueError("vprot-boltz2 requires --sequences (list of chains or JSON file).")
-    w_b2 = resolve_weight_path(
+    w_b2 = resolve_boltz2_weights_root(
         boltz2_weights if boltz2_weights is not None else weights,
-        ("boltz2", "boltzgen/boltz2"),
         weights_dir=weights_dir,
-        label="Boltz-2 weights directory",
-        expect_dir=True,
         required=not dry_run,
-        hint="Run `vprot weights setup --engine vprot-boltz2` and build `cf-af3`.",
     )
     cf_af3 = find_colabfold_cuda_binary("cf-af3")
     design_name = name or "design"
@@ -1960,22 +2045,12 @@ def _probe_af2(weights_dir: Path | None) -> dict[str, Any]:
 
 def _probe_boltz2(weights_dir: Path | None) -> dict[str, Any]:
     cf_af3 = find_colabfold_cuda_binary("cf-af3") is not None
-    b2_dir = resolve_weight_path(
-        None,
-        ("boltz2", "boltzgen/boltz2"),
-        weights_dir=weights_dir,
-        label="Boltz-2 weights directory",
-        expect_dir=True,
-        required=False,
-    )
-    has_ckpt = bool(
-        b2_dir is not None
-        and (b2_dir.is_dir() and any(b2_dir.glob("*.ckpt")) or (b2_dir / "boltz2_conf_final.ckpt").is_file())
-    )
+    b2_root = resolve_boltz2_weights_root(None, weights_dir=weights_dir, required=False)
+    has_blob = bool(b2_root is not None and (b2_root / BOLTZ2_BLOB_RELPATH).is_file())
     return {
-        "ready": bool(cf_af3 and has_ckpt),
+        "ready": bool(cf_af3 and has_blob),
         "binaries": {"cf-af3": cf_af3},
-        "weights": {"boltz2_weights": has_ckpt},
+        "weights": {"boltz2_int8_blob": has_blob},
     }
 
 
@@ -2087,7 +2162,7 @@ register_engine(
         aliases=("relax",),
         description="Native GPU Amber99SB relaxation (vprot-relax) with optional biophysical scoring",
         modalities=("protein", "relaxation", "force-field"),
-        precision_modes=("fast", "exact"),
+        precision_modes=("fast",),
         runner=_run_relax,
         readiness_fn=_probe_relax,
     )

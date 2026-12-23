@@ -194,16 +194,16 @@ WEIGHT_REGISTRY: tuple[WeightSpec, ...] = (
     ),
     WeightSpec(
         id="boltz2",
-        description="Boltz-2 structure prediction checkpoint (cf-af3 --model=boltz2)",
+        description="Boltz-2 int8 weight blob consumed by cf-af3 --model=boltz2 (sokrypton/af3-any-model format)",
         engines=("vprot-boltz2", "vprot-boltzgen", "vprot-germinal"),
         required_for=("vprot-boltz2",),
-        target_relpath="boltz2/boltz2_conf_final.ckpt",
+        target_relpath="af3am-boltz2/boltz2.int8.bin.zst",
         raw_relpath=None,
-        url="https://huggingface.co/boltz/boltz-2/resolve/main/boltz2_conf_final.ckpt",
-        packer="none",
+        url="https://huggingface.co/sokrypton/af3-any-model/resolve/ba282d31e471ec044458e8653dcbbe22150ff346/boltz2/boltz2.int8.bin.zst",
+        packer="af3_blob",
         needs_torch=False,
-        approx_size_mb=2000,
-        license_note="MIT (Boltz)",
+        approx_size_mb=465,
+        license_note="MIT (Boltz-2 weights; int8 blob via sokrypton/af3-any-model)",
         license_url="https://github.com/jwohlwend/boltz/blob/main/LICENSE",
     ),
 )
@@ -463,6 +463,14 @@ def pack_weight(spec: WeightSpec, raw_path: Path, target_path: Path) -> None:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         if raw_path.resolve() != target_path.resolve():
             shutil.copy2(raw_path, target_path)
+    elif spec.packer == "af3_blob":
+        # colabfold-cpp's fetch.h records the pinned source URL beside the blob
+        # (``<dest>/.source``) and refetches when it differs. Mirror that layout so
+        # ``cf-af3 --model=boltz2`` accepts our downloaded blob as current.
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        if raw_path.resolve() != target_path.resolve():
+            shutil.copy2(raw_path, target_path)
+        (target_path.parent / ".source").write_text(spec.url, encoding="utf-8")
     else:
         raise ValueError(f"Unknown weight packer: {spec.packer!r}")
 

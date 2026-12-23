@@ -19,9 +19,8 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 
 from vprot.design.bindcraft2.cf_af2_weights import ensure_cf_af2_weights
@@ -455,12 +454,11 @@ _AA1_TO_3 = {
     "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL",
     "X": "UNK",
 }
-_ATOM37_BACKBONE = (
-    (0, "N", "N"),
-    (1, "CA", "C"),
-    (2, "C", "C"),
-    (3, "O", "O"),
-    (4, "CB", "C"),
+_ATOM37_ATOM_NAMES = (
+    "N", "CA", "C", "CB", "O", "CG", "CG1", "CG2", "OG", "OG1", "SG", "CD",
+    "CD1", "CD2", "ND1", "ND2", "OD1", "OD2", "SD", "CE", "CE1", "CE2", "CE3",
+    "NE", "NE1", "NE2", "OE1", "OE2", "CH2", "NH1", "NH2", "OH", "CZ", "CZ2",
+    "CZ3", "NZ", "OXT",
 )
 
 
@@ -472,26 +470,32 @@ def _write_pos37_pdb(
     atom37_mask: np.ndarray,
     plddt: np.ndarray | None = None,
 ) -> None:
-    """Write an AF2 atom37 prediction as a backbone+CB PDB file."""
+    """Write an AF2 atom37 prediction as a PDB file with every valid heavy atom."""
     lines: list[str] = []
     serial = 1
     residue_offset = 0
     for chain_idx, sequence in enumerate(chain_sequences):
         chain_id = chr(ord("A") + (chain_idx % 26))
+        last_resname = "UNK"
         for local_idx, aa in enumerate(sequence.upper()):
             res_idx = residue_offset + local_idx
             resname = _AA1_TO_3.get(aa, "UNK")
+            last_resname = resname
             bfac = float(plddt[res_idx]) if plddt is not None else 0.0
-            for atom_idx, atom_name, element in _ATOM37_BACKBONE:
+            for atom_idx, atom_name in enumerate(_ATOM37_ATOM_NAMES):
                 if not bool(atom37_mask[res_idx, atom_idx]):
                     continue
+                element = atom_name[0]
                 x, y, z = (float(v) for v in pos37[res_idx, atom_idx])
+                atom_field = f" {atom_name:<3s}" if len(atom_name) < 4 else atom_name
                 lines.append(
-                    f"ATOM  {serial:5d}  {atom_name:<3s} {resname:>3s} {chain_id}"
+                    f"ATOM  {serial:5d} {atom_field} {resname:>3s} {chain_id}"
                     f"{local_idx + 1:4d}    {x:8.3f}{y:8.3f}{z:8.3f}  1.00{bfac:6.2f}"
                     f"          {element:>2s}\n"
                 )
                 serial += 1
+        lines.append(f"TER   {serial:5d}      {last_resname:>3s} {chain_id}{len(sequence):4d}\n")
+        serial += 1
         residue_offset += len(sequence)
     lines.append("END\n")
     Path(out_pdb).parent.mkdir(parents=True, exist_ok=True)
@@ -505,6 +509,7 @@ def predict_complex_cf_af2(
     model_name: str = "model_1_multimer_v3",
     num_recycles: int = 3,
     out_pdb: Path | str | None = None,
+    precision: str = "fast",
     timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     """Fold one or more protein chains with the resident ``cf-af2`` server.
@@ -516,18 +521,22 @@ def predict_complex_cf_af2(
     seq_list = [str(s).strip().upper() for s in chain_sequences if str(s).strip()]
     if not seq_list:
         raise ValueError("predict_complex_cf_af2 requires at least one non-empty protein sequence")
+    if precision not in ("fast", "exact"):
+        raise ValueError(f"precision must be 'fast' or 'exact', got {precision!r}")
     lengths = [len(s) for s in seq_list]
     total = sum(lengths)
+    is_monomer = "_ptm" in model_name
 
     aatype = np.zeros(total, dtype=np.int32)
     asym_id = np.zeros(total, dtype=np.int32)
     residue_index = np.zeros(total, dtype=np.int32)
     offset = 0
     for chain_idx, sequence in enumerate(seq_list):
+        chain_offset = 200 * chain_idx if is_monomer else 0
         for local_idx, aa in enumerate(sequence):
             aatype[offset + local_idx] = _AF2_AA_ORDER.find(aa) if aa in _AF2_AA_ORDER else 20
             asym_id[offset + local_idx] = chain_idx + 1
-            residue_index[offset + local_idx] = local_idx + 1
+            residue_index[offset + local_idx] = local_idx + 1 + chain_offset
         offset += len(sequence)
 
     seq_mask = np.ones(total, dtype=np.float32)
@@ -536,31 +545,40 @@ def predict_complex_cf_af2(
     msa_feat = np.zeros((1, total, 49), dtype=np.float32)
     one_hot = np.zeros((total, 21), dtype=np.float32)
     one_hot[np.arange(total), aatype] = 1.0
-    msa_feat[0, :, 0:20] = one_hot[:, :20]
-    msa_feat[0, :, 25:45] = one_hot[:, :20]
+    msa_feat[0, :, 0:21] = one_hot
+    msa_feat[0, :, 25:46] = one_hot
     msa_mask = np.ones((1, total), dtype=np.float32)
 
     manager = get_cf_af2_manager()
     manager.register_models(str(weights_dir), (model_name,))
-    pos37, mask37, plddt_logits, pae_logits = manager.fold_raw(
-        model_name,
-        aatype=aatype,
-        residue_index=residue_index,
-        seq_mask=seq_mask,
-        asym_id=asym_id,
-        entity_id=entity_id,
-        sym_id=sym_id,
-        msa_feat=msa_feat,
-        msa_mask=msa_mask,
-        template_aatype=None,
-        template_pos=None,
-        template_mask=None,
-        num_recycle=int(num_recycles),
-        mask_template_interchain=False,
-        timeout_s=timeout_s,
-    )
+    previous_precision = os.environ.get("BC2_CF_AF2_PRECISION")
+    os.environ["BC2_CF_AF2_PRECISION"] = "exact" if precision == "exact" else "fp16"
+    try:
+        pos37, mask37, plddt_logits, pae_logits = manager.fold_raw(
+            model_name,
+            aatype=aatype,
+            residue_index=residue_index,
+            seq_mask=seq_mask,
+            asym_id=asym_id,
+            entity_id=entity_id,
+            sym_id=sym_id,
+            msa_feat=msa_feat,
+            msa_mask=msa_mask,
+            template_aatype=None,
+            template_pos=None,
+            template_mask=None,
+            num_recycle=int(num_recycles),
+            mask_template_interchain=False,
+            timeout_s=timeout_s,
+        )
+    finally:
+        if previous_precision is None:
+            os.environ.pop("BC2_CF_AF2_PRECISION", None)
+        else:
+            os.environ["BC2_CF_AF2_PRECISION"] = previous_precision
 
-    bins = np.linspace(0.0, 1.0, plddt_logits.shape[-1], dtype=np.float32)
+    num_bins = plddt_logits.shape[-1]
+    bins = (np.arange(num_bins, dtype=np.float32) + 0.5) / float(num_bins)
     shifted = plddt_logits - plddt_logits.max(axis=-1, keepdims=True)
     probs = np.exp(shifted)
     probs /= probs.sum(axis=-1, keepdims=True)

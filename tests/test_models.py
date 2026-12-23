@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import vprot
@@ -36,7 +37,7 @@ def _make_weights(root: Path) -> Path:
         "boltzgen/boltzgen1_ifold.cudw": b"CUDW",
         "boltzgen/solublempnn_v48_020.cudw": b"CUDW",
         "germinal/abmpnn.cudw": b"CUDW",
-        "boltz2/boltz2_conf_final.ckpt": b"CKPT",
+        "af3am-boltz2/boltz2.int8.bin.zst": b"BLOB",
         "alphafold/params_model_1_multimer_v3.npz": b"NPZ",
     }
     for rel, data in files.items():
@@ -66,6 +67,8 @@ def test_new_engines_registered_and_listed(tmp_path: Path) -> None:
 def test_weights_registry_covers_new_models() -> None:
     assert "solublempnn" in WEIGHT_BY_ID
     assert "boltz2" in WEIGHT_BY_ID
+    assert WEIGHT_BY_ID["boltz2"].target_relpath == "af3am-boltz2/boltz2.int8.bin.zst"
+    assert WEIGHT_BY_ID["boltz2"].url.endswith("/boltz2/boltz2.int8.bin.zst")
     for spec in WEIGHT_BY_ID.values():
         assert spec.license_note and spec.license_url
         assert spec.url
@@ -97,11 +100,12 @@ def test_dry_run_commands_for_every_new_engine(tmp_path: Path) -> None:
         "vprot-boltz2": {"sequences": ["ACDE"]},
     }
     for engine, kwargs in cases.items():
+        precision = "fast" if engine == "vprot-relax" else "exact"
         res = vprot.run(
             engine,
             out_dir=tmp_path / f"out_{engine}",
             weights_dir=w_dir,
-            precision="exact",
+            precision=precision,
             dry_run=True,
             **kwargs,
         )
@@ -147,6 +151,7 @@ def test_cli_dry_run_new_engines(tmp_path: Path, capsys) -> None:
             "--out-pdb",
             str(tmp_path / "relaxed.pdb"),
             "--score",
+            "--amber-de",
             "--out-dir",
             str(tmp_path / "out_relax"),
             "--weights-dir",
@@ -328,6 +333,45 @@ def test_relax_live_uses_biophysics(tmp_path: Path, monkeypatch) -> None:
     assert out_pdb.is_file()
     assert res.candidates[0]["scores"]["final_energy"] == pytest.approx(-120.0)
     assert res.metadata["relax"]["final_energy"] == pytest.approx(-120.0)
+    with pytest.raises(ValueError, match="only precision='fast'"):
+        vprot.run(
+            "vprot-relax",
+            out_dir=tmp_path / "out_relax_exact",
+            weights_dir=w_dir,
+            pdb=pdb,
+            out_pdb=out_pdb,
+            precision="exact",
+        )
+
+
+def test_relax_accepts_compute_amber_de_alias(tmp_path: Path, monkeypatch) -> None:
+    w_dir = _make_weights(tmp_path / "weights")
+    pdb = tmp_path / "complex.pdb"
+    pdb.write_text("ATOM\n")
+    out_pdb = tmp_path / "relaxed.pdb"
+
+    from vprot.design.relax import biophysics
+
+    monkeypatch.setattr(biophysics, "find_relax_binary", lambda: tmp_path / "vprot-relax")
+    seen: dict[str, object] = {}
+
+    def fake_score(src, **kwargs):
+        seen.update(kwargs)
+        return {"interface": {"dG": -4.2}, "relax": {"out_pdb": str(kwargs.get("relaxed_out_pdb"))}}
+
+    monkeypatch.setattr(biophysics, "score_interface_pyrosetta_free", fake_score)
+    res = vprot.run(
+        "vprot-relax",
+        out_dir=tmp_path / "out_relax_score",
+        weights_dir=w_dir,
+        pdb=pdb,
+        out_pdb=out_pdb,
+        score=True,
+        compute_amber_dE=True,
+    )
+    assert seen["compute_amber_dE"] is True
+    assert seen["relax"] is True
+    assert res.candidates[0]["scores"]["dG"] == pytest.approx(-4.2)
 
 
 def test_boltz2_live_uses_refold_bridge(tmp_path: Path, monkeypatch) -> None:
@@ -376,6 +420,23 @@ def test_boltz2_live_uses_refold_bridge(tmp_path: Path, monkeypatch) -> None:
     assert res.candidates[0]["scores"]["iptm"] == pytest.approx(0.82)
     assert res.artifacts["structure"] == str(out_cif)
     assert out_cif.is_file()
+    assert captured["kwargs"]["weights_dir"] == w_dir
+
+
+def test_boltz2_weight_setup_writes_cf_af3_blob_layout(tmp_path: Path, monkeypatch) -> None:
+    from vprot import weights as weights_mod
+
+    monkeypatch.setattr(
+        weights_mod,
+        "_download_file",
+        lambda url, dest, **_kw: (dest.parent.mkdir(parents=True, exist_ok=True), dest.write_bytes(b"BLOB"))[1],
+    )
+    actions = weights_mod.setup_weights(artifacts=["boltz2"], weights_dir=tmp_path, keep_raw=True)
+    target = tmp_path / "af3am-boltz2" / "boltz2.int8.bin.zst"
+    assert target.is_file()
+    assert target.read_bytes() == b"BLOB"
+    assert (target.parent / ".source").read_text(encoding="utf-8") == WEIGHT_BY_ID["boltz2"].url
+    assert actions[0]["id"] == "boltz2"
 
 
 def test_af2_live_delegates_to_predictor(tmp_path: Path, monkeypatch) -> None:
@@ -383,7 +444,7 @@ def test_af2_live_delegates_to_predictor(tmp_path: Path, monkeypatch) -> None:
     out_pdb = tmp_path / "out" / "af2.pdb"
     captured: dict[str, object] = {}
 
-    fake_module = types.ModuleType("vprot.design.bindcraft2.cf_af2_predictor")
+    from vprot.design.bindcraft2 import cf_af2_predictor
 
     def fake_predict(chain_seqs, **kwargs):
         captured["chain_seqs"] = list(chain_seqs)
@@ -392,8 +453,7 @@ def test_af2_live_delegates_to_predictor(tmp_path: Path, monkeypatch) -> None:
         Path(kwargs["out_pdb"]).write_text("ATOM\n")
         return {"plddt": 88.5, "num_residues": 8}
 
-    fake_module.predict_complex_cf_af2 = fake_predict
-    monkeypatch.setitem(sys.modules, "vprot.design.bindcraft2.cf_af2_predictor", fake_module)
+    monkeypatch.setattr(cf_af2_predictor, "predict_complex_cf_af2", fake_predict)
 
     res = vprot.run(
         "vprot-af2",
@@ -402,13 +462,16 @@ def test_af2_live_delegates_to_predictor(tmp_path: Path, monkeypatch) -> None:
         sequences=["ACDE", "FGHI"],
         out_pdb=out_pdb,
         recycles=2,
+        precision="exact",
     )
     assert res.engine == "vprot-af2"
     assert captured["chain_seqs"] == ["ACDE", "FGHI"]
     assert captured["kwargs"]["model_name"] == "model_1_multimer_v3"
     assert captured["kwargs"]["num_recycles"] == 2
+    assert captured["kwargs"]["precision"] == "exact"
     assert res.candidates[0]["scores"]["plddt"] == pytest.approx(88.5)
     assert out_pdb.is_file()
+    assert "--exact" in res.command
 
 
 def test_native_daemon_protocol(tmp_path: Path) -> None:
@@ -428,3 +491,117 @@ def test_native_daemon_protocol(tmp_path: Path) -> None:
     assert reply["ok"] is True
     assert reply["id"] == "r1"
     assert reply["echo"] == 42
+
+    stalled = tmp_path / "stalled_daemon.py"
+    stalled.write_text(
+        "import json, time\n"
+        "print(json.dumps({'event': 'ready', 'model': 'stalled'}), flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    with pytest.raises(TimeoutError, match="timed out"):
+        hub._run_native_daemon(
+            [sys.executable, str(stalled)],
+            {"id": "r2", "op": "echo"},
+            timeout_s=0.2,
+        )
+
+
+def _fake_cf_af2_manager(captured: dict, *, pos37: np.ndarray, mask37: np.ndarray, logits: np.ndarray):
+    class FakeManager:
+        def register_models(self, weights_dir, models):
+            captured["weights_dir"] = weights_dir
+            captured["models"] = tuple(models)
+
+        def fold_raw(self, model_name, **kwargs):
+            captured["model_name"] = model_name
+            captured["fold_kwargs"] = kwargs
+            captured["precision_env"] = os.environ.get("BC2_CF_AF2_PRECISION")
+            return pos37, mask37, logits, np.zeros((pos37.shape[0], pos37.shape[0], 64), dtype=np.float32)
+
+    return FakeManager()
+
+
+def test_predict_complex_cf_af2_features_plddt_and_pdb(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    from vprot.design.bindcraft2 import cf_af2_predictor
+
+    # L=3: 50 pLDDT bins, logits strongly favour bin 24 -> center 24.5/50 * 100 = 49.0
+    logits = np.full((3, 50), -1000.0, dtype=np.float32)
+    logits[:, 24] = 0.0
+    pos37 = np.zeros((3, 37, 3), dtype=np.float32)
+    mask37 = np.zeros((3, 37), dtype=bool)
+    # Fill 6 heavy atoms for residue 0 and all 37 for residue 1
+    mask37[0, :6] = True
+    mask37[1, :] = True
+    for res in range(3):
+        for atom in range(37):
+            pos37[res, atom] = [res, atom, res + atom]
+
+    captured: dict = {}
+    fake_manager = _fake_cf_af2_manager(captured, pos37=pos37, mask37=mask37, logits=logits)
+    monkeypatch.setattr(cf_af2_predictor, "get_cf_af2_manager", lambda: fake_manager)
+
+    out_pdb = tmp_path / "af2.pdb"
+    res = cf_af2_predictor.predict_complex_cf_af2(
+        ["ACX"],
+        weights_dir=tmp_path / "weights",
+        model_name="model_1_multimer_v3",
+        num_recycles=2,
+        out_pdb=out_pdb,
+        precision="exact",
+    )
+
+    assert res["plddt"] == pytest.approx(49.0)
+    assert res["plddt_per_residue"] == pytest.approx([49.0, 49.0, 49.0])
+    assert res["chain_lengths"] == [3]
+    assert captured["models"] == ("model_1_multimer_v3",)
+    assert captured["precision_env"] == "exact"
+    assert os.environ.get("BC2_CF_AF2_PRECISION") in (None, "fp16")
+
+    fk = captured["fold_kwargs"]
+    aatype = fk["aatype"]
+    assert aatype.tolist() == [0, 4, 20]  # A, C, X(UNK=20)
+    assert fk["residue_index"].tolist() == [1, 2, 3]
+    msa_feat = fk["msa_feat"]
+    assert msa_feat.shape == (1, 3, 49)
+    # X/UNK (index 20) is represented in both one-hot blocks
+    assert msa_feat[0, 2, 20] == pytest.approx(1.0)
+    assert msa_feat[0, 2, 45] == pytest.approx(1.0)
+    assert fk["template_aatype"] is None
+
+    text = out_pdb.read_text()
+    atom_lines = [line for line in text.splitlines() if line.startswith("ATOM")]
+    assert len(atom_lines) == 6 + 37
+    assert any(" CG " in line or line[12:16].strip() == "CG" for line in atom_lines)
+    assert any(line[12:16].strip() == "OXT" for line in atom_lines)
+    assert sum(1 for line in text.splitlines() if line.startswith("TER")) == 1
+    assert text.rstrip().endswith("END")
+    assert " CYS " in atom_lines[0] or " CYS " in text
+
+
+def test_predict_complex_cf_af2_monomer_chain_break_offset(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    from vprot.design.bindcraft2 import cf_af2_predictor
+
+    logits = np.zeros((4, 50), dtype=np.float32)
+    captured: dict = {}
+    fake_manager = _fake_cf_af2_manager(
+        captured,
+        pos37=np.zeros((4, 37, 3), dtype=np.float32),
+        mask37=np.zeros((4, 37), dtype=bool),
+        logits=logits,
+    )
+    monkeypatch.setattr(cf_af2_predictor, "get_cf_af2_manager", lambda: fake_manager)
+    cf_af2_predictor.predict_complex_cf_af2(
+        ["AC", "DE"],
+        weights_dir=tmp_path / "weights",
+        model_name="model_1_ptm",
+    )
+    fk = captured["fold_kwargs"]
+    assert fk["residue_index"].tolist() == [1, 2, 201, 202]
+    assert fk["asym_id"].tolist() == [1, 1, 2, 2]
+    # One-hot blocks still carry the X/UNK row for every residue
+    assert fk["msa_feat"][0, 0, 0] == pytest.approx(1.0)
+    assert fk["msa_feat"][0, 0, 25] == pytest.approx(1.0)
